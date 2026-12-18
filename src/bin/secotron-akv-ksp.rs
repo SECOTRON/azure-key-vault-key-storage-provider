@@ -1,0 +1,399 @@
+//! Registers / unregisters the key storage provider with CNG.
+//!
+//! ```text
+//! secotron-akv-ksp install     copy secotron_akv_ksp.dll to System32 first, then run this (elevated)
+//! secotron-akv-ksp uninstall [provider-name]   (a name removes an older registration)
+//! secotron-akv-ksp version
+//! secotron-akv-ksp check-update  explicit check for a newer GitHub release (never automatic)
+//! secotron-akv-ksp status      exit 0 = healthy, 1 = not registered, 3 = registered but
+//!                              hidden from AD CS setup by a failing provider ahead of it
+//! ```
+//!
+//! The call sequence follows Microsoft's sample KSP (Cryptographic Provider Development
+//! Kit): register the provider image, add the key-storage algorithm to the CNG priority
+//! list, then bind the provider to that algorithm. The image is registered by bare file
+//! name, so the DLL must be in `%SystemRoot%\System32`.
+
+fn usage() -> ! {
+    eprintln!(
+        "usage: secotron-akv-ksp install|uninstall [provider-name]|status|check-update|protect-secret|version"
+    );
+    std::process::exit(2);
+}
+
+/// `protect-secret`: reads a service principal client secret from stdin (one line) and
+/// prints it DPAPI-encrypted for this machine, for `auth.client_secret_dpapi`.
+/// The secret is never accepted as an argument, so it stays out of shell history.
+fn protect_secret() -> ! {
+    #[cfg(windows)]
+    {
+        use std::io::{BufRead, IsTerminal};
+        // Prompt only for a person; piped input (scripts) gets clean stdout/stderr.
+        if std::io::stdin().is_terminal() {
+            eprintln!("Paste the client secret and press Enter:");
+        }
+        let mut line = String::new();
+        if std::io::stdin().lock().read_line(&mut line).is_err() || line.trim().is_empty() {
+            eprintln!("error: no secret on stdin");
+            std::process::exit(1)
+        }
+        match secotron_akv_ksp::entra::protect_secret(line.trim_end_matches(['\r', '\n'])) {
+            Ok(b64) => {
+                println!("{b64}");
+                std::process::exit(0)
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(1)
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        eprintln!("error: protect-secret uses DPAPI and runs on Windows only");
+        std::process::exit(1)
+    }
+}
+
+/// `check-update`: 0 = up to date, 4 = a newer release exists, 1 = the check failed.
+fn check_update() -> ! {
+    let current = env!("CARGO_PKG_VERSION");
+    let agent = secotron_akv_ksp::keyvault::build_agent().unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        std::process::exit(1)
+    });
+    match secotron_akv_ksp::update::check(
+        &agent,
+        &secotron_akv_ksp::update::latest_release_url(),
+        current,
+    ) {
+        Ok(Some(r)) => {
+            println!(
+                "A newer release is available: {} (installed: {current})\n{}",
+                r.tag, r.url
+            );
+            std::process::exit(4)
+        }
+        Ok(None) => {
+            println!("secotron-akv-ksp {current} is up to date.");
+            std::process::exit(0)
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(1)
+        }
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    match args.get(1).map(String::as_str) {
+        Some("version") => println!("secotron-akv-ksp {}", env!("CARGO_PKG_VERSION")),
+        Some("check-update") => check_update(),
+        Some("protect-secret") => protect_secret(),
+        #[cfg(windows)]
+        Some(cmd @ ("install" | "uninstall" | "status")) => {
+            windows::run(cmd, args.get(2).map(String::as_str))
+        }
+        #[cfg(not(windows))]
+        Some("install" | "uninstall" | "status") => {
+            eprintln!("this command only runs on Windows");
+            std::process::exit(2)
+        }
+        _ => usage(),
+    }
+}
+
+#[cfg(windows)]
+mod windows {
+    use secotron_akv_ksp::health::{assess, parse_multi_sz, ListHealth};
+
+    pub fn run(cmd: &str, arg: Option<&str>) -> ! {
+        if cmd == "status" {
+            let (code, text) = status();
+            println!("{text}");
+            std::process::exit(code);
+        }
+        let result = if cmd == "install" {
+            install()
+        } else {
+            uninstall(arg)
+        };
+        match result {
+            Ok(msg) => {
+                println!("{msg}");
+                std::process::exit(0)
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(1)
+            }
+        }
+    }
+    use secotron_akv_ksp::provider::{DLL_NAME, PROVIDER_NAME};
+    use secotron_akv_ksp::wide::{from_pcwstr, to_wide};
+    use windows_sys::Win32::Security::Cryptography::{
+        BCryptAddContextFunction, BCryptAddContextFunctionProvider, BCryptRegisterProvider,
+        BCryptRemoveContextFunctionProvider, BCryptUnregisterProvider, NCryptEnumStorageProviders,
+        NCryptFreeBuffer, NCryptFreeObject, NCryptOpenStorageProvider, CRYPT_IMAGE_REG,
+        CRYPT_INTERFACE_REG, CRYPT_LOCAL, CRYPT_OVERWRITE, CRYPT_PRIORITY_BOTTOM,
+        CRYPT_PROVIDER_REG, NCRYPT_KEY_STORAGE_ALGORITHM, NCRYPT_KEY_STORAGE_INTERFACE,
+    };
+    use windows_sys::Win32::Security::Cryptography::{NCryptEnumAlgorithms, NCRYPT_SILENT_FLAG};
+
+    use windows_sys::Win32::System::Registry::{
+        RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_MULTI_SZ,
+    };
+
+    /// STATUS_OBJECT_NAME_NOT_FOUND / NTE_NOT_FOUND-style "nothing to remove" results.
+    const NOT_FOUND: [i32; 3] = [
+        0xC0000034u32 as i32,
+        0xC0000225u32 as i32,
+        0x80090011u32 as i32,
+    ];
+
+    const NAME_COLLISION: i32 = 0xC0000035u32 as i32;
+    /// Index in the CNG key-storage provider list: right after the Microsoft Software KSP.
+    const PROVIDER_POSITION: u32 = 1;
+
+    fn check(call: &str, status: i32) -> Result<(), String> {
+        if status >= 0 {
+            Ok(())
+        } else {
+            Err(format!("{call} failed with 0x{:08X}", status as u32))
+        }
+    }
+
+    pub fn install() -> Result<String, String> {
+        let name = to_wide(PROVIDER_NAME);
+        let mut dll = to_wide(DLL_NAME);
+        let mut algorithms = [NCRYPT_KEY_STORAGE_ALGORITHM as *mut u16];
+        let mut interface = CRYPT_INTERFACE_REG {
+            dwInterface: NCRYPT_KEY_STORAGE_INTERFACE,
+            dwFlags: CRYPT_LOCAL,
+            cFunctions: 1,
+            rgpszFunctions: algorithms.as_mut_ptr(),
+        };
+        let mut interfaces = [&mut interface as *mut CRYPT_INTERFACE_REG];
+        let mut image = CRYPT_IMAGE_REG {
+            pszImage: dll.as_mut_ptr(),
+            cInterfaces: 1,
+            rgpInterfaces: interfaces.as_mut_ptr(),
+        };
+        let reg = CRYPT_PROVIDER_REG {
+            cAliases: 0,
+            rgpszAliases: std::ptr::null_mut(),
+            pUM: &mut image,
+            pKM: std::ptr::null_mut(), // kernel-mode image must be null
+        };
+        // SAFETY: every pointer refers to a local that outlives the calls.
+        unsafe {
+            check(
+                "BCryptRegisterProvider",
+                BCryptRegisterProvider(name.as_ptr(), CRYPT_OVERWRITE, &reg),
+            )?;
+            // Without this the provider is not visible to BCryptResolveProviders.
+            let added = BCryptAddContextFunction(
+                CRYPT_LOCAL,
+                std::ptr::null(),
+                NCRYPT_KEY_STORAGE_INTERFACE,
+                NCRYPT_KEY_STORAGE_ALGORITHM,
+                CRYPT_PRIORITY_BOTTOM,
+            );
+            // STATUS_OBJECT_NAME_COLLISION: already present from an earlier install.
+            if added != NAME_COLLISION {
+                check("BCryptAddContextFunction", added)?;
+            }
+            // Position matters. AD CS setup walks this list in order and stops at the first
+            // provider that fails to initialize; on Azure VMs that is the built-in "Microsoft
+            // Azure Integrated HSM Key Storage Provider", so anything listed after it is never
+            // offered. Sit directly behind the Microsoft Software KSP (which stays the
+            // default at position 0). Remove first so a reinstall also fixes the position.
+            let _ = BCryptRemoveContextFunctionProvider(
+                CRYPT_LOCAL,
+                std::ptr::null(),
+                NCRYPT_KEY_STORAGE_INTERFACE,
+                NCRYPT_KEY_STORAGE_ALGORITHM,
+                name.as_ptr(),
+            );
+            check(
+                "BCryptAddContextFunctionProvider",
+                BCryptAddContextFunctionProvider(
+                    CRYPT_LOCAL,
+                    std::ptr::null(),
+                    NCRYPT_KEY_STORAGE_INTERFACE,
+                    NCRYPT_KEY_STORAGE_ALGORITHM,
+                    name.as_ptr(),
+                    PROVIDER_POSITION,
+                ),
+            )?;
+        }
+        secotron_akv_ksp::eventlog::register_source().map_err(|e| format!("event source: {e}"))?;
+        Ok(format!(
+            "registered {PROVIDER_NAME:?} ({DLL_NAME}) and the event source {:?}",
+            secotron_akv_ksp::eventlog::SOURCE
+        ))
+    }
+
+    /// Removes the registration; `provider` overrides the name, e.g. to clean up an old one.
+    pub fn uninstall(provider: Option<&str>) -> Result<String, String> {
+        let provider = provider.unwrap_or(PROVIDER_NAME);
+        let name = to_wide(provider);
+        // Each step tolerates "not there" so a half-finished install can still be cleaned up.
+        // The KEY_STORAGE function entry itself is shared with every other key storage
+        // provider on the machine and is deliberately left alone (as in Microsoft's sample).
+        // SAFETY: `name` outlives the calls; the other arguments are constants or null.
+        unsafe {
+            let steps = [
+                (
+                    "BCryptRemoveContextFunctionProvider",
+                    BCryptRemoveContextFunctionProvider(
+                        CRYPT_LOCAL,
+                        std::ptr::null(),
+                        NCRYPT_KEY_STORAGE_INTERFACE,
+                        NCRYPT_KEY_STORAGE_ALGORITHM,
+                        name.as_ptr(),
+                    ),
+                ),
+                (
+                    "BCryptUnregisterProvider",
+                    BCryptUnregisterProvider(name.as_ptr()),
+                ),
+            ];
+            for (call, status) in steps {
+                if !NOT_FOUND.contains(&status) {
+                    check(call, status)?;
+                }
+            }
+        }
+        if provider == PROVIDER_NAME {
+            secotron_akv_ksp::eventlog::unregister_source()
+                .map_err(|e| format!("event source: {e}"))?;
+        }
+        Ok(format!("unregistered {provider:?}"))
+    }
+
+    fn registered() -> Result<bool, String> {
+        let mut count = 0u32;
+        let mut list = std::ptr::null_mut();
+        // SAFETY: out-pointers are valid; the list is freed with NCryptFreeBuffer.
+        unsafe {
+            check(
+                "NCryptEnumStorageProviders",
+                NCryptEnumStorageProviders(&mut count, &mut list, 0),
+            )?;
+            let found = (0..count as usize)
+                .any(|i| from_pcwstr((*list.add(i)).pszName).is_some_and(|n| n == PROVIDER_NAME));
+            NCryptFreeBuffer(list as *mut _);
+            Ok(found)
+        }
+    }
+
+    /// The CNG key-storage provider list, in priority order.
+    fn provider_order() -> Result<Vec<String>, String> {
+        let key = to_wide(
+            r"SYSTEM\CurrentControlSet\Control\Cryptography\Configuration\Local\Default\00010001\KEY_STORAGE",
+        );
+        let value = to_wide("Providers");
+        let mut size = 0u32;
+        // SAFETY: size query, then a buffer of at least the reported size.
+        unsafe {
+            let r = RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                key.as_ptr(),
+                value.as_ptr(),
+                RRF_RT_REG_MULTI_SZ,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut size,
+            );
+            if r != 0 {
+                return Err(format!("cannot read the CNG provider list (error {r})"));
+            }
+            let mut buf = vec![0u16; (size as usize).div_ceil(2)];
+            let r = RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                key.as_ptr(),
+                value.as_ptr(),
+                RRF_RT_REG_MULTI_SZ,
+                std::ptr::null_mut(),
+                buf.as_mut_ptr().cast(),
+                &mut size,
+            );
+            if r != 0 {
+                return Err(format!("cannot read the CNG provider list (error {r})"));
+            }
+            Ok(parse_multi_sz(&buf))
+        }
+    }
+
+    /// Repeats the probe AD CS setup makes for each provider: open it, then enumerate its
+    /// asymmetric algorithms silently. Opening alone is not enough: on Azure VMs the
+    /// "Microsoft Azure Integrated HSM Key Storage Provider" opens fine and then rejects
+    /// the enumeration (NTE_BAD_FLAGS), which is what stops setup's provider listing.
+    fn initializes(provider: &str) -> bool {
+        const SETUP_OPERATIONS: u32 = 0x1C; // asymmetric encryption | secret agreement | signature
+        let name = to_wide(provider);
+        let mut h = 0;
+        // SAFETY: `name` is NUL-terminated; handle and list are freed when the calls succeed.
+        unsafe {
+            if NCryptOpenStorageProvider(&mut h, name.as_ptr(), 0) < 0 {
+                return false;
+            }
+            let mut count = 0u32;
+            let mut list = std::ptr::null_mut();
+            let status = NCryptEnumAlgorithms(
+                h,
+                SETUP_OPERATIONS,
+                &mut count,
+                &mut list,
+                NCRYPT_SILENT_FLAG,
+            );
+            if status >= 0 && !list.is_null() {
+                NCryptFreeBuffer(list as *mut _);
+            }
+            NCryptFreeObject(h);
+            status >= 0
+        }
+    }
+
+    /// Exit code and report: 0 healthy, 1 not registered / error, 3 hidden from AD CS setup.
+    pub fn status() -> (i32, String) {
+        match registered() {
+            Err(e) => return (1, format!("error: {e}")),
+            Ok(false) => return (1, format!("{PROVIDER_NAME:?} is not registered")),
+            Ok(true) => {}
+        }
+        let order = match provider_order() {
+            Ok(o) => o,
+            Err(e) => return (1, format!("{PROVIDER_NAME:?} is registered, but: {e}")),
+        };
+        let listing: String = order
+            .iter()
+            .enumerate()
+            .map(|(i, p)| format!("  {i}: {p}\n"))
+            .collect();
+        let fix = "Run 'secotron-akv-ksp install' (elevated) to repair the position.";
+        match assess(&order, PROVIDER_NAME, &initializes) {
+            ListHealth::Ok { position } => (
+                0,
+                format!(
+                    "{PROVIDER_NAME:?} is registered (position {position}) and reachable by AD CS setup.\nKey storage provider order:\n{listing}"
+                ),
+            ),
+            ListHealth::NotListed => (
+                3,
+                format!(
+                    "WARNING: {PROVIDER_NAME:?} is registered but missing from the key storage provider list.\n{fix}\nKey storage provider order:\n{listing}"
+                ),
+            ),
+            ListHealth::BehindFailing { position, failing } => (
+                3,
+                format!(
+                    "WARNING: {PROVIDER_NAME:?} is registered (position {position}) but sits behind provider(s) that fail the probe AD CS setup makes: {}.\nAD CS setup stops at the first failing provider, so it will not offer this one.\n{fix}\nKey storage provider order:\n{listing}",
+                    failing.join(", ")
+                ),
+            ),
+        }
+    }
+}

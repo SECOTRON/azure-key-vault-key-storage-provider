@@ -1,0 +1,289 @@
+data "azurerm_client_config" "current" {}
+
+resource "random_id" "suffix" {
+  byte_length = 3
+}
+
+# Separate from the vault suffix so a replaced storage account gets a fresh name; reusing a
+# just-deleted account name can leave Azure in a state where file-service reads 404.
+resource "random_id" "storage" {
+  byte_length = 3
+}
+
+resource "random_password" "vm_admin" {
+  length           = 24
+  special          = true
+  override_special = "!#%*-_"
+  min_upper        = 2
+  min_lower        = 2
+  min_numeric      = 2
+  min_special      = 2
+}
+
+# Creation time, stamped on every resource so the cleanup workflow can find leftovers.
+resource "time_static" "created" {}
+
+locals {
+  env = var.run_id == "" ? "dev" : var.run_id
+  # Per-run suffix so parallel CI runs can share one resource group. Empty for local dev.
+  sfx         = var.run_id == "" ? "" : "-${var.run_id}"
+  rg_name     = var.existing_resource_group != "" ? data.azurerm_resource_group.existing[0].name : azurerm_resource_group.test[0].name
+  rg_location = var.existing_resource_group != "" ? data.azurerm_resource_group.existing[0].location : azurerm_resource_group.test[0].location
+  tags = {
+    purpose = "akv-ksp-testing"
+    env     = local.env
+    run_id  = var.run_id == "" ? "dev" : var.run_id
+    created = time_static.created.rfc3339
+  }
+  # Vault names: 3-24 chars, alphanumeric + hyphen, globally unique.
+  vault_names = {
+    std  = "${var.name_prefix}s${random_id.suffix.hex}"
+    prem = "${var.name_prefix}p${random_id.suffix.hex}"
+  }
+  vaults = {
+    std  = { sku = "standard", key_type = "RSA" }
+    prem = { sku = "premium", key_type = "RSA-HSM" }
+  }
+  vm_name = "vm-${var.name_prefix}${local.sfx}"
+}
+
+resource "azurerm_resource_group" "test" {
+  count    = var.existing_resource_group == "" ? 1 : 0
+  name     = "rg-${var.name_prefix}-${local.env}"
+  location = var.location
+  tags     = local.tags
+}
+
+# CI runs in one pre-created resource group the CI identity is scoped to.
+data "azurerm_resource_group" "existing" {
+  count = var.existing_resource_group == "" ? 0 : 1
+  name  = var.existing_resource_group
+}
+
+moved {
+  from = azurerm_resource_group.test
+  to   = azurerm_resource_group.test[0]
+}
+
+# ---- Key Vaults: Standard (software keys) and Premium (HSM-backed keys) ----
+
+resource "azurerm_key_vault" "v" {
+  for_each = local.vaults
+
+  name                       = local.vault_names[each.key]
+  location                   = local.rg_location
+  resource_group_name        = local.rg_name
+  tags                       = local.tags
+  tenant_id                  = data.azurerm_client_config.current.tenant_id
+  sku_name                   = each.value.sku
+  rbac_authorization_enabled = true
+  purge_protection_enabled   = false # test vaults must be fully destroyable
+  soft_delete_retention_days = 7
+}
+
+# Whoever runs tofu manages keys (data plane).
+resource "azurerm_role_assignment" "operator" {
+  for_each = azurerm_key_vault.v
+
+  scope                = each.value.id
+  role_definition_name = "Key Vault Crypto Officer"
+  principal_id         = data.azurerm_client_config.current.object_id
+}
+
+# RBAC assignments take a while to propagate to the vault data plane.
+resource "time_sleep" "rbac" {
+  depends_on      = [azurerm_role_assignment.operator]
+  create_duration = "60s"
+}
+
+resource "azurerm_key_vault_key" "ca" {
+  for_each = local.vaults
+
+  name         = "ca-test-key"
+  key_vault_id = azurerm_key_vault.v[each.key].id
+  key_type     = each.value.key_type
+  key_size     = 2048
+  key_opts     = ["sign", "verify"]
+
+  depends_on = [time_sleep.rbac]
+}
+
+# EC P-256 test keys: software in the Standard vault, HSM-backed in the Premium vault.
+resource "azurerm_key_vault_key" "ec" {
+  for_each = local.vaults
+
+  name         = "ec-test-key"
+  key_vault_id = azurerm_key_vault.v[each.key].id
+  key_type     = each.value.key_type == "RSA" ? "EC" : "EC-HSM"
+  curve        = "P-256"
+  key_opts     = ["sign", "verify"]
+
+  depends_on = [time_sleep.rbac]
+}
+
+# ---- Artifact storage: ships the build to the VM and brings test logs back ----
+# Keyless: shared-key access is off, everything authenticates with Entra ID / managed identity.
+
+resource "azurerm_storage_account" "artifacts" {
+  name                            = "${var.name_prefix}st${random_id.storage.hex}"
+  location                        = local.rg_location
+  resource_group_name             = local.rg_name
+  tags                            = local.tags
+  account_tier                    = "Standard"
+  account_replication_type        = "LRS"
+  min_tls_version                 = "TLS1_2"
+  shared_access_key_enabled       = false
+  allow_nested_items_to_be_public = false
+  default_to_oauth_authentication = true
+}
+
+resource "azurerm_storage_container" "artifacts" {
+  name                  = "artifacts"
+  storage_account_id    = azurerm_storage_account.artifacts.id
+  container_access_type = "private"
+}
+
+resource "azurerm_role_assignment" "operator_blobs" {
+  scope                = azurerm_storage_account.artifacts.id
+  role_definition_name = "Storage Blob Data Contributor"
+  principal_id         = data.azurerm_client_config.current.object_id
+}
+
+# ---- Optional telemetry: Application Insights (workspace-based) ----
+# The KSP itself only reports here if config.json carries the connection string; the VM test
+# suite also posts one event per test step so a run can be followed with `make vm-watch`.
+
+resource "azurerm_log_analytics_workspace" "test" {
+  count = var.enable_app_insights ? 1 : 0
+
+  name                = "log-${var.name_prefix}-${local.env}"
+  location            = local.rg_location
+  resource_group_name = local.rg_name
+  tags                = local.tags
+  sku                 = "PerGB2018"
+  retention_in_days   = 30
+  daily_quota_gb      = 1 # hard cap so a runaway test cannot run up a bill
+}
+
+resource "azurerm_application_insights" "test" {
+  count = var.enable_app_insights ? 1 : 0
+
+  name                = "appi-${var.name_prefix}-${local.env}"
+  location            = local.rg_location
+  resource_group_name = local.rg_name
+  tags                = local.tags
+  workspace_id        = azurerm_log_analytics_workspace.test[0].id
+  application_type    = "other"
+}
+
+# ---- Windows test VM (no inbound ports; tests run via `az vm run-command`) ----
+
+resource "azurerm_virtual_network" "test" {
+  name                = "vnet-${var.name_prefix}${local.sfx}"
+  location            = local.rg_location
+  resource_group_name = local.rg_name
+  tags                = local.tags
+  address_space       = ["10.20.0.0/24"]
+}
+
+resource "azurerm_subnet" "test" {
+  name                 = "default"
+  resource_group_name  = local.rg_name
+  virtual_network_name = azurerm_virtual_network.test.name
+  address_prefixes     = ["10.20.0.0/26"]
+}
+
+# Outbound-only: Key Vault and the run-command agent are reached over the internet.
+resource "azurerm_public_ip" "test" {
+  name                = "pip-${var.name_prefix}${local.sfx}"
+  location            = local.rg_location
+  resource_group_name = local.rg_name
+  tags                = local.tags
+  allocation_method   = "Static"
+  sku                 = "Standard"
+}
+
+# Default NSG rules deny all inbound from the internet; no allow rules added.
+resource "azurerm_network_security_group" "test" {
+  name                = "nsg-${var.name_prefix}${local.sfx}"
+  location            = local.rg_location
+  resource_group_name = local.rg_name
+  tags                = local.tags
+}
+
+resource "azurerm_network_interface" "test" {
+  name                = "nic-${var.name_prefix}${local.sfx}"
+  location            = local.rg_location
+  resource_group_name = local.rg_name
+  tags                = local.tags
+
+  ip_configuration {
+    name                          = "primary"
+    subnet_id                     = azurerm_subnet.test.id
+    private_ip_address_allocation = "Dynamic"
+    public_ip_address_id          = azurerm_public_ip.test.id
+  }
+}
+
+resource "azurerm_network_interface_security_group_association" "test" {
+  network_interface_id      = azurerm_network_interface.test.id
+  network_security_group_id = azurerm_network_security_group.test.id
+}
+
+resource "azurerm_windows_virtual_machine" "test" {
+  name                = local.vm_name
+  computer_name       = "akvksp"
+  location            = local.rg_location
+  resource_group_name = local.rg_name
+  tags                = local.tags
+  size                = var.vm_size
+  admin_username      = "akvadmin"
+  admin_password      = random_password.vm_admin.result
+
+  network_interface_ids = [azurerm_network_interface.test.id]
+
+  identity {
+    type = "SystemAssigned"
+  }
+
+  os_disk {
+    caching              = "ReadWrite"
+    storage_account_type = "StandardSSD_LRS"
+  }
+
+  source_image_reference {
+    publisher = "MicrosoftWindowsServer"
+    offer     = "WindowsServer"
+    sku       = var.vm_image_sku
+    version   = "latest"
+  }
+}
+
+# VM identity may only sign with / read the two test vaults.
+resource "azurerm_role_assignment" "vm_crypto_user" {
+  for_each = azurerm_key_vault.v
+
+  scope                = each.value.id
+  role_definition_name = "Key Vault Crypto User"
+  principal_id         = azurerm_windows_virtual_machine.test.identity[0].principal_id
+}
+
+# The VM reads the build and writes test logs.
+resource "azurerm_role_assignment" "vm_blobs" {
+  scope                = azurerm_storage_account.artifacts.id
+  role_definition_name = "Storage Blob Data Contributor"
+  principal_id         = azurerm_windows_virtual_machine.test.identity[0].principal_id
+}
+
+# Safety net: shut down daily even if a test run forgets to deallocate.
+resource "azurerm_dev_test_global_vm_shutdown_schedule" "test" {
+  virtual_machine_id    = azurerm_windows_virtual_machine.test.id
+  location              = local.rg_location
+  enabled               = true
+  daily_recurrence_time = var.shutdown_time
+  timezone              = "UTC"
+
+  notification_settings {
+    enabled = false
+  }
+}

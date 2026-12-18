@@ -1,0 +1,17 @@
+/target
+.env
+*.pfx
+*.key
+
+# OpenTofu: state holds the VM admin password; keep it out of git
+infra/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+crash.log
+
+# build output, CI-only files
+/dist
+infra/backend_override.tf
+.DS_Store
+*.code-workspace

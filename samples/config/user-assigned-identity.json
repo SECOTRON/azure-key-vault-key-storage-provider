@@ -1,0 +1,6 @@
+{
+  "keys": {
+    "SECOTRON IM SSL CA X1": "https://kv-pki.vault.azure.net/keys/secotron-im-ssl-ca-x1/0123456789abcdef0123456789abcdef"
+  },
+  "auth": { "method": "managed_identity", "client_id": "00000000-0000-0000-0000-000000000000" }
+}

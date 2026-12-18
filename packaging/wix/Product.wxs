@@ -1,0 +1,65 @@
+<!--
+  MSI for SECOTRON Azure Key Vault KSP (WiX Toolset v5):
+    wix build packaging/wix/Product.wxs -arch x64 -d Version=0.1.0 -d BinDir=target/release -o dist/x.msi
+  - secotron_akv_ksp.dll -> System32 (CNG loads registered providers from there)
+  - secotron-akv-ksp.exe, docs, example config -> %ProgramFiles%\SECOTRON\AKV-KSP
+  - registers the provider and the Event Log source on install, unregisters on uninstall
+  - never creates or removes %ProgramData%\SECOTRON\AKV-KSP\config.json (your configuration)
+  The UpgradeCode must never change: it ties all versions together for upgrades.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="SECOTRON Azure Key Vault KSP"
+           Manufacturer="SECOTRON"
+           Version="$(var.Version)"
+           UpgradeCode="{A0D44BDB-D9A5-4C37-8F50-3905C76DA9B6}"
+           Scope="perMachine"
+           Compressed="yes">
+    <SummaryInformation Description="Key Storage Provider that keeps AD CS private keys in Azure Key Vault" />
+    <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="SecotronIcon" SourceFile="packaging\secotron.ico" />
+    <Property Id="ARPPRODUCTICON" Value="SecotronIcon" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/secotron/azure-key-vault-key-storage-provider" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/secotron/azure-key-vault-key-storage-provider/blob/main/TROUBLESHOOTING.md" />
+
+    <StandardDirectory Id="System64Folder">
+      <Component Id="KspDll" Bitness="always64">
+        <File Id="KspDllFile" Source="$(var.BinDir)\secotron_akv_ksp.dll" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="SecotronDir" Name="SECOTRON">
+        <Directory Id="INSTALLDIR" Name="AKV-KSP">
+          <Component Id="Cli" Bitness="always64">
+            <File Id="CliExe" Source="$(var.BinDir)\secotron-akv-ksp.exe" KeyPath="yes" />
+            <Environment Id="PathEntry" Name="PATH" Value="[INSTALLDIR]" Action="set" Part="last" System="yes" Permanent="no" />
+          </Component>
+          <Component Id="Docs" Bitness="always64">
+            <File Id="Readme" Source="README.md" KeyPath="yes" />
+            <File Id="License" Source="LICENSE" />
+            <File Id="Notice" Source="NOTICE" />
+            <File Id="Troubleshooting" Source="TROUBLESHOOTING.md" />
+            <File Id="ConfigExample" Source="packaging\config.example.json" />
+          </Component>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+
+    <!-- Registration runs as LocalSystem after the files are in place. -->
+    <CustomAction Id="RegisterProvider" FileRef="CliExe" ExeCommand="install"
+                  Execute="deferred" Impersonate="no" Return="check" />
+    <CustomAction Id="UnregisterProvider" FileRef="CliExe" ExeCommand="uninstall"
+                  Execute="deferred" Impersonate="no" Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="RegisterProvider" After="InstallFiles" Condition="NOT REMOVE" />
+      <Custom Action="UnregisterProvider" Before="RemoveFiles" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+    </InstallExecuteSequence>
+
+    <Feature Id="Main" Title="SECOTRON Azure Key Vault KSP" Level="1">
+      <ComponentRef Id="KspDll" />
+      <ComponentRef Id="Cli" />
+      <ComponentRef Id="Docs" />
+    </Feature>
+  </Package>
+</Wix>

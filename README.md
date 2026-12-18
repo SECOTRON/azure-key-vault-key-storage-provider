@@ -1,0 +1,145 @@
+<div align="center">
+
+<img src="docs/assets/secotron-logo.png" alt="SECOTRON" width="96">
+
+# SECOTRON Azure Key Vault KSP
+
+**Keep your AD CS certificate authority keys in Azure Key Vault, not on the server.**
+
+[![CI](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/actions/workflows/ci.yml/badge.svg)](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/actions/workflows/ci.yml)
+[![VM tests](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/actions/workflows/vm-tests.yml/badge.svg)](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/actions/workflows/vm-tests.yml)
+[![Release](https://img.shields.io/github/v/release/SECOTRON/azure-key-vault-key-storage-provider?sort=semver)](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/releases)
+[![License: FSL-1.1-ALv2](https://img.shields.io/badge/license-FSL--1.1--ALv2-blue)](LICENSE)
+[![Sponsor](https://img.shields.io/badge/sponsor-%E2%9D%A4-ea4aaa)](https://github.com/sponsors/thomasgeens)
+
+</div>
+
+A Windows **CNG Key Storage Provider** for Active Directory Certificate Services. AD CS signs
+certificates and CRLs as usual; every signature is an Azure Key Vault `sign` call. The private
+key **never leaves Key Vault** (Standard, Premium HSM or Managed HSM).
+
+![Architecture](docs/diagrams/architecture.png)
+
+## ✨ Why
+
+| | Key on the CA server | Network HSM appliance | **This KSP + Key Vault** |
+| --- | :---: | :---: | :---: |
+| Private key can be copied off the server | ⚠️ yes (admin, backup, malware) | ✅ no | ✅ no |
+| FIPS 140 Level 3 hardware | ❌ | ✅ | ✅ Premium / Managed HSM |
+| Upfront cost | none | €€€€ (pair + support) | **none** |
+| Running cost | none | support + rack + people | **≈ $1–$5 per key per month** ¹ |
+| Central RBAC, audit log, private endpoint | ❌ | vendor-specific | ✅ Azure native |
+
+¹ Premium HSM key; Standard keys are cheaper. See [the cost comparison](docs/TECHNICAL.md#-cost-hsm-appliance-vs-key-vault).
+
+![Which vault tier](docs/diagrams/vault-tiers.png)
+
+*Which vault tier for a CA key: Standard, Premium or Managed HSM.*
+
+## 🧩 What is supported
+
+| Feature | Status |
+| --- | --- |
+| Standalone root CA (install, issue, CRL, restart, renew with same key) | ✅ tested on every build ² |
+| RSA 2048 / 3072 / 4096 — PKCS#1 v1.5, SHA-256/384/512 | ✅ |
+| ECDSA P-256 / P-384 / P-521 | ✅ (CA on software P-256 tested) |
+| Key Vault **Standard** (software) and **Premium** (HSM) | ✅ both tested |
+| **Managed HSM** | ✅ same API (not in the test matrix) |
+| **Managed identity** (system- or user-assigned) | ✅ recommended |
+| **Service principal** (certificate or DPAPI-protected secret) | ✅ supported, [discouraged](docs/TECHNICAL.md#service-principal-discouraged) |
+| **Private endpoints**, firewalled vaults, HTTPS proxy, TLS inspection | ✅ |
+| Event Log, optional Application Insights, Datadog / Azure Monitor samples | ✅ |
+| Windows Server 2019 / 2022 / 2025, Desktop Experience and Core | 🧪 VM test matrix |
+| Enterprise / subordinate CA, OCSP responder signing | 🔜 not yet tested |
+| Creating, importing or exporting private keys | ❌ by design: create keys in Key Vault |
+| Decryption / key archival (KRA) | ❌ sign-only provider |
+
+² Every release runs the full AD CS suite on real Azure VMs, see [the test setup](docs/TECHNICAL.md#-how-it-is-tested).
+
+## 🚀 Quick start (5 steps)
+
+![Quick start](docs/diagrams/setup-quickstart.png)
+
+**1. Create the key** (HSM-backed, in a Premium vault):
+
+```bash
+az keyvault key create --vault-name kv-pki --name secotron-root-ca-r1 --kty RSA-HSM --size 4096 --ops sign
+```
+
+**2. Give the CA server access**: its managed identity gets **Key Vault Crypto User** on that key.
+
+```bash
+az role assignment create --role "Key Vault Crypto User" --assignee-object-id <vm-identity-principal-id> \
+  --assignee-principal-type ServicePrincipal \
+  --scope "$(az keyvault show -n kv-pki --query id -o tsv)/keys/secotron-root-ca-r1"
+```
+
+**3. Install** the MSI (winget: `SECOTRON.AzureKeyVaultKSP`, once listed) and write the config:
+
+```json
+// %ProgramData%\SECOTRON\AKV-KSP\config.json
+{ "keys": { "SECOTRON Root CA R1": "https://kv-pki.vault.azure.net/keys/secotron-root-ca-r1/<version>" } }
+```
+
+**4. Check** it (elevated):
+
+```powershell
+secotron-akv-ksp status     # 0 = healthy
+```
+
+**5. Install the CA** on the Key Vault key:
+
+```powershell
+Install-AdcsCertificationAuthority -CAType StandaloneRootCA `
+  -CryptoProviderName "RSA#SECOTRON Azure Key Vault Key Storage Provider" `
+  -KeyContainerName "SECOTRON Root CA R1" -HashAlgorithmName SHA256 -ValidityPeriod Years -ValidityPeriodUnits 20 -Force
+```
+
+Done. Every certificate and CRL the CA signs is now signed inside Key Vault.
+
+> **Naming.** The key container name is the CA name AD CS shows. We use the common
+> `<Org> <Role> CA <Generation>` scheme (**SECOTRON Root CA R1**, **SECOTRON IM SSL CA X1**, …);
+> see [CA naming](docs/TECHNICAL.md#ca-naming-convention).
+
+## 🔄 How a signature flows
+
+![Signing flow](docs/diagrams/signing-flow.png)
+
+## 📚 Documentation
+
+| Document | For |
+| --- | --- |
+| [docs/TECHNICAL.md](docs/TECHNICAL.md) | Requirements, full configuration reference with examples, authentication, private endpoints and proxies, Key Vault limits and retry behaviour, events, security model, cost comparison |
+| [docs/COMPLIANCE.md](docs/COMPLIANCE.md) | Standard vs Premium vs Managed HSM, and mapping to ISO 27001, NIS2, CIS, CSA CCM, CA/B Forum, PCI DSS, NIST |
+| [TROUBLESHOOTING.md](TROUBLESHOOTING.md) | Symptoms, event IDs, debug tracing, support bundle |
+| [samples/](samples) | Config examples, Datadog, Azure Monitor workbook / alerts / KQL |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Build, test, VM tests, release process |
+| [SECURITY.md](SECURITY.md) | Reporting a vulnerability |
+
+Updates: `secotron-akv-ksp check-update` tells you when a newer release exists (exit code 4).
+
+## 💖 Support the project
+
+A pair of network HSMs plus support easily costs tens of thousands of euros. If this provider
+saves you that, please consider giving back a fraction of it:
+
+- [**GitHub Sponsors**](https://github.com/sponsors/thomasgeens) (monthly or one-time)
+- [**Buy Me a Coffee**](https://www.buymeacoffee.com/thomas.geens)
+
+Companies that need an **invoice** for their sponsorship: mail
+[support@secotron.eu](mailto:support@secotron.eu) and one will be issued by SECOTRON.
+
+## ⚖️ License
+
+[Functional Source License 1.1, ALv2 Future License](LICENSE) (`FSL-1.1-ALv2`): use, modify and run
+it for your own CAs, including commercially; you may not offer it as a competing product or
+service. Each release becomes Apache 2.0 two years after publication. (Summary, not legal advice.)
+See [NOTICE](NOTICE) for third-party notices. The SECOTRON name and logo are not licensed.
+
+<div align="center">
+
+<a href="https://www.secotron.eu"><img src="docs/assets/secotron-logo.png" alt="SECOTRON" width="40"></a>
+
+Made by [SECOTRON](https://www.secotron.eu) · Thomas Geens
+
+</div>

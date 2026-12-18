@@ -1,0 +1,31 @@
+# Dependency policy, checked by `make deny`. Every third-party dependency must be under a
+# permissive license that is compatible with distributing SECOTRON Azure Key Vault KSP under
+# FSL-1.1-ALv2. Add a license here only after checking it is compatible.
+[graph]
+targets = ["x86_64-pc-windows-gnu", "x86_64-pc-windows-msvc", "aarch64-apple-darwin"]
+
+[licenses]
+confidence-threshold = 0.9
+unused-allowed-license = "allow"
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Zlib",
+  "Unicode-3.0",
+]
+
+# SECOTRON's own (unpublished) crate is FSL-1.1-ALv2; only third parties are checked.
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

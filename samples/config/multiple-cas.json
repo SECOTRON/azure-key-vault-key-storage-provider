@@ -1,0 +1,7 @@
+{
+  "keys": {
+    "SECOTRON Root CA R1": "https://kv-pki.vault.azure.net/keys/secotron-root-ca-r1/0123456789abcdef0123456789abcdef",
+    "SECOTRON IM SSL CA X1": "https://kv-pki.vault.azure.net/keys/secotron-im-ssl-ca-x1/0123456789abcdef0123456789abcdef",
+    "SECOTRON SSL Interception CA S1": "https://kv-pki-proxy.vault.azure.net/keys/secotron-ssl-interception-ca-s1/0123456789abcdef0123456789abcdef"
+  }
+}

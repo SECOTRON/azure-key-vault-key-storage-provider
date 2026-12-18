@@ -1,0 +1,53 @@
+variable "location" {
+  description = "Azure region"
+  type        = string
+  default     = "westeurope"
+}
+
+variable "name_prefix" {
+  description = "Prefix for resource names"
+  type        = string
+  default     = "akvksp"
+}
+
+variable "vm_size" {
+  description = "Windows VM size. Standard_B2ms is capacity-restricted for this subscription in westeurope."
+  type        = string
+  default     = "Standard_D2s_v7"
+}
+
+variable "shutdown_time" {
+  description = "Daily VM auto-shutdown time (HHMM, UTC), a safety net for forgotten VMs"
+  type        = string
+  default     = "1900"
+}
+
+variable "run_id" {
+  description = "Optional suffix so parallel CI runs get isolated environments. Empty = single shared dev environment."
+  type        = string
+  default     = ""
+}
+
+variable "enable_app_insights" {
+  description = "Create a Log Analytics workspace + Application Insights for test telemetry (optional)"
+  type        = bool
+  default     = true
+}
+
+variable "existing_resource_group" {
+  description = "Deploy into this existing resource group instead of creating one (CI uses a dedicated, pre-created group)"
+  type        = string
+  default     = ""
+}
+
+variable "vm_image_sku" {
+  description = "Windows Server image SKU (publisher MicrosoftWindowsServer, offer WindowsServer). Gen2 images only, the default VM size requires them."
+  type        = string
+  default     = "2022-datacenter-azure-edition"
+}
+
+variable "purge_vaults" {
+  description = "Purge soft-deleted vaults on destroy. CI leaves them to expire, so its identity needs no subscription-wide purge right."
+  type        = bool
+  default     = true
+}

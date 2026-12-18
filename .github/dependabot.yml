@@ -1,0 +1,47 @@
+# Weekly dependency updates with a 7-day cooldown (lets the ecosystem catch bad releases first).
+# Commit prefixes decide release impact (see CONTRIBUTING.md):
+#   fix(deps)  -> shipped in the DLL/CLI, produces a patch release
+#   ci(deps)   -> CI or test infrastructure only, no release
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: fix
+      include: scope
+    labels: [dependencies, rust]
+    groups:
+      rust:
+        patterns: ["*"]
+        update-types: [minor, patch]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: ci
+      include: scope
+    labels: [dependencies, github-actions]
+    groups:
+      actions:
+        patterns: ["*"]
+
+  - package-ecosystem: terraform
+    directory: /infra
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: ci
+      include: scope
+    labels: [dependencies, infra]

@@ -1,0 +1,278 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-linux:
+    name: Rust (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Format
+        id: fmt
+        run: cargo fmt --check
+      - name: Clippy
+        id: clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Unit tests
+        id: test
+        run: cargo test 2>&1 | tee target/test.log
+      - name: Summary
+        if: always()
+        env:
+          FMT: ${{ steps.fmt.outcome }}
+          CLIPPY: ${{ steps.clippy.outcome }}
+          TEST: ${{ steps.test.outcome }}
+        run: |
+          . scripts/ci/summary.sh
+          {
+            printf '## Rust on Linux\n\n| Check | Result |\n| --- | --- |\n'
+            printf '| cargo fmt | %s |\n' "$(result_label "$FMT")"
+            printf '| cargo clippy (-D warnings) | %s |\n' "$(result_label "$CLIPPY")"
+            printf '| cargo test | %s |\n' "$(result_label "$TEST")"
+            if [ -f target/test.log ]; then
+              printf '\n%s\n' "$(grep -E '^test result:' target/test.log | head -3 | sed 's/^/    /')"
+            fi
+          } | summary
+
+  rust-windows:
+    name: Rust (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Clippy (Windows code paths)
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Unit tests on Windows
+        run: cargo test
+      - name: Release build (MSVC)
+        run: cargo build --release
+      - name: MSI (same definition as releases)
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          New-Item -ItemType Directory -Force dist | Out-Null
+          wix build packaging/wix/Product.wxs -arch x64 -d Version=0.0.0 -d BinDir=target/release -o dist/ci-check.msi
+          if (-not (Test-Path dist/ci-check.msi)) { throw 'MSI was not produced' }
+      - name: Check the DLL export
+        shell: pwsh
+        run: |
+          $dumpbin = Get-ChildItem "${env:ProgramFiles}\Microsoft Visual Studio" -Recurse -Filter dumpbin.exe -ErrorAction SilentlyContinue | Where-Object FullName -match 'Hostx64\\x64' | Select-Object -First 1
+          $exports = & $dumpbin.FullName /exports target\release\secotron_akv_ksp.dll | Out-String
+          if ($exports -notmatch 'GetKeyStorageInterface') { throw 'GetKeyStorageInterface is not exported' }
+          "| Artifact | Size |`n| --- | --- |" | Out-File -Append $env:GITHUB_STEP_SUMMARY
+          Get-Item target\release\secotron_akv_ksp.dll, target\release\secotron-akv-ksp.exe | ForEach-Object { "| `$($_.Name)` | {0:N0} KB |" -f ($_.Length / 1KB) } | Out-File -Append $env:GITHUB_STEP_SUMMARY
+
+  cross:
+    name: Cross-build (MinGW)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64
+          rustup target add x86_64-pc-windows-gnu
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build
+        run: cargo build --release --target x86_64-pc-windows-gnu
+      - name: Check the DLL export
+        run: grep -q GetKeyStorageInterface <<<"$(x86_64-w64-mingw32-objdump -p target/x86_64-pc-windows-gnu/release/secotron_akv_ksp.dll)"
+
+  coverage:
+    name: Coverage
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: rustup component add llvm-tools-preview
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: cargo-llvm-cov
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Measure
+        run: cargo llvm-cov --summary-only | tee target/coverage.txt
+      - name: Summary
+        if: always()
+        run: |
+          . scripts/ci/summary.sh
+          total=$(grep -E '^TOTAL' target/coverage.txt || true)
+          {
+            printf '## Coverage (unit tests)\n\n| Region | Function | Line |\n| --- | --- | --- |\n'
+            echo "$total" | awk '{ printf "| %s | %s | %s |\n", $4, $7, $10 }'
+          } | summary
+          details 'Per-file coverage' target/coverage.txt 40
+
+  deny:
+    name: Dependency policy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: cargo-deny
+      - name: cargo deny
+        run: cargo deny check 2>&1 | tee deny.log
+      - name: Summary
+        if: always()
+        run: |
+          . scripts/ci/summary.sh
+          { printf '## Dependency policy (cargo-deny)\n\n'; grep -E '(advisories|bans|licenses|sources) (ok|FAILED)' deny.log | sed 's/^/    /'; } | summary
+
+  powershell:
+    name: PowerShell
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Parse, analyse and test
+        shell: pwsh
+        run: |
+          $errors = 0
+          foreach ($f in Get-ChildItem -Recurse -Filter *.ps1 -Path scripts, tests -ErrorAction SilentlyContinue) {
+            $e = $null; [void][System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$null, [ref]$e)
+            foreach ($x in $e) { Write-Output "::error file=$($f.FullName),line=$($x.Extent.StartLineNumber)::$($x.Message)"; $errors++ }
+          }
+          Install-Module PSScriptAnalyzer -Scope CurrentUser -Force
+          $findings = Invoke-ScriptAnalyzer -Path scripts -Recurse -Severity Error
+          $findings | ForEach-Object { Write-Output "::error file=$($_.ScriptPath),line=$($_.Line)::$($_.RuleName): $($_.Message)" }
+          $pester = Invoke-Pester -Path tests/powershell -PassThru -Output Detailed
+          "## PowerShell`n`n| Check | Result |`n| --- | --- |" | Out-File -Append $env:GITHUB_STEP_SUMMARY
+          "| Parse all scripts | $(if ($errors) { '❌ ' + $errors + ' errors' } else { '✅ Passed' }) |" | Out-File -Append $env:GITHUB_STEP_SUMMARY
+          "| PSScriptAnalyzer (errors) | $(if ($findings) { '❌ ' + @($findings).Count } else { '✅ Passed' }) |" | Out-File -Append $env:GITHUB_STEP_SUMMARY
+          "| Pester | $(if ($pester.FailedCount) { '❌ ' + $pester.FailedCount + ' failed' } else { '✅ ' + $pester.PassedCount + ' passed' }) |" | Out-File -Append $env:GITHUB_STEP_SUMMARY
+          if ($errors -or $findings -or $pester.FailedCount) { exit 1 }
+
+  shell:
+    name: Shell scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: shellcheck
+        run: shellcheck -x scripts/*/*.sh
+
+  workflows:
+    name: Workflow security
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: actionlint,zizmor
+      - name: actionlint
+        run: actionlint
+      - name: zizmor
+        run: zizmor --offline --format plain .github/workflows
+
+  infra:
+    name: Test infrastructure (OpenTofu)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        with:
+          tofu_wrapper: false
+      - name: fmt and validate
+        run: |
+          tofu -chdir=infra fmt -check -recursive
+          tofu -chdir=infra init -backend=false -input=false
+          tofu -chdir=infra validate
+
+  secrets:
+    name: Secret scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: gitleaks (full history)
+        env:
+          VERSION: 8.30.1
+        run: |
+          curl -fsSLO "https://github.com/gitleaks/gitleaks/releases/download/v${VERSION}/gitleaks_${VERSION}_linux_x64.tar.gz"
+          curl -fsSLO "https://github.com/gitleaks/gitleaks/releases/download/v${VERSION}/gitleaks_${VERSION}_checksums.txt"
+          grep "linux_x64.tar.gz" "gitleaks_${VERSION}_checksums.txt" | sha256sum -c -
+          tar -xzf "gitleaks_${VERSION}_linux_x64.tar.gz" gitleaks
+          ./gitleaks git --redact --no-banner .
+
+  pr-title:
+    name: PR title (Conventional Commits)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    steps:
+      - uses: amannn/action-semantic-pull-request@66e72920af32222769c386d81f89656ebcb6d6d5 # v6.1.4
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+
+  dependency-review:
+    name: Dependency review
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          fail-on-severity: moderate
+          comment-summary-in-pr: never
+
+  gate:
+    name: CI gate
+    if: always()
+    needs: [rust-linux, rust-windows, cross, coverage, deny, powershell, shell, workflows, infra, secrets, pr-title, dependency-review]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Summarise and decide
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          . scripts/ci/summary.sh
+          { printf '## CI gate\n\n| Job | Result |\n| --- | --- |\n'
+            echo "$RESULTS" | jq -r 'to_entries[] | "\(.key) \(.value.result)"' | while read -r job result; do
+              printf '| %s | %s |\n' "$job" "$(result_label "$result")"
+            done; } | summary
+          # Skipped is fine (PR-only jobs on pushes); anything else that is not success fails the gate.
+          if echo "$RESULTS" | jq -e 'to_entries | map(.value.result) | any(. != "success" and . != "skipped")' >/dev/null; then
+            echo "::error::one or more required jobs failed"
+            exit 1
+          fi

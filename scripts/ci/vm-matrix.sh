@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Backticks in printf formats are Markdown code spans, not command substitution.
+# shellcheck disable=SC2016
+# Runs the on-VM suite once per CA key on an already provisioned test environment and writes
+# a job summary. Used by the "VM tests" workflow; also works locally after `make vm-up`.
+#
+# Env: CA_KEYS   space-separated keys to build the test CA on (default: StdRsa PremRsa StdEc)
+#      IMAGE     label for the summary (e.g. 2022-datacenter-azure-edition)
+set -uo pipefail
+cd "$(dirname "$0")/../.." || exit 1
+# shellcheck source=scripts/ci/summary.sh
+. scripts/ci/summary.sh
+
+keys="${CA_KEYS:-StdRsa PremRsa StdEc}"
+image="${IMAGE:-$(tofu -chdir=infra output -raw vm_image_sku 2>/dev/null || echo unknown)}"
+mkdir -p target
+overall=0
+
+{
+  printf '## On-VM tests: `%s`\n\n' "$image"
+  printf '| CA key | Result | Steps | Duration |\n| --- | --- | --- | --- |\n'
+} | summary
+
+for k in $keys; do
+  start=$(date +%s)
+  KEEP_VM=1 RESET_CA=1 CA_KEY="$k" ./scripts/azure/test.sh > "target/vm-$k.out" 2>&1
+  rc=$?
+  secs=$(( $(date +%s) - start ))
+  steps=$(grep -E '^[0-9]+ steps, [0-9]+ passed, [0-9]+ failed' "target/vm-$k.out" | tail -1)
+  if [ $rc -eq 0 ]; then res=success; else res=failure; overall=1; fi
+  printf '| %s | %s | %s | %ss |\n' "$k" "$(result_label $res)" "${steps:-no result}" "$secs" | summary
+done
+
+# The README quick start and TROUBLESHOOTING commands, exactly as documented.
+if [ "${DOCS_TEST:-1}" = 1 ]; then
+  start=$(date +%s)
+  KEEP_VM=1 ./scripts/azure/docs-test.sh > target/vm-docs.out 2>&1
+  rc=$?
+  secs=$(( $(date +%s) - start ))
+  steps=$(grep -E '^[0-9]+ steps, [0-9]+ passed, [0-9]+ failed' target/vm-docs.out | tail -1)
+  if [ $rc -eq 0 ]; then res=success; else res=failure; overall=1; fi
+  printf '| docs (README + TROUBLESHOOTING) | %s | %s | %ss |\n' "$(result_label $res)" "${steps:-no result}" "$secs" | summary
+  keys="$keys docs"
+fi
+
+for k in $keys; do
+  if grep -q '^FAIL ' "target/vm-$k.out"; then
+    { printf '\n### Failures with `%s`\n\n' "$k"; grep '^FAIL ' "target/vm-$k.out" | sort -u | sed 's/^/- /'; } | summary
+  fi
+  details "Full output with $k" "target/vm-$k.out" 120
+done
+exit $overall

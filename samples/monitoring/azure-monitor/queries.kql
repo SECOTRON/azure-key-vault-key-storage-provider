@@ -1,0 +1,85 @@
+// SECOTRON Azure Key Vault KSP - sample KQL queries
+//
+// (a) runs against a Log Analytics workspace fed by dcr-windows-events.json
+//     (table: Event).
+// (b)-(e) run against the Application Insights resource configured in the
+//     KSP's config.json (table: customEvents). For a workspace-based
+//     Application Insights resource queried from the workspace instead, use the
+//     AppEvents table (Name, Properties, Measurements, AppRoleName columns).
+//
+// Run each query on its own (select it and press "Run").
+
+
+// (a) KSP warnings and errors by event ID over time (Event table, from the DCR)
+//     101 ConfigError, 200 KeyVaultUnavailable, 201 KeyVaultThrottled,
+//     202 KeyVaultAccessDenied, 203 KeyNotFound, 204 KeyNotConfigured,
+//     206 KeyCreationRefused, 300 TokenFailure, 400 SignFailed, 900 InternalError
+Event
+| where TimeGenerated > ago(7d)
+| where EventLog == "Application" and Source == "SECOTRON-AKV-KSP"
+| where EventLevelName in ("Error", "Warning")
+| summarize Events = count() by bin(TimeGenerated, 1h), EventID = tostring(EventID)
+| render timechart
+
+
+// (a2) Latest KSP errors with full message, per computer (Event table)
+Event
+| where TimeGenerated > ago(24h)
+| where Source == "SECOTRON-AKV-KSP" and EventLevelName == "Error"
+| project TimeGenerated, Computer, EventID, RenderedDescription
+| order by TimeGenerated desc
+
+
+// (b) Signing latency p50 / p95 / p99 per signature scheme (App Insights)
+customEvents
+| where timestamp > ago(24h)
+| where cloud_RoleName == "secotron-akv-ksp"
+| where name == "SignCompleted"
+| extend scheme = tostring(customDimensions.scheme),
+         durationMs = toreal(customMeasurements.durationMs)
+| summarize p50 = percentile(durationMs, 50),
+            p95 = percentile(durationMs, 95),
+            p99 = percentile(durationMs, 99),
+            signatures = count()
+          by scheme
+| order by signatures desc
+
+
+// (b2) Signing latency p95 per scheme over time (App Insights)
+customEvents
+| where timestamp > ago(24h)
+| where cloud_RoleName == "secotron-akv-ksp" and name == "SignCompleted"
+| extend scheme = tostring(customDimensions.scheme),
+         durationMs = toreal(customMeasurements.durationMs)
+| summarize p95 = percentile(durationMs, 95) by bin(timestamp, 15m), scheme
+| render timechart
+
+
+// (c) Throttling (HTTP 429) events per vault (App Insights)
+//     Every throttled attempt is sent to App Insights (the 60 s rate limit only
+//     applies to the Event Log).
+customEvents
+| where timestamp > ago(24h)
+| where cloud_RoleName == "secotron-akv-ksp" and name == "KeyVaultThrottled"
+| extend vault = tostring(customDimensions.vault),
+         retryDelayMs = toreal(customMeasurements.retryDelayMs)
+| summarize throttled = count(), avgRetryDelayMs = avg(retryDelayMs) by vault, cloud_RoleInstance
+| order by throttled desc
+
+
+// (d) Failures by event name and message (App Insights)
+customEvents
+| where timestamp > ago(24h)
+| where cloud_RoleName == "secotron-akv-ksp"
+| where tostring(customDimensions.level) == "Error"
+| summarize failures = count(), lastSeen = max(timestamp)
+          by name, message = tostring(customDimensions.message), cloud_RoleInstance
+| order by failures desc
+
+
+// (e) Signatures per hour, per machine (App Insights)
+customEvents
+| where timestamp > ago(7d)
+| where cloud_RoleName == "secotron-akv-ksp" and name == "SignCompleted"
+| summarize signatures = count() by bin(timestamp, 1h), cloud_RoleInstance
+| render timechart

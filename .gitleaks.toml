@@ -1,0 +1,13 @@
+# Extends the default rules; only allow-lists obviously fake values used in tests.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "test fixtures and placeholder identifiers"
+paths = [
+  '''tests/fixtures/.*\.der''',
+]
+regexes = [
+  '''00000000-1111-2222-3333-444444444444''',
+  '''InstrumentationKey=k(-1)?;''',
+]

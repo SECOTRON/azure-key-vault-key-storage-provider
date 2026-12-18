@@ -1,0 +1,28 @@
+# Datadog Agent: collect SECOTRON Azure Key Vault KSP events from the Windows
+# Application event log.
+#
+# Install: copy this file to
+#   C:\ProgramData\Datadog\conf.d\win32_event_log.d\conf.yaml
+# (merge with an existing file if you already collect other channels), make sure
+# `logs_enabled: true` is set in C:\ProgramData\Datadog\datadog.yaml, then
+# restart the Agent:
+#   & "$env:ProgramFiles\Datadog\Datadog Agent\bin\agent.exe" restart-service
+#
+# This file only uses the Agent's *logs* configuration (no metric check
+# instances are needed).
+
+logs:
+  - type: windows_event
+    # The KSP writes to the classic "Application" log.
+    channel_path: Application
+    # Tags used by the sample monitors in ../../monitors.json.
+    source: secotron-akv-ksp
+    service: secotron-akv-ksp
+    sourcecategory: windowsevent
+    log_processing_rules:
+      # The Application log is busy; only ship events whose provider is the KSP.
+      # The Agent renders each event (including System.Provider.Name) before the
+      # rule is applied, so a plain string match on the provider name works.
+      - type: include_at_match
+        name: only_secotron_akv_ksp
+        pattern: SECOTRON-AKV-KSP

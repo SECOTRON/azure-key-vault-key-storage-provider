@@ -1,0 +1,5 @@
+{
+  "keys": {
+    "SECOTRON Root CA R1": "https://mhsm-pki.managedhsm.azure.net/keys/secotron-root-ca-r1/0123456789abcdef0123456789abcdef"
+  }
+}

@@ -1,0 +1,169 @@
+{
+  "version": "Notebook/1.0",
+  "items": [
+    {
+      "type": 1,
+      "content": {
+        "json": "## SECOTRON Azure Key Vault KSP\nSigning volume, latency, failures and Key Vault throttling reported by the KSP to Application Insights (`customEvents`, cloud role `secotron-akv-ksp`)."
+      },
+      "name": "header"
+    },
+    {
+      "type": 9,
+      "content": {
+        "version": "KqlParameterItem/1.0",
+        "crossComponentResources": [],
+        "parameters": [
+          {
+            "id": "7c1d2f0e-5b1a-4c55-9a43-2f6f0d8e3a11",
+            "version": "KqlParameterItem/1.0",
+            "name": "TimeRange",
+            "label": "Time range",
+            "type": 4,
+            "isRequired": true,
+            "value": {
+              "durationMs": 86400000
+            },
+            "typeSettings": {
+              "selectableValues": [
+                {
+                  "durationMs": 3600000
+                },
+                {
+                  "durationMs": 14400000
+                },
+                {
+                  "durationMs": 43200000
+                },
+                {
+                  "durationMs": 86400000
+                },
+                {
+                  "durationMs": 259200000
+                },
+                {
+                  "durationMs": 604800000
+                },
+                {
+                  "durationMs": 2592000000
+                }
+              ],
+              "allowCustom": true
+            }
+          }
+        ],
+        "style": "pills",
+        "queryType": 0,
+        "resourceType": "microsoft.insights/components"
+      },
+      "name": "parameters"
+    },
+    {
+      "type": 3,
+      "content": {
+        "version": "KqlItem/1.0",
+        "query": "customEvents\n| where timestamp {TimeRange}\n| where cloud_RoleName == \"secotron-akv-ksp\"\n| summarize Signatures = countif(name == \"SignCompleted\"),\n            Failures = countif(tostring(customDimensions.level) == \"Error\"),\n            Throttled = countif(name == \"KeyVaultThrottled\"),\n            P95LatencyMs = round(percentileif(toreal(customMeasurements.durationMs), 95, name == \"SignCompleted\"), 1)\n| project Metric = pack_array(\"Signatures\", \"Failures\", \"Throttling events\", \"p95 latency (ms)\"),\n          Value = pack_array(Signatures, Failures, Throttled, P95LatencyMs)\n| mv-expand Metric to typeof(string), Value to typeof(real)",
+        "size": 0,
+        "title": "Overview",
+        "timeContext": {
+          "durationMs": 86400000
+        },
+        "timeContextFromParameter": "TimeRange",
+        "queryType": 0,
+        "resourceType": "microsoft.insights/components",
+        "visualization": "tiles",
+        "tileSettings": {
+          "titleContent": {
+            "columnMatch": "Metric",
+            "formatter": 1
+          },
+          "leftContent": {
+            "columnMatch": "Value",
+            "formatter": 12,
+            "formatOptions": {
+              "palette": "auto"
+            }
+          },
+          "showBorder": false
+        }
+      },
+      "name": "tiles"
+    },
+    {
+      "type": 3,
+      "content": {
+        "version": "KqlItem/1.0",
+        "query": "customEvents\n| where timestamp {TimeRange}\n| where cloud_RoleName == \"secotron-akv-ksp\"\n| where name == \"SignCompleted\"\n| extend scheme = tostring(customDimensions.scheme), durationMs = toreal(customMeasurements.durationMs)\n| summarize p95 = percentile(durationMs, 95) by bin(timestamp, {TimeRange:grain}), scheme",
+        "size": 0,
+        "title": "Signing latency p95 (ms) by scheme",
+        "timeContext": {
+          "durationMs": 86400000
+        },
+        "timeContextFromParameter": "TimeRange",
+        "queryType": 0,
+        "resourceType": "microsoft.insights/components",
+        "visualization": "timechart"
+      },
+      "name": "latency",
+      "customWidth": "50"
+    },
+    {
+      "type": 3,
+      "content": {
+        "version": "KqlItem/1.0",
+        "query": "customEvents\n| where timestamp {TimeRange}\n| where cloud_RoleName == \"secotron-akv-ksp\"\n| where name == \"SignCompleted\"\n| summarize Signatures = count() by bin(timestamp, {TimeRange:grain}), cloud_RoleInstance",
+        "size": 0,
+        "title": "Signatures over time by machine",
+        "timeContext": {
+          "durationMs": 86400000
+        },
+        "timeContextFromParameter": "TimeRange",
+        "queryType": 0,
+        "resourceType": "microsoft.insights/components",
+        "visualization": "barchart"
+      },
+      "name": "signatures",
+      "customWidth": "50"
+    },
+    {
+      "type": 3,
+      "content": {
+        "version": "KqlItem/1.0",
+        "query": "customEvents\n| where timestamp {TimeRange}\n| where cloud_RoleName == \"secotron-akv-ksp\"\n| where tostring(customDimensions.level) == \"Error\"\n| summarize Count = count(), LastSeen = max(timestamp) by Event = name, Message = tostring(customDimensions.message), Machine = cloud_RoleInstance\n| order by Count desc",
+        "size": 0,
+        "title": "Failures by event and message",
+        "timeContext": {
+          "durationMs": 86400000
+        },
+        "timeContextFromParameter": "TimeRange",
+        "queryType": 0,
+        "resourceType": "microsoft.insights/components",
+        "visualization": "table"
+      },
+      "name": "failures",
+      "customWidth": "50"
+    },
+    {
+      "type": 3,
+      "content": {
+        "version": "KqlItem/1.0",
+        "query": "customEvents\n| where timestamp {TimeRange}\n| where cloud_RoleName == \"secotron-akv-ksp\"\n| where name == \"KeyVaultThrottled\"\n| extend Vault = tostring(customDimensions.vault)\n| summarize Throttled = count(), AvgRetryDelayMs = round(avg(toreal(customMeasurements.retryDelayMs)), 0) by Vault\n| order by Throttled desc",
+        "size": 0,
+        "title": "Throttling (HTTP 429) by vault",
+        "timeContext": {
+          "durationMs": 86400000
+        },
+        "timeContextFromParameter": "TimeRange",
+        "queryType": 0,
+        "resourceType": "microsoft.insights/components",
+        "visualization": "table"
+      },
+      "name": "throttling",
+      "customWidth": "50"
+    }
+  ],
+  "fallbackResourceIds": [
+    "Azure Monitor"
+  ],
+  "$schema": "https://github.com/Microsoft/Application-Insights-Workbooks/blob/master/schema/workbook.json"
+}

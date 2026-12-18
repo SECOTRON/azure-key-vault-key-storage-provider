@@ -1,0 +1,1341 @@
+//! CNG key storage provider entry points (`GetKeyStorageInterface` and the function table).
+//!
+//! Everything here is a thin shim: validate pointers, map handles, call `provider`, copy
+//! results out. No panic may unwind into ncrypt, so each entry point goes through `run`.
+
+use crate::diag::{self, id, Event, Level};
+use crate::error::{KspError, STATUS_OK};
+use crate::provider::{Key, Provider, Template, ALGORITHMS, PROVIDER_NAME};
+use crate::runtime;
+use crate::wide::{from_pcwstr, to_wide};
+use std::any::Any;
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use windows_sys::core::PCWSTR;
+use windows_sys::Win32::Foundation::{
+    HANDLE, NTE_INTERNAL_ERROR, NTE_INVALID_PARAMETER, NTE_NOT_SUPPORTED, NTSTATUS,
+};
+use windows_sys::Win32::Security::Cryptography::{
+    BCryptBufferDesc, NCryptAlgorithmName, NCryptKeyName, AT_KEYEXCHANGE, AT_SIGNATURE,
+    BCRYPT_INTERFACE_VERSION, NCRYPT_ASYMMETRIC_ENCRYPTION_INTERFACE, NCRYPT_KEY_HANDLE,
+    NCRYPT_KEY_STORAGE_FUNCTION_TABLE, NCRYPT_MACHINE_KEY_FLAG, NCRYPT_PERSIST_ONLY_FLAG,
+    NCRYPT_PROV_HANDLE, NCRYPT_SECRET_HANDLE, NCRYPT_SIGNATURE_INTERFACE,
+    NCRYPT_SIGNATURE_OPERATION, NCRYPT_SILENT_FLAG,
+};
+
+// ---------------------------------------------------------------------------------------
+// Handle tables and allocation registry
+//
+// ncrypt hands our handles back verbatim, and a buggy caller could pass garbage. Handles
+// are therefore opaque counters looked up in a table, never raw pointers.
+// ---------------------------------------------------------------------------------------
+
+struct HandleTable<T> {
+    next: AtomicUsize,
+    map: OnceLock<Mutex<HashMap<usize, Arc<T>>>>,
+}
+
+impl<T> HandleTable<T> {
+    const fn new() -> Self {
+        Self {
+            next: AtomicUsize::new(1),
+            map: OnceLock::new(),
+        }
+    }
+
+    fn map(&self) -> MutexGuard<'_, HashMap<usize, Arc<T>>> {
+        self.map
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn insert(&self, v: T) -> usize {
+        let h = self.next.fetch_add(1, Ordering::Relaxed);
+        self.map().insert(h, Arc::new(v));
+        h
+    }
+
+    fn get(&self, h: usize) -> Result<Arc<T>, KspError> {
+        self.map().get(&h).cloned().ok_or(KspError::InvalidHandle)
+    }
+
+    fn remove(&self, h: usize) -> Result<(), KspError> {
+        self.map()
+            .remove(&h)
+            .map(|_| ())
+            .ok_or(KspError::InvalidHandle)
+    }
+}
+
+/// A key handle is either a real Key Vault key or a capability-probing template.
+enum KeyObj {
+    Real(Key),
+    Template(Mutex<Template>),
+}
+
+struct KeyEntry {
+    provider: usize,
+    obj: KeyObj,
+}
+
+impl KeyEntry {
+    /// The Key Vault key behind this handle; templates have no key material.
+    fn key(&self) -> Result<&Key, KspError> {
+        match &self.obj {
+            KeyObj::Real(k) => Ok(k),
+            KeyObj::Template(_) => Err(KspError::NotSupported("key template has no key material")),
+        }
+    }
+
+    fn label(&self) -> String {
+        match &self.obj {
+            KeyObj::Real(k) => format!("{:?}", k.name),
+            KeyObj::Template(t) => format!(
+                "<template {}>",
+                t.lock().map(|t| t.algorithm).unwrap_or("?")
+            ),
+        }
+    }
+}
+
+static PROVIDERS: HandleTable<Provider> = HandleTable::new();
+static KEYS: HandleTable<KeyEntry> = HandleTable::new();
+
+/// Memory handed to ncrypt (key names, algorithm lists, enumeration state) stays owned
+/// here until ncrypt calls `NCryptFreeBuffer` with the same pointer.
+struct Alloc(Box<dyn Any>);
+// SAFETY: the registry is only touched under its mutex; the raw pointers inside the boxed
+// values point into heap buffers owned by the same value.
+unsafe impl Send for Alloc {}
+
+static ALLOCS: Mutex<Option<HashMap<usize, Alloc>>> = Mutex::new(None);
+
+fn allocs() -> MutexGuard<'static, Option<HashMap<usize, Alloc>>> {
+    ALLOCS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn register(addr: usize, value: Box<dyn Any>) {
+    allocs()
+        .get_or_insert_with(HashMap::new)
+        .insert(addr, Alloc(value));
+}
+
+#[repr(C)]
+struct KeyNameAlloc {
+    name: NCryptKeyName, // first field: the struct's address is the NCryptKeyName's address
+    _name_w: Vec<u16>,
+    _alg_w: Vec<u16>,
+}
+
+struct AlgListAlloc {
+    _list: Vec<NCryptAlgorithmName>,
+    _strings: Vec<Vec<u16>>,
+}
+
+struct EnumState {
+    provider: usize,
+    names: Vec<String>,
+    next: usize,
+}
+
+// ---------------------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------------------
+
+/// Runs an entry point body: panics and errors become status codes.
+fn run(what: &str, f: impl FnOnce() -> Result<(), KspError>) -> i32 {
+    let status = run_inner(what, f);
+    diag::trace(what, status);
+    status
+}
+
+fn run_inner(what: &str, f: impl FnOnce() -> Result<(), KspError>) -> i32 {
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(Ok(())) => STATUS_OK,
+        Ok(Err(e)) => {
+            match &e {
+                KspError::NoMoreItems => {}
+                // Backend problems are reported with detail where they happen; this covers
+                // the rest of the internal failures (e.g. an unreadable config at load).
+                KspError::Internal(m) if what == "OpenProvider" => diag::emit(Event::new(
+                    id::CONFIG_ERROR,
+                    "ConfigError",
+                    Level::Error,
+                    format!("The Azure Key Vault KSP could not start: {m}"),
+                )),
+                other => diag::debug(&format!("{what}: {other}")),
+            }
+            e.status()
+        }
+        Err(_) => {
+            diag::emit(Event::new(
+                id::INTERNAL_ERROR,
+                "InternalError",
+                Level::Error,
+                format!("Unexpected internal error in {what}; the operation was failed safely."),
+            ));
+            NTE_INTERNAL_ERROR
+        }
+    }
+}
+
+/// Copies `data` to a caller buffer using the CNG size-query convention.
+///
+/// # Safety
+/// `pcb` must be writable; `pb` must be null or valid for `cb` bytes.
+unsafe fn write_out(data: &[u8], pb: *mut u8, cb: u32, pcb: *mut u32) -> Result<(), KspError> {
+    if pcb.is_null() {
+        return Err(KspError::InvalidParameter("pcbResult"));
+    }
+    // SAFETY: checked non-null above.
+    unsafe { *pcb = data.len() as u32 };
+    if pb.is_null() {
+        return Ok(());
+    }
+    if (cb as usize) < data.len() {
+        return Err(KspError::BufferTooSmall);
+    }
+    // SAFETY: caller guarantees `pb` is valid for `cb >= data.len()` bytes.
+    unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), pb, data.len()) };
+    Ok(())
+}
+
+fn pcwstr(p: PCWSTR, what: &'static str) -> Result<String, KspError> {
+    // SAFETY: ncrypt passes NUL-terminated strings for string parameters.
+    unsafe { from_pcwstr(p) }.ok_or(KspError::InvalidParameter(what))
+}
+
+// ---------------------------------------------------------------------------------------
+// Implemented entry points
+// ---------------------------------------------------------------------------------------
+
+unsafe extern "system" fn open_provider(
+    ph: *mut NCRYPT_PROV_HANDLE,
+    name: PCWSTR,
+    _flags: u32,
+) -> i32 {
+    run("OpenProvider", || {
+        if ph.is_null() {
+            return Err(KspError::InvalidParameter("phProvider"));
+        }
+        // SAFETY: ncrypt passes a NUL-terminated name or null.
+        if let Some(n) = unsafe { from_pcwstr(name) } {
+            if !n.eq_ignore_ascii_case(PROVIDER_NAME) {
+                return Err(KspError::InvalidParameter("provider name"));
+            }
+        }
+        let config = runtime::config()?;
+        runtime::init_diagnostics(&config);
+        let keys = config.keys.len();
+        let provider = Provider::new(runtime::backend(&config), config);
+        // Applications open the provider once per key operation; announce it once per process.
+        static ANNOUNCED: std::sync::Once = std::sync::Once::new();
+        ANNOUNCED.call_once(|| {
+            diag::emit(
+                Event::new(
+                    id::PROVIDER_LOADED,
+                    "ProviderLoaded",
+                    Level::Info,
+                    format!("{PROVIDER_NAME} loaded with {keys} configured key(s)."),
+                )
+                .prop("version", env!("CARGO_PKG_VERSION"))
+                .measure("keys", keys as f64),
+            )
+        });
+        // SAFETY: checked non-null above.
+        unsafe { *ph = PROVIDERS.insert(provider) };
+        Ok(())
+    })
+}
+
+unsafe extern "system" fn free_provider(hprov: NCRYPT_PROV_HANDLE) -> i32 {
+    run("FreeProvider", || PROVIDERS.remove(hprov))
+}
+
+unsafe extern "system" fn open_key(
+    hprov: NCRYPT_PROV_HANDLE,
+    phkey: *mut NCRYPT_KEY_HANDLE,
+    name: PCWSTR,
+    key_spec: u32,
+    flags: u32,
+) -> i32 {
+    run("OpenKey", || {
+        let provider = PROVIDERS.get(hprov)?;
+        if phkey.is_null() {
+            return Err(KspError::InvalidParameter("phKey"));
+        }
+        if flags & !(NCRYPT_SILENT_FLAG | NCRYPT_MACHINE_KEY_FLAG | NCRYPT_PERSIST_ONLY_FLAG) != 0 {
+            diag::detail(|| format!("unsupported flags=0x{flags:X}"));
+            return Err(KspError::BadFlags);
+        }
+        if ![0, AT_KEYEXCHANGE, AT_SIGNATURE].contains(&key_spec) {
+            return Err(KspError::InvalidParameter("dwLegacyKeySpec"));
+        }
+        let name = pcwstr(name, "pszKeyName")?;
+        diag::detail(|| format!("name={name:?} legacyKeySpec={key_spec} flags=0x{flags:X}"));
+        let key = provider.open_key(&name).inspect_err(|e| {
+            diag::debug(&format!(
+                "OpenKey({name:?}, spec={key_spec}, flags=0x{flags:X}) refused: {e}"
+            ))
+        })?;
+        let h = KEYS.insert(KeyEntry {
+            provider: hprov,
+            obj: KeyObj::Real(key),
+        });
+        // SAFETY: checked non-null above.
+        unsafe { *phkey = h };
+        Ok(())
+    })
+}
+
+unsafe extern "system" fn free_key(hprov: NCRYPT_PROV_HANDLE, hkey: NCRYPT_KEY_HANDLE) -> i32 {
+    run("FreeKey", || {
+        PROVIDERS.get(hprov)?;
+        KEYS.remove(hkey)
+    })
+}
+
+unsafe extern "system" fn free_buffer(p: *mut c_void) -> i32 {
+    run("FreeBuffer", || {
+        if p.is_null() {
+            return Ok(());
+        }
+        match allocs().as_mut().and_then(|m| m.remove(&(p as usize))) {
+            Some(_) => Ok(()),
+            None => Err(KspError::InvalidParameter(
+                "pvInput not allocated by this provider",
+            )),
+        }
+    })
+}
+
+unsafe extern "system" fn get_provider_property(
+    hprov: NCRYPT_PROV_HANDLE,
+    prop: PCWSTR,
+    pb: *mut u8,
+    cb: u32,
+    pcb: *mut u32,
+    _flags: u32,
+) -> i32 {
+    run("GetProviderProperty", || {
+        let provider = PROVIDERS.get(hprov)?;
+        let prop = pcwstr(prop, "pszProperty")?;
+        diag::detail(|| format!("property={prop:?}"));
+        let data = provider.property(&prop)?;
+        // SAFETY: pointer contract is ncrypt's.
+        unsafe { write_out(&data, pb, cb, pcb) }
+    })
+}
+
+unsafe extern "system" fn get_key_property(
+    hprov: NCRYPT_PROV_HANDLE,
+    hkey: NCRYPT_KEY_HANDLE,
+    prop: PCWSTR,
+    pb: *mut u8,
+    cb: u32,
+    pcb: *mut u32,
+    _flags: u32,
+) -> i32 {
+    run("GetKeyProperty", || {
+        let entry = key_entry(hprov, hkey)?;
+        let prop = pcwstr(prop, "pszProperty")?;
+        diag::detail(|| format!("key={} property={prop:?} flags=0x{_flags:X}", entry.label()));
+        let data = match &entry.obj {
+            KeyObj::Real(k) => k.property(&prop, hprov)?,
+            KeyObj::Template(t) => t
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .property(&prop)?,
+        };
+        // SAFETY: pointer contract is ncrypt's.
+        unsafe { write_out(&data, pb, cb, pcb) }
+    })
+}
+
+fn key_entry(
+    hprov: NCRYPT_PROV_HANDLE,
+    hkey: NCRYPT_KEY_HANDLE,
+) -> Result<Arc<KeyEntry>, KspError> {
+    PROVIDERS.get(hprov)?;
+    let e = KEYS.get(hkey)?;
+    if e.provider != hprov {
+        return Err(KspError::InvalidHandle);
+    }
+    Ok(e)
+}
+
+unsafe extern "system" fn is_alg_supported(
+    hprov: NCRYPT_PROV_HANDLE,
+    alg: PCWSTR,
+    _flags: u32,
+) -> i32 {
+    run("IsAlgSupported", || {
+        PROVIDERS.get(hprov)?;
+        let alg = pcwstr(alg, "pszAlgId")?;
+        diag::detail(|| format!("alg={alg:?}"));
+        Provider::is_alg_supported(&alg)
+    })
+}
+
+unsafe extern "system" fn enum_algorithms(
+    hprov: NCRYPT_PROV_HANDLE,
+    operations: u32,
+    pcount: *mut u32,
+    pplist: *mut *mut NCryptAlgorithmName,
+    _flags: u32,
+) -> i32 {
+    run("EnumAlgorithms", || {
+        PROVIDERS.get(hprov)?;
+        diag::detail(|| format!("operations=0x{operations:X} flags=0x{_flags:X}"));
+        if pcount.is_null() || pplist.is_null() {
+            return Err(KspError::InvalidParameter("output pointer"));
+        }
+        // SAFETY: checked non-null above.
+        unsafe {
+            *pcount = 0;
+            *pplist = std::ptr::null_mut();
+        }
+        // Signing is the only operation this provider offers.
+        if operations != 0 && operations & NCRYPT_SIGNATURE_OPERATION == 0 {
+            return Ok(());
+        }
+        // Report classes the way Microsoft's KSPs do: RSA under asymmetric encryption, ECDSA
+        // under signature. Certificate enrollment and AD CS group providers by these classes.
+        let strings: Vec<Vec<u16>> = ALGORITHMS.iter().map(|a| to_wide(a)).collect();
+        let list: Vec<NCryptAlgorithmName> = ALGORITHMS
+            .iter()
+            .zip(&strings)
+            .map(|(alg, s)| NCryptAlgorithmName {
+                pszName: s.as_ptr() as *mut u16,
+                dwClass: if *alg == "RSA" {
+                    NCRYPT_ASYMMETRIC_ENCRYPTION_INTERFACE
+                } else {
+                    NCRYPT_SIGNATURE_INTERFACE
+                },
+                dwAlgOperations: NCRYPT_SIGNATURE_OPERATION,
+                dwFlags: 0,
+            })
+            .collect();
+        let mut alloc = Box::new(AlgListAlloc {
+            _list: list,
+            _strings: strings,
+        });
+        let ptr = alloc._list.as_mut_ptr();
+        let count = alloc._list.len() as u32;
+        register(ptr as usize, alloc);
+        // SAFETY: checked non-null above.
+        unsafe {
+            *pcount = count;
+            *pplist = ptr;
+        }
+        Ok(())
+    })
+}
+
+unsafe extern "system" fn enum_keys(
+    hprov: NCRYPT_PROV_HANDLE,
+    scope: PCWSTR,
+    ppkeyname: *mut *mut NCryptKeyName,
+    ppstate: *mut *mut c_void,
+    _flags: u32,
+) -> i32 {
+    run("EnumKeys", || {
+        let provider = PROVIDERS.get(hprov)?;
+        if !scope.is_null() {
+            return Err(KspError::InvalidParameter("pszScope must be null"));
+        }
+        if ppkeyname.is_null() || ppstate.is_null() {
+            return Err(KspError::InvalidParameter("output pointer"));
+        }
+        // SAFETY: checked non-null above.
+        if unsafe { (*ppstate).is_null() } {
+            let mut state = Box::new(EnumState {
+                provider: hprov,
+                names: provider.key_names(),
+                next: 0,
+            });
+            let addr = &mut *state as *mut EnumState as usize;
+            register(addr, state);
+            // SAFETY: checked non-null above.
+            unsafe { *ppstate = addr as *mut c_void };
+        }
+        // SAFETY: checked non-null above.
+        let addr = unsafe { *ppstate } as usize;
+        let name = {
+            let mut g = allocs();
+            let state = g
+                .as_mut()
+                .and_then(|m| m.get_mut(&addr))
+                .and_then(|a| a.0.downcast_mut::<EnumState>())
+                .ok_or(KspError::InvalidParameter("unknown enumeration state"))?;
+            if state.provider != hprov {
+                return Err(KspError::InvalidHandle);
+            }
+            let n = state
+                .names
+                .get(state.next)
+                .cloned()
+                .ok_or(KspError::NoMoreItems)?;
+            state.next += 1;
+            n
+        };
+        // The algorithm id needs the public key; fall back to RSA if Key Vault is unreachable.
+        let alg = provider
+            .open_key(&name)
+            .map(|k| k.algorithm())
+            .unwrap_or("RSA");
+        let (name_w, alg_w) = (to_wide(&name), to_wide(alg));
+        let mut kn = Box::new(KeyNameAlloc {
+            name: NCryptKeyName {
+                pszName: name_w.as_ptr() as *mut u16,
+                pszAlgid: alg_w.as_ptr() as *mut u16,
+                dwLegacyKeySpec: 0,
+                dwFlags: 0,
+            },
+            _name_w: name_w,
+            _alg_w: alg_w,
+        });
+        let ptr = &mut kn.name as *mut NCryptKeyName;
+        register(ptr as usize, kn);
+        // SAFETY: checked non-null above.
+        unsafe { *ppkeyname = ptr };
+        Ok(())
+    })
+}
+
+unsafe extern "system" fn export_key(
+    hprov: NCRYPT_PROV_HANDLE,
+    hkey: NCRYPT_KEY_HANDLE,
+    hexport: NCRYPT_KEY_HANDLE,
+    blob_type: PCWSTR,
+    _params: *const BCryptBufferDesc,
+    pb: *mut u8,
+    cb: u32,
+    pcb: *mut u32,
+    _flags: u32,
+) -> i32 {
+    run("ExportKey", || {
+        let entry = key_entry(hprov, hkey)?;
+        if hexport != 0 {
+            return Err(KspError::NotSupported("wrapped export"));
+        }
+        let data = entry
+            .key()?
+            .export_public(&pcwstr(blob_type, "pszBlobType")?)?;
+        // SAFETY: pointer contract is ncrypt's.
+        unsafe { write_out(&data, pb, cb, pcb) }
+    })
+}
+
+unsafe extern "system" fn sign_hash(
+    hprov: NCRYPT_PROV_HANDLE,
+    hkey: NCRYPT_KEY_HANDLE,
+    _padding: *const c_void,
+    pbhash: *const u8,
+    cbhash: u32,
+    pbsig: *mut u8,
+    cbsig: u32,
+    pcb: *mut u32,
+    flags: u32,
+) -> i32 {
+    run("SignHash", || {
+        let entry = key_entry(hprov, hkey)?;
+        if pcb.is_null() {
+            return Err(KspError::InvalidParameter("pcbResult"));
+        }
+        // Size query: no hash needed, no Key Vault round trip.
+        if pbsig.is_null() {
+            // SAFETY: checked non-null above.
+            unsafe { *pcb = entry.key()?.signature_len() as u32 };
+            return Ok(());
+        }
+        // Reject a short buffer before signing: a Key Vault call is slow, metered and throttled.
+        let len = entry.key()?.signature_len();
+        if (cbsig as usize) < len {
+            // SAFETY: checked non-null above.
+            unsafe { *pcb = len as u32 };
+            return Err(KspError::BufferTooSmall);
+        }
+        if pbhash.is_null() || cbhash == 0 {
+            return Err(KspError::InvalidParameter("pbHashValue"));
+        }
+        // SAFETY: ncrypt guarantees `pbhash` is valid for `cbhash` bytes.
+        let digest = unsafe { std::slice::from_raw_parts(pbhash, cbhash as usize) };
+        let sig = entry.key()?.sign(digest, flags)?;
+        // SAFETY: pointer contract is ncrypt's.
+        unsafe { write_out(&sig, pbsig, cbsig, pcb) }
+    })
+}
+
+/// Verification needs only the public key, so it runs locally (BCrypt), never in Key Vault.
+/// Callers such as .NET `RSACng.VerifyData` or `certutil -verifykeys` use it on our keys.
+unsafe extern "system" fn verify_signature(
+    hprov: NCRYPT_PROV_HANDLE,
+    hkey: NCRYPT_KEY_HANDLE,
+    padding: *const c_void,
+    pbhash: *const u8,
+    cbhash: u32,
+    pbsig: *const u8,
+    cbsig: u32,
+    flags: u32,
+) -> i32 {
+    run("VerifySignature", || {
+        let entry = key_entry(hprov, hkey)?;
+        if pbhash.is_null() || cbhash == 0 || pbsig.is_null() || cbsig == 0 {
+            return Err(KspError::InvalidParameter("pbHashValue / pbSignature"));
+        }
+        // SAFETY: ncrypt guarantees the buffers are valid for the given lengths.
+        let (digest, sig) = unsafe {
+            (
+                std::slice::from_raw_parts(pbhash, cbhash as usize),
+                std::slice::from_raw_parts(pbsig, cbsig as usize),
+            )
+        };
+        verify_local(
+            entry.key()?,
+            padding,
+            digest,
+            sig,
+            flags & !NCRYPT_SILENT_FLAG,
+        )
+    })
+}
+
+#[cfg(windows)]
+fn verify_local(
+    key: &Key,
+    padding: *const c_void,
+    digest: &[u8],
+    sig: &[u8],
+    flags: u32,
+) -> Result<(), KspError> {
+    use windows_sys::Win32::Foundation::STATUS_INVALID_SIGNATURE;
+    use windows_sys::Win32::Security::Cryptography::{
+        BCryptCloseAlgorithmProvider, BCryptDestroyKey, BCryptImportKeyPair,
+        BCryptOpenAlgorithmProvider, BCryptVerifySignature, BCRYPT_PAD_PKCS1,
+        BCRYPT_PKCS1_PADDING_INFO,
+    };
+    let rsa = key.algorithm_group() == "RSA";
+    let blob = key.export_public(if rsa {
+        crate::provider::BLOB_RSA_PUBLIC
+    } else {
+        crate::provider::BLOB_ECC_PUBLIC
+    })?;
+    let alg = to_wide(key.algorithm());
+    let blob_type = to_wide(if rsa {
+        crate::provider::BLOB_RSA_PUBLIC
+    } else {
+        crate::provider::BLOB_ECC_PUBLIC
+    });
+    // RSA without padding information: PKCS#1 v1.5 with the hash implied by the digest length,
+    // the only scheme this provider signs with.
+    let hash_name = to_wide(match digest.len() {
+        32 => "SHA256",
+        48 => "SHA384",
+        64 => "SHA512",
+        _ => "SHA256",
+    });
+    let default_pad = BCRYPT_PKCS1_PADDING_INFO {
+        pszAlgId: hash_name.as_ptr(),
+    };
+    let (pad, pad_flags) = match (rsa, padding.is_null()) {
+        (false, _) => (std::ptr::null(), 0),
+        (true, true) => (&default_pad as *const _ as *const c_void, BCRYPT_PAD_PKCS1),
+        (true, false) => (padding, if flags == 0 { BCRYPT_PAD_PKCS1 } else { flags }),
+    };
+    // SAFETY: plain BCrypt calls on local buffers; handles are released on every path.
+    unsafe {
+        let mut halg = std::ptr::null_mut();
+        let st = BCryptOpenAlgorithmProvider(&mut halg, alg.as_ptr(), std::ptr::null(), 0);
+        if st != 0 {
+            return Err(KspError::Internal(format!(
+                "BCryptOpenAlgorithmProvider: 0x{st:08X}"
+            )));
+        }
+        let mut hkey = std::ptr::null_mut();
+        let st = BCryptImportKeyPair(
+            halg,
+            std::ptr::null_mut(),
+            blob_type.as_ptr(),
+            &mut hkey,
+            blob.as_ptr(),
+            blob.len() as u32,
+            0,
+        );
+        if st != 0 {
+            BCryptCloseAlgorithmProvider(halg, 0);
+            return Err(KspError::Internal(format!(
+                "BCryptImportKeyPair: 0x{st:08X}"
+            )));
+        }
+        let st = BCryptVerifySignature(
+            hkey,
+            pad,
+            digest.as_ptr(),
+            digest.len() as u32,
+            sig.as_ptr(),
+            sig.len() as u32,
+            pad_flags,
+        );
+        BCryptDestroyKey(hkey);
+        BCryptCloseAlgorithmProvider(halg, 0);
+        match st {
+            0 => Ok(()),
+            STATUS_INVALID_SIGNATURE => Err(KspError::BadSignature),
+            other => Err(KspError::Internal(format!(
+                "BCryptVerifySignature: 0x{other:08X}"
+            ))),
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn verify_local(
+    _key: &Key,
+    _padding: *const c_void,
+    _digest: &[u8],
+    _sig: &[u8],
+    _flags: u32,
+) -> Result<(), KspError> {
+    Err(KspError::NotSupported(
+        "signature verification needs Windows BCrypt",
+    ))
+}
+
+// ---------------------------------------------------------------------------------------
+// Key creation: only capability-probing templates. Keys themselves are created in Key Vault.
+// ---------------------------------------------------------------------------------------
+
+fn refuse_creation(what: String) -> KspError {
+    diag::emit(Event::new(
+        id::KEY_CREATION_REFUSED,
+        "KeyCreationRefused",
+        Level::Warning,
+        format!(
+            "{what} was refused: this provider only uses keys that already exist in Azure Key \
+             Vault. Create the key in Key Vault, add it to config.json, and select it as an \
+             existing key (for AD CS: -KeyContainerName)."
+        ),
+    ));
+    KspError::NotSupported("key creation")
+}
+
+unsafe extern "system" fn create_persisted_key(
+    hprov: NCRYPT_PROV_HANDLE,
+    phkey: *mut NCRYPT_KEY_HANDLE,
+    alg: PCWSTR,
+    name: PCWSTR,
+    _key_spec: u32,
+    _flags: u32,
+) -> i32 {
+    run("CreatePersistedKey", || {
+        PROVIDERS.get(hprov)?;
+        if phkey.is_null() {
+            return Err(KspError::InvalidParameter("phKey"));
+        }
+        let alg = pcwstr(alg, "pszAlgId")?;
+        // SAFETY: ncrypt passes a NUL-terminated name or null.
+        let name = unsafe { from_pcwstr(name) };
+        diag::detail(|| format!("alg={alg:?} name={name:?}"));
+        // A named key would have to be persisted: that only happens in Key Vault.
+        if let Some(n) = name {
+            return Err(refuse_creation(format!("Creating key {n:?} ({alg})")));
+        }
+        let template = Template::new(&alg)?;
+        let h = KEYS.insert(KeyEntry {
+            provider: hprov,
+            obj: KeyObj::Template(Mutex::new(template)),
+        });
+        // SAFETY: checked non-null above.
+        unsafe { *phkey = h };
+        Ok(())
+    })
+}
+
+unsafe extern "system" fn set_key_property(
+    hprov: NCRYPT_PROV_HANDLE,
+    hkey: NCRYPT_KEY_HANDLE,
+    prop: PCWSTR,
+    pb: *const u8,
+    cb: u32,
+    _flags: u32,
+) -> i32 {
+    run("SetKeyProperty", || {
+        let entry = key_entry(hprov, hkey)?;
+        let prop = pcwstr(prop, "pszProperty")?;
+        diag::detail(|| format!("key={} property={prop:?} size={cb}", entry.label()));
+        let value: &[u8] = if pb.is_null() || cb == 0 {
+            &[]
+        } else {
+            // SAFETY: ncrypt guarantees `pb` is valid for `cb` bytes.
+            unsafe { std::slice::from_raw_parts(pb, cb as usize) }
+        };
+        match &entry.obj {
+            KeyObj::Template(t) => t
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .set_property(&prop, value),
+            // Real keys are configured in Key Vault; only per-call UI hints are accepted.
+            KeyObj::Real(_) if prop == "Use Context" || prop == "HWND Handle" => Ok(()),
+            KeyObj::Real(_) => Err(KspError::NotSupported(
+                "key properties are set in Key Vault",
+            )),
+        }
+    })
+}
+
+unsafe extern "system" fn finalize_key(
+    hprov: NCRYPT_PROV_HANDLE,
+    hkey: NCRYPT_KEY_HANDLE,
+    _flags: u32,
+) -> i32 {
+    run("FinalizeKey", || {
+        let entry = key_entry(hprov, hkey)?;
+        diag::detail(|| format!("key={}", entry.label()));
+        Err(refuse_creation(format!(
+            "Finalizing new key {}",
+            entry.label()
+        )))
+    })
+}
+
+unsafe extern "system" fn delete_key(
+    hprov: NCRYPT_PROV_HANDLE,
+    hkey: NCRYPT_KEY_HANDLE,
+    _flags: u32,
+) -> i32 {
+    run("DeleteKey", || {
+        let entry = key_entry(hprov, hkey)?;
+        diag::detail(|| format!("key={}", entry.label()));
+        match entry.obj {
+            // Deleting a template just discards it (like freeing it).
+            KeyObj::Template(_) => KEYS.remove(hkey),
+            // Never delete anything in Key Vault from here.
+            KeyObj::Real(_) => Err(KspError::NotSupported(
+                "keys are deleted in Key Vault, not through CNG",
+            )),
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------------------
+// Unsupported entry points: this provider only signs with keys created in Key Vault.
+// ---------------------------------------------------------------------------------------
+
+macro_rules! unsupported {
+    ($($name:ident($($ty:ty),*);)*) => {$(
+        unsafe extern "system" fn $name($(_: $ty),*) -> i32 {
+            diag::trace(stringify!($name), NTE_NOT_SUPPORTED);
+            NTE_NOT_SUPPORTED
+        }
+    )*};
+}
+
+unsupported! {
+    set_provider_property(NCRYPT_PROV_HANDLE, PCWSTR, *const u8, u32, u32);
+    encrypt(NCRYPT_PROV_HANDLE, NCRYPT_KEY_HANDLE, *const u8, u32, *const c_void, *mut u8, u32, *mut u32, u32);
+    decrypt(NCRYPT_PROV_HANDLE, NCRYPT_KEY_HANDLE, *const u8, u32, *const c_void, *mut u8, u32, *mut u32, u32);
+    import_key(NCRYPT_PROV_HANDLE, NCRYPT_KEY_HANDLE, PCWSTR, *const BCryptBufferDesc, *mut NCRYPT_KEY_HANDLE, *const u8, u32, u32);
+    prompt_user(NCRYPT_PROV_HANDLE, NCRYPT_KEY_HANDLE, PCWSTR, u32);
+    notify_change_key(NCRYPT_PROV_HANDLE, *mut HANDLE, u32);
+    secret_agreement(NCRYPT_PROV_HANDLE, NCRYPT_KEY_HANDLE, NCRYPT_KEY_HANDLE, *mut NCRYPT_SECRET_HANDLE, u32);
+    derive_key(NCRYPT_PROV_HANDLE, NCRYPT_SECRET_HANDLE, PCWSTR, *const BCryptBufferDesc, *mut u8, u32, *mut u32, u32);
+    free_secret(NCRYPT_PROV_HANDLE, NCRYPT_SECRET_HANDLE);
+}
+
+// ---------------------------------------------------------------------------------------
+// Function table and export
+// ---------------------------------------------------------------------------------------
+
+static TABLE: NCRYPT_KEY_STORAGE_FUNCTION_TABLE = NCRYPT_KEY_STORAGE_FUNCTION_TABLE {
+    // BCRYPT_MAKE_INTERFACE_VERSION(1, 0)
+    Version: BCRYPT_INTERFACE_VERSION {
+        MajorVersion: 1,
+        MinorVersion: 0,
+    },
+    OpenProvider: Some(open_provider),
+    OpenKey: Some(open_key),
+    CreatePersistedKey: Some(create_persisted_key),
+    GetProviderProperty: Some(get_provider_property),
+    GetKeyProperty: Some(get_key_property),
+    SetProviderProperty: Some(set_provider_property),
+    SetKeyProperty: Some(set_key_property),
+    FinalizeKey: Some(finalize_key),
+    DeleteKey: Some(delete_key),
+    FreeProvider: Some(free_provider),
+    FreeKey: Some(free_key),
+    FreeBuffer: Some(free_buffer),
+    Encrypt: Some(encrypt),
+    Decrypt: Some(decrypt),
+    IsAlgSupported: Some(is_alg_supported),
+    EnumAlgorithms: Some(enum_algorithms),
+    EnumKeys: Some(enum_keys),
+    ImportKey: Some(import_key),
+    ExportKey: Some(export_key),
+    SignHash: Some(sign_hash),
+    VerifySignature: Some(verify_signature),
+    PromptUser: Some(prompt_user),
+    NotifyChangeKey: Some(notify_change_key),
+    SecretAgreement: Some(secret_agreement),
+    DeriveKey: Some(derive_key),
+    FreeSecret: Some(free_secret),
+    // Newer table entries (key derivation, attestation claims) are not offered.
+    KeyDerivation: None,
+    CreateClaim: None,
+    VerifyClaim: None,
+};
+
+/// The only symbol ncrypt needs from a key storage provider DLL.
+///
+/// # Safety
+/// `pp_function_table` must be null or writable.
+#[no_mangle]
+pub unsafe extern "system" fn GetKeyStorageInterface(
+    _provider_name: PCWSTR,
+    pp_function_table: *mut *const NCRYPT_KEY_STORAGE_FUNCTION_TABLE,
+    _flags: u32,
+) -> NTSTATUS {
+    if pp_function_table.is_null() {
+        return NTE_INVALID_PARAMETER;
+    }
+    // SAFETY: checked non-null above.
+    unsafe { *pp_function_table = &TABLE };
+    STATUS_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::fake::FakeBackend;
+    use windows_sys::Win32::Foundation::{
+        NTE_BAD_FLAGS, NTE_BAD_KEYSET, NTE_BUFFER_TOO_SMALL, NTE_INVALID_HANDLE, NTE_NO_MORE_ITEMS,
+    };
+    use windows_sys::Win32::Security::Cryptography::{
+        BCRYPT_PAD_PKCS1, NCRYPT_KEY_STORAGE_INTERFACE,
+    };
+
+    const RSA: &[u8] = include_bytes!("../tests/fixtures/rsa2048.spki.der");
+    const P256: &[u8] = include_bytes!("../tests/fixtures/p256.spki.der");
+
+    /// The runtime override is process-global, so tests using it run one at a time.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    struct Env<'a> {
+        _guard: MutexGuard<'a, ()>,
+        t: &'static NCRYPT_KEY_STORAGE_FUNCTION_TABLE,
+        backend: Arc<FakeBackend>,
+    }
+
+    impl Drop for Env<'_> {
+        fn drop(&mut self) {
+            runtime::set_override(None);
+        }
+    }
+
+    fn env() -> Env<'static> {
+        let guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let backend = Arc::new(
+            FakeBackend::default()
+                .with_key("https://v/keys/rsa/1", RSA)
+                .with_key("https://v/keys/ec/1", P256),
+        );
+        let config = Config::parse(
+            r#"{"keys":{"RsaCA":"https://v/keys/rsa/1","EcCA":"https://v/keys/ec/1"}}"#,
+        )
+        .unwrap();
+        runtime::set_override(Some((backend.clone(), config)));
+        let mut p: *const NCRYPT_KEY_STORAGE_FUNCTION_TABLE = std::ptr::null();
+        assert_eq!(
+            unsafe { GetKeyStorageInterface(std::ptr::null(), &mut p, 0) },
+            0
+        );
+        Env {
+            _guard: guard,
+            t: unsafe { &*p },
+            backend,
+        }
+    }
+
+    fn open(e: &Env, key: &str) -> (NCRYPT_PROV_HANDLE, NCRYPT_KEY_HANDLE) {
+        let name = to_wide(PROVIDER_NAME);
+        let (mut hp, mut hk) = (0, 0);
+        unsafe {
+            assert_eq!((e.t.OpenProvider.unwrap())(&mut hp, name.as_ptr(), 0), 0);
+            let k = to_wide(key);
+            assert_eq!((e.t.OpenKey.unwrap())(hp, &mut hk, k.as_ptr(), 0, 0), 0);
+        }
+        (hp, hk)
+    }
+
+    #[test]
+    fn table_version_and_required_entries() {
+        let e = env();
+        assert_eq!((e.t.Version.MajorVersion, e.t.Version.MinorVersion), (1, 0));
+        // 1.0 of the key storage interface == BCRYPT_MAKE_INTERFACE_VERSION(1, 0) == 0x00010001 packed
+        assert_eq!(NCRYPT_KEY_STORAGE_INTERFACE, 65537);
+        assert!(e.t.OpenProvider.is_some() && e.t.SignHash.is_some() && e.t.FreeBuffer.is_some());
+        let status = unsafe { GetKeyStorageInterface(std::ptr::null(), std::ptr::null_mut(), 0) };
+        assert_eq!(status, NTE_INVALID_PARAMETER);
+    }
+
+    #[test]
+    fn open_provider_checks_name() {
+        let e = env();
+        let wrong = to_wide("Microsoft Software Key Storage Provider");
+        let mut hp = 0;
+        assert_eq!(
+            unsafe { (e.t.OpenProvider.unwrap())(&mut hp, wrong.as_ptr(), 0) },
+            NTE_INVALID_PARAMETER
+        );
+        let (hp, _) = open(&e, "RsaCA");
+        assert_eq!(unsafe { (e.t.FreeProvider.unwrap())(hp) }, 0);
+        assert_eq!(
+            unsafe { (e.t.FreeProvider.unwrap())(hp) },
+            NTE_INVALID_HANDLE
+        );
+    }
+
+    #[test]
+    fn open_key_errors_and_handles() {
+        let e = env();
+        let (hp, hk) = open(&e, "RsaCA");
+        let mut out = 0;
+        let missing = to_wide("nope");
+        unsafe {
+            assert_eq!(
+                (e.t.OpenKey.unwrap())(hp, &mut out, missing.as_ptr(), 0, 0),
+                NTE_BAD_KEYSET
+            );
+            assert_eq!(
+                (e.t.OpenKey.unwrap())(hp, &mut out, missing.as_ptr(), 0, 0x1),
+                NTE_BAD_FLAGS
+            );
+            assert_eq!((e.t.FreeKey.unwrap())(hp, hk), 0);
+            assert_eq!((e.t.FreeKey.unwrap())(hp, hk), NTE_INVALID_HANDLE);
+            assert_eq!((e.t.FreeKey.unwrap())(9999, hk), NTE_INVALID_HANDLE);
+        }
+    }
+
+    #[test]
+    fn key_property_size_query_then_fetch() {
+        let e = env();
+        let (hp, hk) = open(&e, "RsaCA");
+        let prop = to_wide("Length");
+        let mut n = 0u32;
+        let mut buf = [0u8; 4];
+        unsafe {
+            let f = e.t.GetKeyProperty.unwrap();
+            assert_eq!(
+                f(hp, hk, prop.as_ptr(), std::ptr::null_mut(), 0, &mut n, 0),
+                0
+            );
+            assert_eq!(n, 4);
+            assert_eq!(
+                f(hp, hk, prop.as_ptr(), buf.as_mut_ptr(), 2, &mut n, 0),
+                NTE_BUFFER_TOO_SMALL
+            );
+            assert_eq!(f(hp, hk, prop.as_ptr(), buf.as_mut_ptr(), 4, &mut n, 0), 0);
+            let bogus = to_wide("Bogus");
+            assert_eq!(
+                f(hp, hk, bogus.as_ptr(), buf.as_mut_ptr(), 4, &mut n, 0),
+                NTE_NOT_SUPPORTED
+            );
+        }
+        assert_eq!(u32::from_le_bytes(buf), 2048);
+    }
+
+    #[test]
+    fn sign_hash_size_query_buffer_checks_and_success() {
+        let e = env();
+        let (hp, hk) = open(&e, "RsaCA");
+        let digest = [7u8; 32];
+        let mut n = 0u32;
+        let mut sig = vec![0u8; 256];
+        unsafe {
+            let f = e.t.SignHash.unwrap();
+            let q = f(
+                hp,
+                hk,
+                std::ptr::null(),
+                digest.as_ptr(),
+                32,
+                std::ptr::null_mut(),
+                0,
+                &mut n,
+                BCRYPT_PAD_PKCS1,
+            );
+            assert_eq!((q, n), (0, 256));
+            assert!(
+                e.backend.calls.lock().unwrap().is_empty(),
+                "size query must not call Key Vault"
+            );
+            let small = f(
+                hp,
+                hk,
+                std::ptr::null(),
+                digest.as_ptr(),
+                32,
+                sig.as_mut_ptr(),
+                10,
+                &mut n,
+                BCRYPT_PAD_PKCS1,
+            );
+            assert_eq!(small, NTE_BUFFER_TOO_SMALL);
+            let ok = f(
+                hp,
+                hk,
+                std::ptr::null(),
+                digest.as_ptr(),
+                32,
+                sig.as_mut_ptr(),
+                256,
+                &mut n,
+                BCRYPT_PAD_PKCS1,
+            );
+            assert_eq!((ok, n), (0, 256));
+            let bad_len = f(
+                hp,
+                hk,
+                std::ptr::null(),
+                digest.as_ptr(),
+                20,
+                sig.as_mut_ptr(),
+                256,
+                &mut n,
+                BCRYPT_PAD_PKCS1,
+            );
+            assert_eq!(bad_len, NTE_NOT_SUPPORTED);
+        }
+        assert_eq!(sig[0], 7); // FakeBackend marker: first byte echoes digest[0]
+        assert_eq!(e.backend.calls.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn export_key_rsa_blob() {
+        let e = env();
+        let (hp, hk) = open(&e, "RsaCA");
+        let ty = to_wide("RSAPUBLICBLOB");
+        let mut n = 0u32;
+        unsafe {
+            let f = e.t.ExportKey.unwrap();
+            assert_eq!(
+                f(
+                    hp,
+                    hk,
+                    0 as _,
+                    ty.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    0,
+                    &mut n,
+                    0
+                ),
+                0
+            );
+            assert_eq!(n, 24 + 3 + 256);
+            let mut buf = vec![0u8; n as usize];
+            assert_eq!(
+                f(
+                    hp,
+                    hk,
+                    0 as _,
+                    ty.as_ptr(),
+                    std::ptr::null(),
+                    buf.as_mut_ptr(),
+                    n,
+                    &mut n,
+                    0
+                ),
+                0
+            );
+            assert_eq!(&buf[0..4], b"RSA1");
+            let wrong = to_wide("ECCPUBLICBLOB");
+            assert_eq!(
+                f(
+                    hp,
+                    hk,
+                    0 as _,
+                    wrong.as_ptr(),
+                    std::ptr::null(),
+                    buf.as_mut_ptr(),
+                    n,
+                    &mut n,
+                    0
+                ),
+                windows_sys::Win32::Foundation::NTE_BAD_TYPE
+            );
+        }
+    }
+
+    #[test]
+    fn enum_keys_walks_config_then_ends_and_frees() {
+        let e = env();
+        let (hp, _) = open(&e, "RsaCA");
+        let mut state: *mut c_void = std::ptr::null_mut();
+        let mut seen = Vec::new();
+        unsafe {
+            loop {
+                let mut kn: *mut NCryptKeyName = std::ptr::null_mut();
+                let s = (e.t.EnumKeys.unwrap())(hp, std::ptr::null(), &mut kn, &mut state, 0);
+                if s == NTE_NO_MORE_ITEMS {
+                    break;
+                }
+                assert_eq!(s, 0);
+                let name = from_pcwstr((*kn).pszName).unwrap();
+                let alg = from_pcwstr((*kn).pszAlgid).unwrap();
+                seen.push((name, alg));
+                assert_eq!((e.t.FreeBuffer.unwrap())(kn as *mut c_void), 0);
+            }
+            assert_eq!((e.t.FreeBuffer.unwrap())(state), 0);
+            // Freeing something we never handed out is an error, not UB.
+            assert_eq!(
+                (e.t.FreeBuffer.unwrap())(0x1234 as *mut c_void),
+                NTE_INVALID_PARAMETER
+            );
+        }
+        assert_eq!(
+            seen,
+            [
+                ("EcCA".into(), "ECDSA_P256".into()),
+                ("RsaCA".into(), "RSA".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn enum_and_check_algorithms() {
+        let e = env();
+        let (hp, _) = open(&e, "RsaCA");
+        let (mut n, mut list) = (0u32, std::ptr::null_mut());
+        unsafe {
+            assert_eq!(
+                (e.t.EnumAlgorithms.unwrap())(hp, 0, &mut n, &mut list, 0),
+                0
+            );
+            assert_eq!(n, 4);
+            assert_eq!(from_pcwstr((*list).pszName).unwrap(), "RSA");
+            assert_eq!((*list).dwClass, NCRYPT_ASYMMETRIC_ENCRYPTION_INTERFACE);
+            assert_eq!((*list.add(1)).dwClass, NCRYPT_SIGNATURE_INTERFACE);
+            assert_eq!((e.t.FreeBuffer.unwrap())(list as *mut c_void), 0);
+            // Encryption-only request: nothing to offer.
+            assert_eq!(
+                (e.t.EnumAlgorithms.unwrap())(hp, 1, &mut n, &mut list, 0),
+                0
+            );
+            assert_eq!((n, list.is_null()), (0, true));
+            let ok = to_wide("ECDSA_P384");
+            let no = to_wide("AES");
+            assert_eq!((e.t.IsAlgSupported.unwrap())(hp, ok.as_ptr(), 0), 0);
+            assert_eq!(
+                (e.t.IsAlgSupported.unwrap())(hp, no.as_ptr(), 0),
+                NTE_NOT_SUPPORTED
+            );
+        }
+    }
+
+    #[test]
+    fn unnamed_create_gives_a_capability_template() {
+        let e = env();
+        let (hp, hk) = open(&e, "RsaCA");
+        let alg = to_wide("RSA");
+        let mut ht = 0;
+        unsafe {
+            assert_eq!(
+                (e.t.CreatePersistedKey.unwrap())(
+                    hp,
+                    &mut ht,
+                    alg.as_ptr(),
+                    std::ptr::null(),
+                    0,
+                    0
+                ),
+                0
+            );
+            let lengths = to_wide("Lengths");
+            let mut buf = [0u8; 16];
+            let mut n = 0u32;
+            assert_eq!(
+                (e.t.GetKeyProperty.unwrap())(
+                    hp,
+                    ht,
+                    lengths.as_ptr(),
+                    buf.as_mut_ptr(),
+                    16,
+                    &mut n,
+                    0
+                ),
+                0
+            );
+            assert_eq!(&buf[..4], 2048u32.to_le_bytes());
+            let len = to_wide("Length");
+            let v = 4096u32.to_le_bytes();
+            assert_eq!(
+                (e.t.SetKeyProperty.unwrap())(hp, ht, len.as_ptr(), v.as_ptr(), 4, 0),
+                0
+            );
+            // It can never become a key, and has nothing to sign with.
+            assert_eq!((e.t.FinalizeKey.unwrap())(hp, ht, 0), NTE_NOT_SUPPORTED);
+            let digest = [1u8; 32];
+            let mut sig = [0u8; 512];
+            let s = (e.t.SignHash.unwrap())(
+                hp,
+                ht,
+                std::ptr::null(),
+                digest.as_ptr(),
+                32,
+                sig.as_mut_ptr(),
+                512,
+                &mut n,
+                0,
+            );
+            assert_eq!(s, NTE_NOT_SUPPORTED);
+            // Deleting a template only discards it.
+            assert_eq!((e.t.DeleteKey.unwrap())(hp, ht, 0), 0);
+            assert_eq!((e.t.FreeKey.unwrap())(hp, ht), NTE_INVALID_HANDLE);
+            // Real keys are never deleted or reconfigured through CNG.
+            assert_eq!((e.t.DeleteKey.unwrap())(hp, hk, 0), NTE_NOT_SUPPORTED);
+            assert_eq!(
+                (e.t.SetKeyProperty.unwrap())(hp, hk, len.as_ptr(), v.as_ptr(), 4, 0),
+                NTE_NOT_SUPPORTED
+            );
+            let ctx = to_wide("Use Context");
+            assert_eq!(
+                (e.t.SetKeyProperty.unwrap())(hp, hk, ctx.as_ptr(), v.as_ptr(), 4, 0),
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn named_key_creation_is_refused_with_an_event() {
+        let e = env();
+        let (hp, _) = open(&e, "RsaCA");
+        let alg = to_wide("RSA");
+        let name = to_wide("NewCAKey");
+        let mut ht = 0;
+        let sink = Arc::new(crate::diag::testing::Collect::default());
+        let s = diag::with_local_sinks(vec![sink.clone()], || unsafe {
+            (e.t.CreatePersistedKey.unwrap())(hp, &mut ht, alg.as_ptr(), name.as_ptr(), 0, 0)
+        });
+        assert_eq!(s, NTE_NOT_SUPPORTED);
+        let ev = sink.events();
+        assert!(
+            ev.iter()
+                .any(|x| x.id == id::KEY_CREATION_REFUSED && x.message.contains("NewCAKey")),
+            "{ev:?}"
+        );
+        // Unknown algorithms are refused too.
+        let aes = to_wide("AES");
+        assert_eq!(
+            unsafe {
+                (e.t.CreatePersistedKey.unwrap())(hp, &mut ht, aes.as_ptr(), std::ptr::null(), 0, 0)
+            },
+            NTE_NOT_SUPPORTED
+        );
+    }
+}

@@ -1,0 +1,12 @@
+{
+  "keys": {
+    "SECOTRON Root CA R1": "https://kv-pki.vault.usgovcloudapi.net/keys/secotron-root-ca-r1/0123456789abcdef0123456789abcdef"
+  },
+  "auth": {
+    "method": "service_principal",
+    "tenant_id": "00000000-0000-0000-0000-000000000000",
+    "client_id": "00000000-0000-0000-0000-000000000000",
+    "certificate_thumbprint": "0123456789ABCDEF0123456789ABCDEF01234567",
+    "authority_host": "https://login.microsoftonline.us"
+  }
+}

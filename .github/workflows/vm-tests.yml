@@ -1,0 +1,91 @@
+name: VM tests
+
+# Integration tests on real Windows Server VMs in Azure: registers the provider, signs through
+# .NET, installs AD CS on a Key Vault key, issues a certificate, publishes a CRL, renews the CA.
+# Every run creates its own resources (suffix = run id) in a dedicated resource group and
+# destroys them at the end; vm-cleanup.yml removes anything a crashed run left behind.
+
+on:
+  workflow_dispatch:
+    inputs:
+      images:
+        description: JSON list of Windows Server image SKUs
+        default: '["2019-datacenter-gensecond","2019-datacenter-core-g2","2022-datacenter-azure-edition","2022-datacenter-azure-edition-core","2025-datacenter-azure-edition","2025-datacenter-azure-edition-core"]'
+      ca_keys:
+        description: CA keys to test (space separated)
+        default: StdRsa PremRsa StdEc
+  schedule:
+    - cron: "0 3 * * 0" # weekly, Sunday 03:00 UTC
+  pull_request:
+    types: [labeled, synchronize]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vm-tests-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: false
+
+env:
+  ARM_USE_OIDC: "true"
+  ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+  ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+  ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+  CI_RESOURCE_GROUP: ${{ vars.AZURE_CI_RESOURCE_GROUP }}
+  STATE_ACCOUNT: ${{ vars.AZURE_STATE_ACCOUNT }}
+
+jobs:
+  vm:
+    name: ${{ matrix.image }}
+    # Pull requests only on request (label) and never from forks: the job gets Azure access.
+    if: >-
+      github.event_name != 'pull_request' ||
+      (contains(github.event.pull_request.labels.*.name, 'run-vm-tests') &&
+       github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    environment: azure-vm-tests
+    timeout-minutes: 150
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        image: ${{ fromJSON(github.event.inputs.images || '["2019-datacenter-gensecond","2019-datacenter-core-g2","2022-datacenter-azure-edition","2022-datacenter-azure-edition-core","2025-datacenter-azure-edition","2025-datacenter-azure-edition-core"]') }}
+    env:
+      RUN_ID: gh${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}
+      IMAGE: ${{ matrix.image }}
+      CA_KEYS: ${{ github.event.inputs.ca_keys || 'StdRsa PremRsa StdEc' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        with:
+          tofu_wrapper: false
+      - name: Toolchain (cross-compile to Windows)
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq gcc-mingw-w64-x86-64 zip
+          rustup target add x86_64-pc-windows-gnu
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Provision
+        run: scripts/ci/tofu-ci.sh apply
+      - name: Run the suite for each CA key
+        run: scripts/ci/vm-matrix.sh
+      - name: Destroy
+        if: always()
+        run: scripts/ci/tofu-ci.sh destroy
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vm-logs-${{ strategy.job-index }}
+          path: target/vm-*
+          retention-days: 14
+          if-no-files-found: ignore

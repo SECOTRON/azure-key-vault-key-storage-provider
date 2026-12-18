@@ -1,0 +1,11 @@
+{
+  "keys": {
+    "SECOTRON Root CA R1": "https://kv-pki.vault.azure.net/keys/secotron-root-ca-r1/0123456789abcdef0123456789abcdef"
+  },
+  "diagnostics": {
+    "event_log": true,
+    "audit": true,
+    "verbose": false,
+    "app_insights_connection_string": "InstrumentationKey=00000000-0000-0000-0000-000000000000;IngestionEndpoint=https://westeurope-5.in.applicationinsights.azure.com/"
+  }
+}
