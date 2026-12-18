@@ -158,7 +158,7 @@ server, and its rotation is your job. If you must:
 
 | Credential | How | Prefer? |
 | --- | --- | --- |
-| **Certificate** in `LocalMachine\My` | The provider signs a 10-minute JWT client assertion (RS256, `x5t` + `x5t#S256`) with the certificate's CNG private key. Mark the key non-exportable, or keep it in the TPM (`Microsoft Platform Crypto Provider`) | ✅ yes |
+| **Certificate** in `LocalMachine\My` | The provider signs a 10-minute JWT client assertion (RS256, SHA-256 certificate thumbprint `x5t#S256`) with the certificate's CNG private key. Mark the key non-exportable, or keep it in the TPM (`Microsoft Platform Crypto Provider`) | ✅ yes |
 | **Client secret** | Stored in **LSA private data** (`L$SECOTRON_AKV_KSP_<client id>`) by `secotron-akv-ksp set-secret`; readable by SYSTEM and administrators only, never in `config.json` | only if you cannot use a certificate |
 
 ```json
