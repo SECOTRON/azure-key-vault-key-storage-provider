@@ -3,8 +3,9 @@
 # on-VM integration tests, fetch the full log, then deallocate the VM.
 #
 # Usage: scripts/azure/test.sh
-# Env:   CA_KEY=StdRsa|PremRsa   key the test CA is built on (default StdRsa)
+# Env:   CA_KEY=StdRsa|StdEc|PremRsa|PremEc   key the test CA is built on (default StdRsa)
 #        SKIP_CA=1               skip the AD CS stages
+#        SUB_CA=1                after the root CA stages, also test a subordinate CA
 #        RESET_CA=1              remove an existing test CA first
 #        KEEP_VM=1               leave the VM running afterwards
 #        RUN_ID=...              name of this run (default: UTC timestamp)
@@ -55,6 +56,8 @@ cp scripts/windows/integration.ps1 scripts/windows/docs-test.ps1 scripts/windows
 # Extra files for a suite (sp-test.sh: test credential files). Space-separated paths.
 for f in ${EXTRA_FILES:-}; do cp "$f" "$PKG/"; done
 tofu -chdir=infra output -json test_keys 2>/dev/null > "$PKG/keys.json"
+# Second keys for the new-key renewal test; an older environment without them skips that step.
+tofu -chdir=infra output -json renewal_keys 2>/dev/null > "$PKG/renewal-keys.json" || echo '{}' > "$PKG/renewal-keys.json"
 # Optional: step telemetry. Skipped when App Insights is not deployed.
 CONN="$(tofu -chdir=infra output -raw app_insights_connection_string 2>/dev/null || true)"
 if [ -n "$CONN" ]; then
@@ -101,7 +104,7 @@ OUT="$(az vm run-command invoke -g "$RG" -n "$VM" --command-id RunPowerShellScri
   --scripts @scripts/windows/bootstrap.ps1 \
   --parameters "StorageAccount=$ACCOUNT" "Container=$CONTAINER" "Blob=pkg-$RUN_ID.zip" \
                "ResultBlob=results/run-$RUN_ID.log" "ProgressBlob=$PROGRESS_BLOB" "CaKey=${CA_KEY:-StdRsa}" \
-               "SkipCa=${SKIP_CA:-0}" "ResetCa=${RESET_CA:-0}" "Suite=${SUITE:-integration}" \
+               "SkipCa=${SKIP_CA:-0}" "ResetCa=${RESET_CA:-0}" "SubCa=${SUB_CA:-0}" "Suite=${SUITE:-integration}" \
                "VaultName=${VAULT_NAME:-}" "KeyVersion=${KEY_VERSION:-}" \
                "TenantId=${SP_TENANT_ID:-}" "ClientId=${SP_CLIENT_ID:-}" \
   --query 'value[].message' -o tsv)"

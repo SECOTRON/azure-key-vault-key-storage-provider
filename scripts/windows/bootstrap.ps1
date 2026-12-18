@@ -12,6 +12,7 @@ param(
   [string]$CaKey = 'StdRsa',
   [string]$SkipCa = '0',
   [string]$ResetCa = '0',
+  [string]$SubCa = '0',
   [string]$Suite = 'integration',   # or 'docs' (README / TROUBLESHOOTING commands, docs-test.ps1)
   [string]$VaultName = '',
   [string]$KeyVersion = '',
@@ -70,6 +71,7 @@ if ($Suite -eq 'sp') {
   $testArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "$work\pkg\integration.ps1", '-Root', "$work\pkg", '-CaKey', $CaKey)
   if ($SkipCa -eq '1') { $testArgs += '-SkipCa' }
   if ($ResetCa -eq '1') { $testArgs += '-ResetCa' }
+  if ($SubCa -eq '1') { $testArgs += '-SubCa' }
 }
 
 # A child process, so integration.ps1's exit code cannot end this script before the upload.

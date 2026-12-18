@@ -5,7 +5,9 @@
   Stages: MSI lifecycle (install, upgrade, uninstall keep config.json) -> install + register
   the provider -> enumerate keys -> sign through CNG with RSA and EC keys and verify against
   Key Vault's public key -> stand up a throwaway standalone root CA whose private key lives in
-  Key Vault -> issue a certificate and a CRL from it.
+  Key Vault -> issue a certificate and a CRL from it -> renew the CA certificate with the same
+  key, then with a new Key Vault key -> optionally (-SubCa) a subordinate CA on a Key Vault key,
+  signed by a throwaway local test root.
 
   With MSIs in the package (CI), the provider is installed through the MSI, as users do;
   without (local mingw builds), the binaries are copied and registered with the CLI.
@@ -16,7 +18,8 @@ param(
   [Parameter(Mandatory)][string]$Root,      # extracted package: binaries (and MSIs), keys.json, msi.ps1
   [string]$CaKey = 'StdRsa',                # key (from keys.json) the test CA is built on
   [switch]$SkipCa,
-  [switch]$ResetCa                          # remove an existing test CA first
+  [switch]$ResetCa,                         # remove an existing test CA first
+  [switch]$SubCa                            # afterwards, replace the root CA by a subordinate CA
 )
 
 $ErrorActionPreference = 'Stop'
@@ -109,13 +112,43 @@ function Invoke-Native([string]$File, [string[]]$Arguments, [int]$TimeoutSec = 1
       $p.WaitForExit()   # flush the redirected streams and cache ExitCode
       $code = $p.ExitCode
     } else {
+      # A tool that waits on a message box (session 0: nobody can answer it). Say what it asked.
+      $dialog = try { (Get-WindowText $p.Id) -join ' | ' } catch { '' }
       try { $p.Kill() } catch { }
       $code = -1
       $note = "`n[timed out after ${TimeoutSec}s and was killed]"
+      if ($dialog) { $note += " [window: $dialog]" }
     }
     $text = ((Get-Content $out -Raw -ErrorAction SilentlyContinue) + (Get-Content $err -Raw -ErrorAction SilentlyContinue) + $note)
     [pscustomobject]@{ Code = $code; Output = "$text".Trim() }
   } finally { Remove-Item $out, $err -ErrorAction SilentlyContinue }
+}
+
+# Text of the windows (and their controls) a process shows, e.g. a message box.
+function Get-WindowText([int]$ProcessId) {
+  if (-not ('AkvWin' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System; using System.Text; using System.Runtime.InteropServices; using System.Collections.Generic;
+public static class AkvWin {
+  delegate bool EnumProc(IntPtr h, IntPtr l);
+  [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc f, IntPtr l);
+  [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr p, EnumProc f, IntPtr l);
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+  static string Text(IntPtr h) { var sb = new StringBuilder(2048); GetWindowText(h, sb, 2048); return sb.ToString(); }
+  public static List<string> Of(uint pid) {
+    var r = new List<string>();
+    EnumWindows((h, l) => {
+      uint p; GetWindowThreadProcessId(h, out p);
+      if (p == pid) { r.Add(Text(h)); EnumChildWindows(h, (c, l2) => { var t = Text(c); if (t.Length > 0) r.Add(t); return true; }, IntPtr.Zero); }
+      return true;
+    }, IntPtr.Zero);
+    return r;
+  }
+}
+'@
+  }
+  @([AkvWin]::Of([uint32]$ProcessId) | Where-Object { $_ })
 }
 
 function ConvertFrom-B64Url([string]$s) {
@@ -223,6 +256,145 @@ function Assert-ChainSignatures($Leaf, $Ca, [int]$ExpectedLength) {
   Assert ($chain.ChainElements.Count -eq $ExpectedLength) "chain has $($chain.ChainElements.Count) elements, expected $ExpectedLength"
 }
 
+# ---- independent signature checks: DER structure + Key Vault's public key ---------------
+
+function Read-Der([byte[]]$B, [int]$At) {
+  $len = [int]$B[$At + 1]; $hdr = 2
+  if ($len -band 0x80) {
+    $n = $len -band 0x7F; $len = 0
+    for ($i = 0; $i -lt $n; $i++) { $len = ($len -shl 8) -bor $B[$At + 2 + $i] }
+    $hdr += $n
+  }
+  [pscustomobject]@{ Tag = $B[$At]; Start = $At; Content = $At + $hdr; Length = $len; End = $At + $hdr + $len }
+}
+
+function Get-Slice([byte[]]$B, [int]$From, [int]$Count) {
+  $r = New-Object byte[] $Count
+  [Array]::Copy($B, $From, $r, 0, $Count)
+  , $r
+}
+
+# One DER element: tag, definite length, content.
+function New-Der([byte]$Tag, [byte[]]$Content) {
+  $n = $Content.Length
+  $hdr = if ($n -lt 0x80) { @($Tag, $n) } elseif ($n -lt 0x100) { @($Tag, 0x81, $n) } else { @($Tag, 0x82, ($n -shr 8), ($n -band 0xFF)) }
+  , [byte[]]($hdr + $Content)
+}
+
+# A certificate or CRL is SEQUENCE { tbs, signatureAlgorithm, BIT STRING signature }.
+function Split-Signed([byte[]]$Der) {
+  $outer = Read-Der $Der 0
+  $tbs = Read-Der $Der $outer.Content
+  $alg = Read-Der $Der $tbs.End
+  $sig = Read-Der $Der $alg.End
+  [pscustomobject]@{
+    Tbs       = (Get-Slice $Der $tbs.Start ($tbs.End - $tbs.Start))
+    Signature = (Get-Slice $Der ($sig.Content + 1) ($sig.Length - 1))   # skip the unused-bits byte
+  }
+}
+
+# ECDSA signatures in X.509 are DER SEQUENCE { r, s }; .NET Framework verifies r || s.
+function ConvertFrom-DerEcdsa([byte[]]$Sig, [int]$Size = 32) {
+  $seq = Read-Der $Sig 0
+  $out = New-Object byte[] (2 * $Size)
+  $at = $seq.Content
+  foreach ($half in 0, 1) {
+    $int = Read-Der $Sig $at
+    $skip = [Math]::Max(0, $int.Length - $Size)   # a leading 0x00 keeps an INTEGER positive
+    $n = $int.Length - $skip
+    [Array]::Copy($Sig, $int.Content + $skip, $out, $half * $Size + ($Size - $n), $n)
+    $at = $int.End
+  }
+  , $out
+}
+
+# Whether $Der (a certificate or CRL) was signed with SHA-256 by the Key Vault key $Jwk.
+function Test-SignedBy([byte[]]$Der, $Jwk) {
+  $s = Split-Signed $Der
+  $sha256 = [System.Security.Cryptography.HashAlgorithmName]::SHA256
+  if ($Jwk.kty -match '^EC') {
+    $point = New-Object "$Crypto.ECPoint"
+    $point.X = ConvertFrom-B64Url $Jwk.x
+    $point.Y = ConvertFrom-B64Url $Jwk.y
+    $params = New-Object "$Crypto.ECParameters"
+    $params.Curve = [System.Security.Cryptography.ECCurve]::CreateFromFriendlyName('nistP256')
+    $params.Q = $point
+    $ec = [System.Security.Cryptography.ECDsa]::Create($params)
+    try { $ec.VerifyData($s.Tbs, (ConvertFrom-DerEcdsa $s.Signature), $sha256) } finally { $ec.Dispose() }
+  } else {
+    $p = New-Object "$Crypto.RSAParameters"
+    $p.Modulus = ConvertFrom-B64Url $Jwk.n
+    $p.Exponent = ConvertFrom-B64Url $Jwk.e
+    $rsa = [System.Security.Cryptography.RSA]::Create()
+    $rsa.ImportParameters($p)
+    try { $rsa.VerifyData($s.Tbs, $s.Signature, $sha256, [System.Security.Cryptography.RSASignaturePadding]::Pkcs1) } finally { $rsa.Dispose() }
+  }
+}
+
+# Whether a certificate's public key is the Key Vault key $Jwk.
+function Test-CertKey($Cert, $Jwk) {
+  if ($Jwk.kty -match '^EC') {
+    $q = [System.Security.Cryptography.X509Certificates.ECDsaCertificateExtensions]::GetECDsaPublicKey($Cert).ExportParameters($false).Q
+    (Same-Bytes $q.X (ConvertFrom-B64Url $Jwk.x)) -and (Same-Bytes $q.Y (ConvertFrom-B64Url $Jwk.y))
+  } else {
+    $mod = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPublicKey($Cert).ExportParameters($false).Modulus
+    Same-Bytes $mod (ConvertFrom-B64Url $Jwk.n)
+  }
+}
+
+# (Re)starts CertSvc and waits until the CA answers requests (certutil -ping), not just until
+# the service reports Running: the RPC interface comes up a few seconds later.
+function Start-Ca([switch]$Restart, [int]$TimeoutSec = 90) {
+  if ($Restart) { Restart-Service CertSvc -Force } elseif ((Get-Service CertSvc).Status -ne 'Running') { Start-Service CertSvc }
+  $deadline = (Get-Date).AddSeconds($TimeoutSec)
+  do {
+    if ((Invoke-Native 'certutil' @('-ping') 20).Code -eq 0) { return }
+    Start-Sleep -Seconds 2
+  } while ((Get-Date) -lt $deadline)
+  throw "the CA does not answer certutil -ping after ${TimeoutSec}s (service: $((Get-Service CertSvc).Status))"
+}
+
+# A CRL in LocalMachine\CA, where revocation checking finds it without fetching a URL.
+function Set-StoreCrl([byte[]]$Crl, [switch]$Remove) {
+  if (-not ('AkvCrl' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System; using System.Runtime.InteropServices;
+public static class AkvCrl {
+  [DllImport("crypt32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern IntPtr CertOpenStore(IntPtr prov, uint enc, IntPtr hprov, uint flags, string para);
+  [DllImport("crypt32.dll", SetLastError = true)] static extern bool CertCloseStore(IntPtr s, uint f);
+  [DllImport("crypt32.dll", SetLastError = true)] static extern bool CertAddEncodedCRLToStore(IntPtr s, uint enc, byte[] pb, uint cb, uint disp, IntPtr pp);
+  [DllImport("crypt32.dll")] static extern IntPtr CertEnumCRLsInStore(IntPtr s, IntPtr prev);
+  [DllImport("crypt32.dll")] static extern IntPtr CertDuplicateCRLContext(IntPtr c);
+  [DllImport("crypt32.dll", SetLastError = true)] static extern bool CertDeleteCRLFromStore(IntPtr c);
+  [StructLayout(LayoutKind.Sequential)] struct CRL_CONTEXT { public uint enc; public IntPtr pb; public uint cb; public IntPtr info; public IntPtr store; }
+  static IntPtr Open() {
+    IntPtr s = CertOpenStore((IntPtr)10, 0, IntPtr.Zero, 0x20000, "CA");   // SYSTEM_W, LOCAL_MACHINE
+    if (s == IntPtr.Zero) throw new System.ComponentModel.Win32Exception();
+    return s;
+  }
+  public static void Add(byte[] crl) {
+    IntPtr s = Open();
+    try { if (!CertAddEncodedCRLToStore(s, 0x10001, crl, (uint)crl.Length, 3, IntPtr.Zero)) throw new System.ComponentModel.Win32Exception(); }
+    finally { CertCloseStore(s, 0); }
+  }
+  public static int Remove(byte[] crl) {
+    IntPtr s = Open(); int n = 0;
+    try {
+      IntPtr c = IntPtr.Zero;
+      while ((c = CertEnumCRLsInStore(s, c)) != IntPtr.Zero) {
+        var ctx = (CRL_CONTEXT)Marshal.PtrToStructure(c, typeof(CRL_CONTEXT));
+        var b = new byte[ctx.cb]; Marshal.Copy(ctx.pb, b, 0, b.Length);
+        if (Convert.ToBase64String(b) == Convert.ToBase64String(crl)) { CertDeleteCRLFromStore(CertDuplicateCRLContext(c)); n++; }
+      }
+    } finally { CertCloseStore(s, 0); }
+    return n;
+  }
+}
+'@
+  }
+  if ($Remove) { [void][AkvCrl]::Remove($Crl) } else { [AkvCrl]::Add($Crl) }
+}
+
 function Show-KspEvents([int]$Max = 15) {
   Say '--- recent SECOTRON-AKV-KSP events ---'
   try {
@@ -245,6 +417,14 @@ function Show-CaEvents {
 $keys = Get-Content (Join-Path $Root 'keys.json') -Raw | ConvertFrom-Json
 $keyUris = @{}
 foreach ($p in $keys.PSObject.Properties) { $keyUris[$p.Name] = $p.Value }
+# CA key -> a second key of the same type, for the new-key renewal (software keys only).
+$renewalUris = @{}
+$rfile = Join-Path $Root 'renewal-keys.json'
+if (Test-Path $rfile) { foreach ($p in (Get-Content $rfile -Raw | ConvertFrom-Json).PSObject.Properties) { $renewalUris[$p.Name] = $p.Value } }
+# The subordinate CA (-SubCa) gets its own key container, on the same Key Vault key as the root.
+$SubCaName = 'AKVKSP Test Sub CA'
+$TestRootKey = 'AkvKspThrowawayTestRoot'
+$TestRootSubject = 'CN=AKVKSP Throwaway Test Root, O=SECOTRON test'
 . (Join-Path $Root 'msi.ps1')
 $msis = Get-KspMsi $Root
 $useMsi = $msis.Count -gt 0
@@ -265,6 +445,8 @@ Get-Service CertSvc -ErrorAction SilentlyContinue | Where-Object Status -eq 'Run
 if ($useMsi) { try { Uninstall-KspMsi $logDir } catch { Say "clean slate: $($_.Exception.Message)" } }
 [void](Invoke-Native $rawCli @('uninstall'))   # a copied install from an earlier run; fine if none
 [void](Invoke-Native $rawCli @('uninstall', 'Azure Key Vault Key Storage Provider'))   # registration from before the rename
+# Keys created (adopted) by an earlier run's CA renewal: a fresh CA must create them again.
+if ($ResetCa) { Remove-Item 'HKLM:\SOFTWARE\SECOTRON\AKV-KSP\CreatedKeys' -Recurse -ErrorAction SilentlyContinue }
 # A DLL copied by an earlier non-MSI run: the MSI would keep a same-version file in place.
 if ($useMsi) { Remove-Item $dllPath -Force -ErrorAction SilentlyContinue }
 
@@ -315,6 +497,7 @@ Step 'Install and register the provider' {
   $broken = ($keyUris['StdRsa'] -replace '/keys/[^/]+/[^/]+$', '/keys/no-such-key-akvksp')
   $cfgKeys = @{}; foreach ($k in $keyUris.Keys) { $cfgKeys[$k] = $keyUris[$k] }
   $cfgKeys['BrokenKey'] = $broken
+  if ($SubCa) { $cfgKeys[$SubCaName] = $keyUris[$CaKey] }
   $diag = @{ event_log = $true; audit = $true; verbose = $true }
   if ($script:Telemetry) { $diag['app_insights_connection_string'] = (Get-Content $tfile -Raw | ConvertFrom-Json).connection_string }
   $cfg = @{ keys = $cfgKeys; diagnostics = $diag }
@@ -444,6 +627,7 @@ Step 'The Event Log records provider activity (ids 100, 203, 410)' {
 
 if (-not $SkipCa) {
   $script:CaReady = $false
+  $script:CaFresh = $false
   $caIsEc = $CaKey -match 'Ec$'
   $caAlg = if ($caIsEc) { 'ECDSA_P256' } else { 'RSA' }
   $caName = $CaKey   # an existing-key CA takes its name from the key container
@@ -458,7 +642,7 @@ if (-not $SkipCa) {
   }
 
   function Show-TraceSince($Since) {
-    try { Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'SECOTRON-AKV-KSP'; Id = 500; StartTime = $Since } -MaxEvents 60 -ErrorAction Stop | Sort-Object TimeCreated | ForEach-Object { Say ('    ' + (($_.Message -replace '\s+', ' ').Trim())) } } catch { Say '    (no provider calls)' }
+    try { Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'SECOTRON-AKV-KSP'; Id = 500; StartTime = $Since } -MaxEvents 150 -ErrorAction Stop | Sort-Object RecordId | Where-Object { $_.Message -notmatch 'Algorithm Name|FreeKey|FreeProvider|FreeBuffer' } | ForEach-Object { Say ('    ' + (($_.Message -replace '\s+', ' ').Trim())) } } catch { Say '    (no provider calls)' }
   }
 
   # Certificate enrollment and AD CS setup only offer providers that pass their own checks
@@ -500,6 +684,7 @@ if (-not $SkipCa) {
           -CryptoProviderName "$caAlg#$ProviderName" -KeyContainerName $CaKey `
           -HashAlgorithmName SHA256 -ValidityPeriod Years -ValidityPeriodUnits 2 -Force
         Assert ($r.ErrorId -eq 0) "Install-AdcsCertificationAuthority: $($r.ErrorString)"
+        $script:CaFresh = $true
       } catch {
         # The setup engine logs which property it rejected.
         Say '--- provider call trace during CA setup (event 500) ---'
@@ -511,8 +696,7 @@ if (-not $SkipCa) {
         throw
       }
     }
-    if ((Get-Service CertSvc).Status -ne 'Running') { Start-Service CertSvc }
-    Start-Sleep -Seconds 5
+    Start-Ca
     $script:CaReady = $true
   }
 
@@ -538,15 +722,33 @@ if (-not $SkipCa) {
     }
   }
 
-  function Assert-CertKeyMatchesVault($Cert) {
-    $jwk = Get-Jwk $keyUris[$CaKey]
-    if ($caIsEc) {
-      $q = [System.Security.Cryptography.X509Certificates.ECDsaCertificateExtensions]::GetECDsaPublicKey($Cert).ExportParameters($false).Q
-      Assert ((Same-Bytes $q.X (ConvertFrom-B64Url $jwk.x)) -and (Same-Bytes $q.Y (ConvertFrom-B64Url $jwk.y))) 'certificate public key differs from the Key Vault key'
-    } else {
-      $mod = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPublicKey($Cert).ExportParameters($false).Modulus
-      Assert (Same-Bytes $mod (ConvertFrom-B64Url $jwk.n)) 'certificate public key differs from the Key Vault key'
-    }
+  function Assert-CertKeyMatchesVault($Cert, [string]$Uri = $keyUris[$CaKey]) {
+    Assert (Test-CertKey $Cert (Get-Jwk $Uri)) 'certificate public key differs from the Key Vault key'
+  }
+
+  # certreq against a standalone CA: submit, issue the pending request, retrieve the certificate.
+  function Request-TestCertificate([string]$Config, [string]$Base) {
+    $req = Join-Path $Root "$Base.req"; $cer = Join-Path $Root "$Base.cer"; $inf = Join-Path $Root "$Base.inf"
+    Remove-Item $req, $cer -ErrorAction SilentlyContinue
+    @"
+[NewRequest]
+Subject = "CN=secotron-akv-test-$Base"
+KeyLength = 2048
+Exportable = FALSE
+MachineKeySet = TRUE
+RequestType = PKCS10
+"@ | Set-Content -Encoding ASCII $inf
+    $r = Invoke-Native 'certreq' @('-new', '-f', $inf, $req)
+    Assert ($r.Code -eq 0) "certreq -new failed: $($r.Output)"
+    $r = Invoke-Native 'certreq' @('-submit', '-f', '-config', $Config, $req, $cer)
+    # A standalone CA leaves the request pending until an administrator issues it.
+    Assert ($r.Output -match 'RequestId:\s*(\d+)') "no request id in certreq output:`n$($r.Output)"
+    $id = $Matches[1]
+    $r = Invoke-Native 'certutil' @('-config', $Config, '-resubmit', $id)
+    Assert ($r.Code -eq 0) "certutil -resubmit failed: $($r.Output)"
+    $r = Invoke-Native 'certreq' @('-retrieve', '-f', '-config', $Config, $id, $cer)
+    Assert ($r.Code -eq 0) "certreq -retrieve failed: $($r.Output)"
+    New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 -ArgumentList $cer
   }
 
   Step 'The CA uses the Key Vault provider and its certificate matches the Key Vault key' {
@@ -564,27 +766,7 @@ if (-not $SkipCa) {
 
   Step 'Issue a certificate signed by the Key Vault key' {
     Assert $script:CaReady 'skipped: the CA was not configured'
-    $req = Join-Path $Root 'leaf.req'; $cer = Join-Path $Root 'leaf.cer'; $inf = Join-Path $Root 'leaf.inf'
-    Remove-Item $req, $cer -ErrorAction SilentlyContinue
-    @'
-[NewRequest]
-Subject = "CN=secotron-akv-test-leaf"
-KeyLength = 2048
-Exportable = FALSE
-MachineKeySet = TRUE
-RequestType = PKCS10
-'@ | Set-Content -Encoding ASCII $inf
-    $r = Invoke-Native 'certreq' @('-new', '-f', $inf, $req)
-    Assert ($r.Code -eq 0) "certreq -new failed: $($r.Output)"
-    $r = Invoke-Native 'certreq' @('-submit', '-f', '-config', $caConfig, $req, $cer)
-    # A standalone CA leaves the request pending until an administrator issues it.
-    Assert ($r.Output -match 'RequestId:\s*(\d+)') "no request id in certreq output:`n$($r.Output)"
-    $id = $Matches[1]
-    $r = Invoke-Native 'certutil' @('-config', $caConfig, '-resubmit', $id)
-    Assert ($r.Code -eq 0) "certutil -resubmit failed: $($r.Output)"
-    $r = Invoke-Native 'certreq' @('-retrieve', '-f', '-config', $caConfig, $id, $cer)
-    Assert ($r.Code -eq 0) "certreq -retrieve failed: $($r.Output)"
-    $leaf = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 -ArgumentList $cer
+    $leaf = Request-TestCertificate $caConfig 'leaf'
     $ca = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 -ArgumentList $caCert
     Assert ($leaf.Issuer -eq $ca.Subject) "issuer $($leaf.Issuer) is not the CA"
     Assert-ChainSignatures $leaf $ca 2
@@ -602,8 +784,7 @@ RequestType = PKCS10
 
   Step 'The CA service restarts and still signs with the Key Vault key' {
     Assert $script:CaReady 'skipped: the CA was not configured'
-    Restart-Service CertSvc -Force
-    Start-Sleep -Seconds 4
+    Start-Ca -Restart
     Assert ((Get-Service CertSvc).Status -eq 'Running') 'CertSvc did not come back up'
     $r = Invoke-Native 'certutil' @('-CRL')
     Assert ($r.Code -eq 0) "certutil -CRL after restart failed: $($r.Output)"
@@ -615,8 +796,7 @@ RequestType = PKCS10
     $before = @((Get-ItemProperty $hashKey).CACertHash)
     $r = Invoke-Native 'certutil' @('-f', '-renewCert', 'ReuseKeys') 180
     Assert ($r.Code -eq 0) "certutil -renewCert ReuseKeys failed: $($r.Output)"
-    Restart-Service CertSvc -Force
-    Start-Sleep -Seconds 4
+    Start-Ca -Restart
     Assert ((Get-Service CertSvc).Status -eq 'Running') 'CertSvc did not come back up after the renewal'
     $after = @((Get-ItemProperty $hashKey).CACertHash)
     Assert ($after.Count -eq $before.Count + 1) "expected one more CA certificate, had $($before.Count), now $($after.Count)"
@@ -628,7 +808,244 @@ RequestType = PKCS10
     Assert ($r.Code -eq 0) "certutil -CRL after renewal failed: $($r.Output)"
   }
 
+
+  # ---- renewal with a NEW key: AD CS creates "<CA name>(1)"; config.json maps it to a second
+  # Key Vault key, which the provider adopts. The old key keeps signing CRLs for its certificates.
+  # AD CS names the new key after the index of the CA certificate the renewal creates, which is
+  # the number of CA certificates so far (`certutil -cainfo certcount`): "(2)" here, as the CA
+  # was already renewed once with the same key.
+  $certCount = try { @((Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\CertSvc\Configuration\$caName" -ErrorAction Stop).CACertHash).Count } catch { 0 }
+  $newKeyName = "$caName($certCount)"
+  $newKeyUri = $renewalUris[$CaKey]
+  if (-not $newKeyUri) {
+    Say "skipping the new-key renewal: no second key for $CaKey in renewal-keys.json (software keys only: HSM keys cost per key version; the provider path is the same)"
+  } elseif (-not $script:CaFresh) {
+    Say 'skipping the new-key renewal: the CA was not installed by this run, so its next key index is unknown (use RESET_CA=1)'
+  } else {
+    Step "A new key named '$newKeyName' is refused while config.json does not list it (event 206)" {
+      Assert $script:CaReady 'skipped: the CA was not configured'
+      $t0 = (Get-Date).AddSeconds(-1)
+      $kp = New-Object System.Security.Cryptography.CngKeyCreationParameters
+      $kp.Provider = New-Object System.Security.Cryptography.CngProvider -ArgumentList $ProviderName
+      $kp.KeyCreationOptions = [System.Security.Cryptography.CngKeyCreationOptions]::MachineKey
+      $alg = if ($caIsEc) { [System.Security.Cryptography.CngAlgorithm]::ECDsaP256 } else { [System.Security.Cryptography.CngAlgorithm]::Rsa }
+      $threw = $false
+      try { [System.Security.Cryptography.CngKey]::Create($alg, $newKeyName, $kp).Dispose() } catch { $threw = $true }
+      Assert $threw "creating '$newKeyName' succeeded although config.json does not list it"
+      Start-Sleep -Seconds 2
+      $ev = @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'SECOTRON-AKV-KSP'; Id = 206; StartTime = $t0 } -MaxEvents 5 -ErrorAction SilentlyContinue)
+      Assert ($ev.Count -gt 0) 'no event 206 for the refused key creation'
+      Assert ($ev[0].Message -match [regex]::Escape("add '$newKeyName' to config.json")) "event 206 does not tell what to add: $($ev[0].Message)"
+    }
+
+    Step "Renew the CA certificate with a new Key Vault key ('$newKeyName')" {
+      Assert $script:CaReady 'skipped: the CA was not configured'
+      # As documented: list the new key under new_keys with the name AD CS will create, restart
+      # certsvc. Until AD CS creates it, the provider reports it as not existing.
+      $cfg = Get-Content $cfgFile -Raw | ConvertFrom-Json
+      $cfg | Add-Member -NotePropertyName new_keys -NotePropertyValue ([pscustomobject]@{ $newKeyName = $newKeyUri }) -Force
+      $cfg | ConvertTo-Json -Depth 4 | Set-Content -Encoding ASCII $cfgFile
+      Start-Ca -Restart
+      $hashKey = "HKLM:\SYSTEM\CurrentControlSet\Services\CertSvc\Configuration\$caName"
+      $before = @((Get-ItemProperty $hashKey).CACertHash)
+      $t0 = (Get-Date).AddSeconds(-1)
+      $r = Invoke-Native 'certutil' @('-f', '-renewCert') 240
+      if ($r.Code -ne 0) {
+        Say '  provider calls during the renewal:'; Show-TraceSince $t0
+        throw "certutil -renewCert (new key) failed: $($r.Output)"
+      }
+      Start-Ca -Restart
+      Assert ((Get-Service CertSvc).Status -eq 'Running') 'CertSvc did not come back up after the renewal'
+      $after = @((Get-ItemProperty $hashKey).CACertHash)
+      Assert ($after.Count -eq $before.Count + 1) "expected one more CA certificate, had $($before.Count), now $($after.Count)"
+      $script:OldCaCerts = @($before | ForEach-Object { Get-Item ("Cert:\LocalMachine\My\" + ($_ -replace '\s', '').ToUpper()) })
+      $script:NewCaCert = Get-Item ("Cert:\LocalMachine\My\" + ($after[-1] -replace '\s', '').ToUpper())
+      Assert (Test-CertKey $script:NewCaCert (Get-Jwk $newKeyUri)) 'the new CA certificate does not carry the new Key Vault key'
+      Assert (-not (Test-CertKey $script:NewCaCert (Get-Jwk $keyUris[$CaKey]))) 'the new CA certificate still carries the old key'
+      $ev = @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'SECOTRON-AKV-KSP'; Id = 208; StartTime = $t0 } -MaxEvents 5 -ErrorAction SilentlyContinue)
+      Assert ($ev.Count -gt 0) 'no KeyAdopted event (208) for the new key'
+      $rec = (Get-ItemProperty 'HKLM:\SOFTWARE\SECOTRON\AKV-KSP\CreatedKeys' -ErrorAction SilentlyContinue).$newKeyName
+      Assert ($rec -eq $newKeyUri) "the creation of $newKeyName was not recorded (HKLM\SOFTWARE\SECOTRON\AKV-KSP\CreatedKeys: '$rec')"
+    }
+
+    Step 'Old and new CA certificates are valid, each signed by its own Key Vault key' {
+      Assert ($null -ne $script:NewCaCert) 'skipped: the new-key renewal did not complete'
+      $oldJwk = Get-Jwk $keyUris[$CaKey]; $newJwk = Get-Jwk $newKeyUri
+      foreach ($c in $script:OldCaCerts) {
+        Assert ($c.NotAfter -gt (Get-Date)) "old CA certificate $($c.Thumbprint) has expired"
+        Assert (Test-CertKey $c $oldJwk) "old CA certificate $($c.Thumbprint) does not carry the old key"
+        Assert (Test-SignedBy $c.RawData $oldJwk) "old CA certificate $($c.Thumbprint) is not signed by the old key"
+      }
+      Assert (Test-SignedBy $script:NewCaCert.RawData $newJwk) 'the new CA certificate is not signed by the new key'
+      Assert (-not (Test-SignedBy $script:NewCaCert.RawData $oldJwk)) 'the new CA certificate verifies with the old key'
+      $r = Invoke-Native 'certutil' @('-verifykeys')
+      Say "  certutil -verifykeys: exit $($r.Code)"
+      Assert ($r.Code -eq 0) "certutil -verifykeys failed: $($r.Output)"
+    }
+
+    Step 'A CRL is published per CA key, each signed by its own Key Vault key' {
+      Assert ($null -ne $script:NewCaCert) 'skipped: the new-key renewal did not complete'
+      $r = Invoke-Native 'certutil' @('-CRL')
+      Assert ($r.Code -eq 0) "certutil -CRL failed: $($r.Output)"
+      $dir = Join-Path $env:windir 'System32\CertSrv\CertEnroll'
+      $oldJwk = Get-Jwk $keyUris[$CaKey]; $newJwk = Get-Jwk $newKeyUri
+      foreach ($c in @(@{ File = "$caName.crl"; Jwk = $oldJwk; Other = $newJwk }, @{ File = "$newKeyName.crl"; Jwk = $newJwk; Other = $oldJwk })) {
+        $path = Join-Path $dir $c.File
+        Assert (Test-Path $path) "no CRL $($c.File) in $dir (found: $((Get-ChildItem $dir -Filter *.crl | ForEach-Object Name) -join ', '))"
+        $der = [IO.File]::ReadAllBytes($path)
+        Assert (Test-SignedBy $der $c.Jwk) "$($c.File) is not signed by its own key"
+        Assert (-not (Test-SignedBy $der $c.Other)) "$($c.File) verifies with the other key"
+      }
+    }
+
+    Step 'Issue a certificate under the new key' {
+      Assert ($null -ne $script:NewCaCert) 'skipped: the new-key renewal did not complete'
+      $leaf = Request-TestCertificate $caConfig 'leaf-k1'
+      Assert ($leaf.Issuer -eq $script:NewCaCert.Subject) "issuer $($leaf.Issuer) is not the CA"
+      Assert (Test-SignedBy $leaf.RawData (Get-Jwk $newKeyUri)) 'the certificate is not signed by the new key'
+      Assert-ChainSignatures $leaf $script:NewCaCert 2
+    }
+  }
+
   if ($results | Where-Object { -not $_.Ok -and $_.Name -match 'CA|Issue|CRL|Renew' }) { Show-CaEvents }
+
+  # ---- subordinate CA on a Key Vault key, signed by a throwaway local test root ----------
+  if ($SubCa) {
+    $subConfig = "$(hostname)\$SubCaName"
+    $subReq = Join-Path $Root 'subca.req'
+    $subCer = Join-Path $Root 'subca.cer'
+
+    Step 'Subordinate CA: set up on the Key Vault key and write the CA certificate request' {
+      try { Uninstall-AdcsCertificationAuthority -Force -ErrorAction Stop | Out-Null } catch { }
+      Remove-Item $subReq, $subCer -ErrorAction SilentlyContinue
+      $t0 = (Get-Date).AddSeconds(-1)
+      try {
+        $r = Install-AdcsCertificationAuthority -CAType StandaloneSubordinateCA `
+          -CryptoProviderName "$caAlg#$ProviderName" -KeyContainerName $SubCaName `
+          -HashAlgorithmName SHA256 -OutputCertRequestFile $subReq -OverwriteExistingDatabase -Force
+      } catch { Say '  provider calls during setup:'; Show-TraceSince $t0; throw }
+      # 398: "installation is incomplete" until the CA certificate is installed; expected here.
+      Assert ($r.ErrorId -in 0, 398) "Install-AdcsCertificationAuthority: $($r.ErrorId) $($r.ErrorString)"
+      Assert (Test-Path $subReq) 'no CA certificate request was written'
+    }
+
+    Step 'Subordinate CA: a throwaway test root signs the request; install the certificate' {
+      Assert (Test-Path $subReq) 'skipped: no request'
+      $cng = [System.Security.Cryptography.CngKey]
+      $msKsp = New-Object System.Security.Cryptography.CngProvider -ArgumentList 'Microsoft Software Key Storage Provider'
+      $kp = New-Object System.Security.Cryptography.CngKeyCreationParameters
+      $kp.Provider = $msKsp
+      $kp.KeyCreationOptions = [System.Security.Cryptography.CngKeyCreationOptions]::MachineKey -bor [System.Security.Cryptography.CngKeyCreationOptions]::OverwriteExistingKey
+      $kp.Parameters.Add((New-Object System.Security.Cryptography.CngProperty -ArgumentList 'Length', ([BitConverter]::GetBytes(2048)), 'None'))
+      $rootRsa = New-Object System.Security.Cryptography.RSACng -ArgumentList ($cng::Create([System.Security.Cryptography.CngAlgorithm]::Rsa, $TestRootKey, $kp))
+      $X509 = 'System.Security.Cryptography.X509Certificates'
+      $sha256 = [System.Security.Cryptography.HashAlgorithmName]::SHA256
+      $pkcs1 = [System.Security.Cryptography.RSASignaturePadding]::Pkcs1
+      $caUsage = [System.Security.Cryptography.X509Certificates.X509KeyUsageFlags]'KeyCertSign, CrlSign, DigitalSignature'
+      $rootReq = New-Object "$X509.CertificateRequest" -ArgumentList $TestRootSubject, $rootRsa, $sha256, $pkcs1
+      $rootReq.CertificateExtensions.Add((New-Object "$X509.X509BasicConstraintsExtension" -ArgumentList $true, $false, 0, $true))
+      $rootReq.CertificateExtensions.Add((New-Object "$X509.X509KeyUsageExtension" -ArgumentList $caUsage, $true))
+      $rootReq.CertificateExtensions.Add((New-Object "$X509.X509SubjectKeyIdentifierExtension" -ArgumentList $rootReq.PublicKey, $false))
+      $now = [DateTimeOffset]::UtcNow
+      $testRoot = $rootReq.CreateSelfSigned($now.AddHours(-1), $now.AddDays(30))
+      $store = New-Object "$X509.X509Store" -ArgumentList 'Root', 'LocalMachine'
+      $store.Open('ReadWrite'); $store.Add((New-Object "$X509.X509Certificate2" -ArgumentList (, $testRoot.RawData))); $store.Close()
+      $script:TestRootThumb = $testRoot.Thumbprint
+
+      # The subordinate CA's request, decoded by CertEnroll: subject and public key as AD CS sent them.
+      $p10 = New-Object -ComObject X509Enrollment.CX509CertificateRequestPkcs10
+      $p10.InitializeDecode((Get-Content $subReq -Raw), 6)   # XCN_CRYPT_STRING_BASE64_ANY
+      $subject = New-Object "$X509.X500DistinguishedName" -ArgumentList (, [Convert]::FromBase64String($p10.Subject.EncodedName(1)))
+      $pk = $p10.PublicKey
+      $params = [Convert]::FromBase64String($pk.EncodedParameters(1))
+      $public = New-Object "$X509.PublicKey" -ArgumentList (New-Object System.Security.Cryptography.Oid -ArgumentList $pk.Algorithm.Value),
+        (New-Object System.Security.Cryptography.AsnEncodedData -ArgumentList (, $params)),
+        (New-Object System.Security.Cryptography.AsnEncodedData -ArgumentList (, [Convert]::FromBase64String($pk.EncodedKey(1))))
+      $req = New-Object "$X509.CertificateRequest" -ArgumentList $subject, $public, $sha256
+      $req.CertificateExtensions.Add((New-Object "$X509.X509BasicConstraintsExtension" -ArgumentList $true, $true, 0, $true))
+      $req.CertificateExtensions.Add((New-Object "$X509.X509KeyUsageExtension" -ArgumentList $caUsage, $true))
+      $req.CertificateExtensions.Add((New-Object "$X509.X509SubjectKeyIdentifierExtension" -ArgumentList $public, $false))
+      # A CRL distribution point with a real (empty) CRL from the test root, so the chain fully
+      # verifies, revocation included, and certutil -installcert has nothing to ask about.
+      $crlPath = Join-Path $env:ProgramData 'akvksp\akvksp-test-root.crl'
+      $uri = [Text.Encoding]::ASCII.GetBytes('file:///' + ($crlPath -replace '\\', '/'))
+      $cdp = New-Der 0x30 (New-Der 0x30 (New-Der 0xA0 (New-Der 0xA0 (New-Der 0x86 $uri))))
+      $req.CertificateExtensions.Add((New-Object "$X509.X509Extension" -ArgumentList '2.5.29.31', $cdp, $false))
+      $sha256Rsa = [byte[]](0x30, 0x0D, 0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B, 0x05, 0x00)
+      $utc = { param($t) New-Der 0x17 ([Text.Encoding]::ASCII.GetBytes($t.UtcDateTime.ToString('yyMMddHHmmss') + 'Z')) }
+      $tbs = New-Der 0x30 ([byte[]]($sha256Rsa + $testRoot.SubjectName.RawData + (& $utc $now.AddHours(-1)) + (& $utc $now.AddDays(7))))
+      $crlSig = $rootRsa.SignData($tbs, $sha256, $pkcs1)
+      $script:TestRootCrl = New-Der 0x30 ([byte[]]($tbs + $sha256Rsa + (New-Der 0x03 ([byte[]](@(0) + $crlSig)))))
+      [IO.File]::WriteAllBytes($crlPath, $script:TestRootCrl)
+      # Revocation checking does not fetch file: URLs; it finds a CRL in the machine CA store.
+      Set-StoreCrl $script:TestRootCrl
+      $serial = New-Object byte[] 16; [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($serial); $serial[0] = $serial[0] -band 0x7F
+      $gen = [System.Security.Cryptography.X509Certificates.X509SignatureGenerator]::CreateForRSA($rootRsa, $pkcs1)
+      $sub = $req.Create($testRoot.SubjectName, $gen, $now.AddMinutes(-30), $now.AddDays(20), $serial)
+      [IO.File]::WriteAllBytes($subCer, $sub.RawData)
+
+      # No CDP in the throwaway chain: tell the CA not to fail on a missing revocation check.
+      [void](Invoke-Native 'certutil' @('-setreg', 'CA\CRLFlags', '+CRLF_REVCHECK_IGNORE_OFFLINE'))
+      [void](Invoke-Native 'certutil' @('-setreg', 'CA\CRLFlags', '+CRLF_REVCHECK_IGNORE_NOREVCHECK'))
+      $v = Invoke-Native 'certutil' @('-verify', '-urlfetch', $subCer) 120
+      Say ('  certutil -verify -urlfetch: exit {0}; {1}' -f $v.Code, ((($v.Output -split "`n") | Where-Object { $_ -match 'Verified|Revocation|CRL|error|Error|0x8' } | Select-Object -First 12) -join ' / '))
+      $t0 = (Get-Date).AddSeconds(-1)
+      $r = Invoke-Native 'certutil' @('-f', '-installcert', $subCer) 180
+      if ($r.Code -ne 0) { Say '  provider calls during -installcert:'; Show-TraceSince $t0; throw "certutil -installcert failed: $($r.Output)" }
+      Start-Ca
+      Assert ((Get-Service CertSvc).Status -eq 'Running') 'CertSvc did not start with the subordinate CA certificate'
+    }
+
+    Step 'Subordinate CA: its certificate carries the Key Vault key and chains to the test root' {
+      Assert $script:TestRootThumb 'skipped: no subordinate CA certificate'
+      $installed = Join-Path $Root 'subca-installed.cer'
+      $r = Invoke-Native 'certutil' @('-f', '-ca.cert', $installed)
+      Assert ($r.Code -eq 0) "certutil -ca.cert failed: $($r.Output)"
+      $ca = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 -ArgumentList $installed
+      Assert ((Get-Item $subCer).Length -gt 0 -and $ca.Thumbprint -eq (New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 -ArgumentList $subCer).Thumbprint) 'the CA runs with another certificate than the one installed' 
+      Assert ($ca.Subject -match [regex]::Escape($SubCaName)) "unexpected CA subject $($ca.Subject)"
+      Assert-CertKeyMatchesVault $ca
+      $chain = New-Object System.Security.Cryptography.X509Certificates.X509Chain
+      $chain.ChainPolicy.RevocationMode = 'NoCheck'
+      Assert ($chain.Build($ca)) "chain does not build: $(($chain.ChainStatus | ForEach-Object { $_.StatusInformation }) -join '; ')"
+      Assert ($chain.ChainElements[1].Certificate.Thumbprint -eq $script:TestRootThumb) 'chain does not end at the test root'
+    }
+
+    Step 'Subordinate CA: issue a certificate and publish a CRL, both signed by the Key Vault key' {
+      Assert $script:TestRootThumb 'skipped: no subordinate CA certificate'
+      $jwk = Get-Jwk $keyUris[$CaKey]
+      $leaf = Request-TestCertificate $subConfig 'leaf-sub'
+      Assert (Test-SignedBy $leaf.RawData $jwk) 'the certificate is not signed by the Key Vault key'
+      $chain = New-Object System.Security.Cryptography.X509Certificates.X509Chain
+      $chain.ChainPolicy.RevocationMode = 'NoCheck'
+      [void]$chain.ChainPolicy.ExtraStore.Add((New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 -ArgumentList $subCer))
+      Assert ($chain.Build($leaf)) "leaf chain does not build: $(($chain.ChainStatus | ForEach-Object { $_.StatusInformation }) -join '; ')"
+      Assert ($chain.ChainElements.Count -eq 3) "chain has $($chain.ChainElements.Count) elements, expected 3"
+      $r = Invoke-Native 'certutil' @('-CRL')
+      Assert ($r.Code -eq 0) "certutil -CRL failed: $($r.Output)"
+      $crl = Join-Path $env:windir "System32\CertSrv\CertEnroll\$SubCaName.crl"
+      Assert (Test-Path $crl) "no CRL $crl"
+      Assert (Test-SignedBy ([IO.File]::ReadAllBytes($crl)) $jwk) 'the CRL is not signed by the Key Vault key'
+    }
+
+    # Always: the next run starts from a machine without a CA and without the test root.
+    Step 'Subordinate CA: clean up (uninstall the CA, remove the test root and its key)' {
+      try { Uninstall-AdcsCertificationAuthority -Force -ErrorAction Stop | Out-Null } catch { Say "  uninstall: $($_.Exception.Message)" }
+      $store = New-Object System.Security.Cryptography.X509Certificates.X509Store -ArgumentList 'Root', 'LocalMachine'
+      $store.Open('ReadWrite')
+      @($store.Certificates | Where-Object { $_.Subject -eq $TestRootSubject }) | ForEach-Object { $store.Remove($_) }
+      $store.Close()
+      $ms = New-Object System.Security.Cryptography.CngProvider -ArgumentList 'Microsoft Software Key Storage Provider'
+      $opt = [System.Security.Cryptography.CngKeyOpenOptions]::MachineKey
+      if ([System.Security.Cryptography.CngKey]::Exists($TestRootKey, $ms, $opt)) { [System.Security.Cryptography.CngKey]::Open($TestRootKey, $ms, $opt).Delete() }
+      if ($script:TestRootCrl) { Set-StoreCrl $script:TestRootCrl -Remove }
+      Remove-Item (Join-Path $env:ProgramData 'akvksp\akvksp-test-root.crl') -ErrorAction SilentlyContinue
+      Remove-Item 'HKLM:\SOFTWARE\SECOTRON\AKV-KSP\CreatedKeys' -Recurse -ErrorAction SilentlyContinue
+      $left = @(Get-ChildItem Cert:\LocalMachine\Root | Where-Object { $_.Subject -eq $TestRootSubject })
+      Assert ($left.Count -eq 0) 'the test root is still trusted'
+    }
+    if ($results | Where-Object { -not $_.Ok -and $_.Name -match 'Subordinate' }) { Show-CaEvents }
+  }
 }
 
 # ---- summary ---------------------------------------------------------------------------

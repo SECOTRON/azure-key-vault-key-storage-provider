@@ -3,7 +3,9 @@
 BeforeAll {
     $path = Join-Path $PSScriptRoot '../../scripts/windows/integration.ps1'
     $ast = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $path), [ref]$null, [ref]$null)
-    $wanted = 'Step', 'Assert', 'Invoke-Native', 'ConvertFrom-B64Url', 'Same-Bytes', 'Say', 'Send-Telemetry'
+    $wanted = 'Step', 'Assert', 'Invoke-Native', 'ConvertFrom-B64Url', 'Same-Bytes', 'Say', 'Send-Telemetry',
+        'Read-Der', 'New-Der', 'Get-Slice', 'Split-Signed', 'ConvertFrom-DerEcdsa', 'Test-SignedBy'
+    $script:Crypto = 'System.Security.Cryptography'
     $defs = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $wanted -contains $n.Name }, $true)
     foreach ($d in $defs) { . ([scriptblock]::Create($d.Extent.Text)) }
     $script:results = New-Object System.Collections.Generic.List[object]
@@ -58,5 +60,59 @@ Describe 'Invoke-Native' -Skip:($IsWindows) {
     }
     It 'passes arguments containing spaces as one argument' {
         (Invoke-Native 'sh' @('-c', 'echo "$0"', 'two words')).Output | Should -Be 'two words'
+    }
+}
+
+Describe 'Test-SignedBy' {
+    BeforeAll {
+        function ConvertTo-B64Url([byte[]]$b) { [Convert]::ToBase64String($b).TrimEnd('=').Replace('+', '-').Replace('/', '_') }
+        $sha256 = [System.Security.Cryptography.HashAlgorithmName]::SHA256
+        $script:ec = [System.Security.Cryptography.ECDsa]::Create([System.Security.Cryptography.ECCurve]::CreateFromFriendlyName('nistP256'))
+        $q = $script:ec.ExportParameters($false).Q
+        $script:ecJwk = [pscustomobject]@{ kty = 'EC'; x = (ConvertTo-B64Url $q.X); y = (ConvertTo-B64Url $q.Y) }
+        $script:ecCert = [System.Security.Cryptography.X509Certificates.CertificateRequest]::new('CN=ec', $script:ec, $sha256).CreateSelfSigned([DateTimeOffset]::UtcNow, [DateTimeOffset]::UtcNow.AddDays(1))
+        $script:rsa = [System.Security.Cryptography.RSA]::Create(2048)
+        $p = $script:rsa.ExportParameters($false)
+        $script:rsaJwk = [pscustomobject]@{ kty = 'RSA'; n = (ConvertTo-B64Url $p.Modulus); e = (ConvertTo-B64Url $p.Exponent) }
+        $script:rsaCert = [System.Security.Cryptography.X509Certificates.CertificateRequest]::new('CN=rsa', $script:rsa, $sha256, [System.Security.Cryptography.RSASignaturePadding]::Pkcs1).CreateSelfSigned([DateTimeOffset]::UtcNow, [DateTimeOffset]::UtcNow.AddDays(1))
+    }
+    It 'verifies an ECDSA P-256 certificate signature (DER r,s) against the signing key only' {
+        Test-SignedBy $script:ecCert.RawData $script:ecJwk | Should -BeTrue
+        $other = [System.Security.Cryptography.ECDsa]::Create([System.Security.Cryptography.ECCurve]::CreateFromFriendlyName('nistP256')).ExportParameters($false).Q
+        Test-SignedBy $script:ecCert.RawData ([pscustomobject]@{ kty = 'EC'; x = (ConvertTo-B64Url $other.X); y = (ConvertTo-B64Url $other.Y) }) | Should -BeFalse
+    }
+    It 'verifies an RSA PKCS#1 v1.5 certificate signature and rejects a tampered one' {
+        Test-SignedBy $script:rsaCert.RawData $script:rsaJwk | Should -BeTrue
+        $bad = [byte[]]$script:rsaCert.RawData.Clone()
+        $bad[40] = $bad[40] -bxor 1   # inside the signed part (serial number / issuer)
+        Test-SignedBy $bad $script:rsaJwk | Should -BeFalse
+    }
+    It 'pads short ECDSA integers and strips the sign byte' {
+        # SEQUENCE { INTEGER 0x00 0x80 ..(32 bytes), INTEGER 0x01 }
+        $r = [byte[]](@(0x02, 0x21, 0x00, 0x80) + @(1..31))
+        $s = [byte[]](0x02, 0x01, 0x01)
+        $der = [byte[]](@(0x30, ($r.Length + $s.Length)) + $r + $s)
+        $out = ConvertFrom-DerEcdsa $der
+        $out.Length | Should -Be 64
+        $out[0] | Should -Be 0x80
+        $out[63] | Should -Be 1
+        $out[32] | Should -Be 0
+    }
+    It 'reads long-form DER lengths' {
+        $d = Read-Der ([byte[]](0x30, 0x82, 0x01, 0x00)) 0
+        $d.Length | Should -Be 256
+        $d.Content | Should -Be 4
+    }
+}
+
+Describe 'New-Der' {
+    It 'encodes short and long lengths that Read-Der reads back' {
+        foreach ($n in 0, 5, 127, 128, 255, 256, 1000) {
+            $d = New-Der 0x04 (New-Object byte[] $n)
+            $r = Read-Der $d 0
+            $r.Tag | Should -Be 4
+            $r.Length | Should -Be $n
+            $r.End | Should -Be $d.Length
+        }
     }
 }
