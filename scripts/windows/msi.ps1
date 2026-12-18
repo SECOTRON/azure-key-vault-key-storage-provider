@@ -53,3 +53,13 @@ function Uninstall-KspMsi([string]$LogDir) {
     [void](Invoke-Msiexec @('/x', $p.ProductCode) $log)
   }
 }
+
+# The provider refuses a config.json that anyone but SYSTEM / Administrators / TrustedInstaller
+# can modify. Same lock as the README quick start: no inheritance, SYSTEM + Administrators.
+function Protect-KspConfigFolder([string]$Dir = (Join-Path $env:ProgramData 'SECOTRON\AKV-KSP')) {
+  New-Item -ItemType Directory -Force $Dir | Out-Null
+  & icacls.exe $Dir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw "icacls $Dir failed ($LASTEXITCODE)" }
+  & icacls.exe $Dir /setowner '*S-1-5-32-544' /T | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw "icacls /setowner $Dir failed ($LASTEXITCODE)" }
+}

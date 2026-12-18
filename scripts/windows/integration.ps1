@@ -271,7 +271,7 @@ if ($useMsi) { Remove-Item $dllPath -Force -ErrorAction SilentlyContinue }
 if ($useMsi -and $msis.Count -ge 2) {
   Step 'MSI: install, upgrade and uninstall leave config.json untouched' {
     $old = $msis[0]; $new = $msis[-1]
-    New-Item -ItemType Directory -Force $cfgDir | Out-Null
+    Protect-KspConfigFolder $cfgDir
     if (-not (Test-Path $cfgFile)) { '{ "keys": {} }' | Set-Content -Encoding ASCII $cfgFile }
     $hash = (Get-FileHash $cfgFile).Hash
 
@@ -318,7 +318,7 @@ Step 'Install and register the provider' {
   $diag = @{ event_log = $true; audit = $true; verbose = $true }
   if ($script:Telemetry) { $diag['app_insights_connection_string'] = (Get-Content $tfile -Raw | ConvertFrom-Json).connection_string }
   $cfg = @{ keys = $cfgKeys; diagnostics = $diag }
-  New-Item -ItemType Directory -Force $cfgDir | Out-Null
+  Protect-KspConfigFolder $cfgDir
   # Set-Content -Encoding ASCII writes no BOM.
   $cfg | ConvertTo-Json -Depth 4 | Set-Content -Encoding ASCII $cfgFile
 
