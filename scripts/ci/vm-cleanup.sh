@@ -2,6 +2,8 @@
 # Backticks in printf formats are Markdown code spans, not command substitution.
 # shellcheck disable=SC2016
 # Destroys CI test environments older than MAX_AGE_HOURS (default 4) and writes a summary.
+# An environment may ask for a longer life (soak runs): metadata ttl_hours on its state blob
+# and tag ttl_hours on its resources (whole hours, at most 72) replace MAX_AGE_HOURS for it.
 #  1. every per-run state blob older than the cutoff: `tofu destroy` with that state
 #  2. any resource still tagged as a CI test resource and older than the cutoff: az delete
 #  3. Key Vault Crypto User assignments on the persistent HSM test keys whose VM is gone
@@ -21,15 +23,21 @@ if [[ ! "$max_age" =~ ^[0-9]+$ ]] || [ "$max_age" -lt 3 ]; then
   echo "::error::MAX_AGE_HOURS must be a whole number >= 3 (got '${max_age}')"
   exit 2
 fi
-cutoff=$(date -u -d "-${max_age} hours" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -v-"${max_age}"H +%Y-%m-%dT%H:%M:%SZ)
+hours_ago() { date -u -d "-$1 hours" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -v-"$1"H +%Y-%m-%dT%H:%M:%SZ; }
+cutoff=$(hours_ago "$max_age")
+# cutoff_for <ttl_hours or empty>: the cutoff for one environment (never shorter than max_age).
+cutoff_for() {
+  local ttl=${1:-}
+  if [[ "$ttl" =~ ^[0-9]{1,2}$ ]] && [ "$ttl" -gt "$max_age" ] && [ "$ttl" -le 72 ]; then hours_ago "$ttl"; else printf '%s' "$cutoff"; fi
+}
 { printf '## VM cleanup\n\nCutoff: `%s` (older than %s h)\n\n| Item | Action | Result |\n| --- | --- | --- |\n' "$cutoff" "$max_age"; } | summary
 found=0
 failed=0
 
 # 1. Stale per-run states.
-while read -r blob modified; do
+while read -r blob modified ttl; do
   [ -z "$blob" ] && continue
-  [[ "$modified" > "$cutoff" ]] && continue
+  [[ "$modified" > "$(cutoff_for "$ttl")" ]] && continue
   found=1
   run_id=$(basename "$blob" .tfstate)
   [[ "$run_id" =~ ^[A-Za-z0-9-]{1,40}$ ]] || { printf '| `%s` | skipped: unexpected name | %s |\n' "$blob" "$(result_label failure)" | summary; continue; }
@@ -43,14 +51,15 @@ while read -r blob modified; do
     details "destroy log $run_id" "/tmp/destroy-$run_id.log" 40
   fi
 done < <(az storage blob list --auth-mode login --account-name "$STATE_ACCOUNT" -c tfstate --prefix ci/ \
-           --query "[].[name, properties.lastModified]" -o tsv 2>/dev/null)
+           --include m --query "[].[name, properties.lastModified, metadata.ttl_hours]" -o tsv 2>/dev/null)
 
 # 2. Tagged leftovers without state (e.g. state never written). VMs first, then the rest,
 #    in a few passes because of dependencies (NIC before VNet, and so on).
 for pass in 1 2 3; do
   scripts/ci/az-relogin.sh || true
   ids=$(az resource list -g "$CI_RESOURCE_GROUP" --tag purpose=akv-ksp-testing \
-          --query "[?tags.created < '${cutoff}'].id" -o tsv 2>/dev/null)
+          --query "[?tags.created < '${cutoff}'].[id, tags.created, tags.ttl_hours]" -o tsv 2>/dev/null |
+        while read -r id created ttl; do [[ "$created" < "$(cutoff_for "$ttl")" ]] && printf '%s\n' "$id"; done)
   [ -z "$ids" ] && break
   found=1
   mapfile -t vms < <(grep '/virtualMachines/' <<<"$ids" || true)
