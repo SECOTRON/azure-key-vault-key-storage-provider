@@ -72,8 +72,9 @@ jobs:
         shell: pwsh
         run: |
           dotnet tool install --global wix --version 5.0.2
+          wix extension add -g WixToolset.Util.wixext/5.0.2
           New-Item -ItemType Directory -Force dist | Out-Null
-          wix build packaging/wix/Product.wxs -arch x64 -d Version=0.0.0 -d BinDir=target/release -o dist/ci-check.msi
+          wix build packaging/wix/Product.wxs -ext WixToolset.Util.wixext -arch x64 -d Version=0.0.0 -d BinDir=target/release -o dist/ci-check.msi
           if (-not (Test-Path dist/ci-check.msi)) { throw 'MSI was not produced' }
       - name: Check the DLL export
         shell: pwsh
