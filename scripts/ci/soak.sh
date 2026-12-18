@@ -99,7 +99,7 @@ collect() {
       row("CRL (CA service signs)"; .op == "crl";
           "CA service up \($lastcrl.certsvc_hours // 0) h at the end"),
       row("CA service restart"; .op == "certsvc-restart"; "once, early on"),
-      (["coverage required", "", "", "", $min, ""] | @tsv)
+      (["coverage required", "-", "-", "-", $min, "-"] | @tsv)
   ' target/soak-record.jsonl)
   n_fail=$(jq -s 'map(select(.ok == false)) | length' target/soak-record.jsonl)
   local verdict=success reasons=()
