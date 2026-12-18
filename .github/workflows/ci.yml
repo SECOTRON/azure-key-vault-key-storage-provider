@@ -24,18 +24,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Toolchain
-        run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Format
         id: fmt
         run: cargo fmt --check
       - name: Clippy
         id: clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
       - name: Unit tests
         id: test
-        run: cargo test 2>&1 | tee target/test.log
+        run: |
+          set -o pipefail
+          mkdir -p target
+          cargo test --locked 2>&1 | tee target/test.log
       - name: Summary
         if: always()
         env:
@@ -61,20 +64,22 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Clippy (Windows code paths)
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
       - name: Unit tests on Windows
-        run: cargo test
+        run: cargo test --locked
       - name: Release build (MSVC)
-        run: cargo build --release
+        run: cargo build --release --locked
       - name: MSI (same definition as releases)
         shell: pwsh
         run: |
           dotnet tool install --global wix --version 5.0.2
           wix extension add -g WixToolset.Util.wixext/5.0.2
           New-Item -ItemType Directory -Force dist | Out-Null
-          wix build packaging/wix/Product.wxs -ext WixToolset.Util.wixext -arch x64 -d Version=0.0.0 -d BinDir=target/release -o dist/ci-check.msi
+          wix build packaging/wix/Product.wxs -arch x64 -ext WixToolset.Util.wixext -d Version=0.0.0 -d BinDir=target/release -o dist/ci-check.msi
           if (-not (Test-Path dist/ci-check.msi)) { throw 'MSI was not produced' }
       - name: Check the DLL export
         shell: pwsh
@@ -95,10 +100,10 @@ jobs:
       - name: Toolchain
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64
-          rustup target add x86_64-pc-windows-gnu
+          rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build
-        run: cargo build --release --target x86_64-pc-windows-gnu
+        run: cargo build --release --locked --target x86_64-pc-windows-gnu
       - name: Check the DLL export
         run: grep -q GetKeyStorageInterface <<<"$(x86_64-w64-mingw32-objdump -p target/x86_64-pc-windows-gnu/release/secotron_akv_ksp.dll)"
 
@@ -109,8 +114,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Toolchain
-        run: rustup component add llvm-tools-preview
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
       - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-llvm-cov
@@ -118,7 +123,7 @@ jobs:
       - name: Measure
         run: |
           mkdir -p target
-          cargo llvm-cov --summary-only | tee target/coverage.txt
+          cargo llvm-cov --locked --summary-only | tee target/coverage.txt
       - name: Summary
         if: always()
         run: |
@@ -163,7 +168,9 @@ jobs:
             $e = $null; [void][System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$null, [ref]$e)
             foreach ($x in $e) { Write-Output "::error file=$($f.FullName),line=$($x.Extent.StartLineNumber)::$($x.Message)"; $errors++ }
           }
-          Install-Module PSScriptAnalyzer -Scope CurrentUser -Force
+          Install-Module PSScriptAnalyzer -RequiredVersion 1.25.0 -Scope CurrentUser -Force
+          Install-Module Pester -RequiredVersion 5.9.2 -Scope CurrentUser -Force -SkipPublisherCheck
+          Import-Module Pester -RequiredVersion 5.9.2
           $findings = Invoke-ScriptAnalyzer -Path scripts -Recurse -Severity Error
           $findings | ForEach-Object { Write-Output "::error file=$($_.ScriptPath),line=$($_.Line)::$($_.RuleName): $($_.Message)" }
           $pester = Invoke-Pester -Path tests/powershell -PassThru -Output Detailed
@@ -216,6 +223,7 @@ jobs:
           persist-credentials: false
       - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
         with:
+          tofu_version: 1.13.12
           tofu_wrapper: false
       - name: fmt and validate
         run: |

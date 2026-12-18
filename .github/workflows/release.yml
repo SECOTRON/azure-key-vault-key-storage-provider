@@ -4,6 +4,12 @@ name: Release
 # creates a DRAFT release and its tag. This workflow then builds the Windows artifacts on the
 # tag, attaches them with checksums, an SBOM and build-provenance attestations, and only then
 # publishes the release. Immutable releases are on, so a published release cannot change.
+#
+# Least privilege per job:
+#   release-please  contents/pull-requests write, no build
+#   build           read-only, no token, no cache writes: compiles and packages (third-party
+#                   build code runs here, so nothing here can write to the repository)
+#   publish         Linux, no compilation: checksums, attestations, upload, publish
 
 on:
   push:
@@ -20,6 +26,8 @@ concurrency:
 jobs:
   release-please:
     name: Release PR / tag
+    # Releases come from main only, whatever ref a manual dispatch names.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -28,6 +36,7 @@ jobs:
       release_created: ${{ steps.rp.outputs.release_created }}
       tag_name: ${{ steps.rp.outputs.tag_name }}
       version: ${{ steps.rp.outputs.version }}
+      sha: ${{ steps.rp.outputs.sha }}
     steps:
       - uses: googleapis/release-please-action@551209b7dd10cb61b2fbcdce28aa097d1e689759 # v5.0.3
         id: rp
@@ -50,33 +59,44 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   build:
-    name: Build, attest and publish
+    name: Build (Windows)
     needs: release-please
-    if: needs.release-please.outputs.release_created == 'true'
+    if: github.ref == 'refs/heads/main' && needs.release-please.outputs.release_created == 'true'
     runs-on: windows-latest
     permissions:
-      contents: write
-      id-token: write
-      attestations: write
+      contents: read
     env:
       TAG: ${{ needs.release-please.outputs.tag_name }}
       VERSION: ${{ needs.release-please.outputs.version }}
-      GH_TOKEN: ${{ github.token }}
+      EXPECTED_SHA: ${{ needs.release-please.outputs.sha }}
+      WIX_VERSION: 5.0.2
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.release-please.outputs.tag_name }}
           persist-credentials: false
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: The tag points at the release commit
+        shell: bash
+        run: |
+          actual=$(git rev-parse "${TAG}^{commit}")
+          if [ -z "$EXPECTED_SHA" ] || [ "$actual" != "$EXPECTED_SHA" ]; then
+            echo "::error::tag $TAG is $actual, release-please released $EXPECTED_SHA"
+            exit 1
+          fi
+          [ "$(git rev-parse HEAD)" = "$actual" ] || { echo "::error::checkout is not the tag commit"; exit 1; }
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
+      # No build cache: a release is built from scratch, nothing restored from other runs.
       - name: Build (MSVC, release)
         run: cargo build --release --locked
       - name: MSI
         shell: pwsh
         run: |
-          dotnet tool install --global wix --version 5.0.2
-          wix extension add -g WixToolset.Util.wixext/5.0.2
+          dotnet tool install --global wix --version $env:WIX_VERSION
+          wix extension add -g "WixToolset.Util.wixext/$env:WIX_VERSION"
           New-Item -ItemType Directory -Force dist | Out-Null
-          wix build packaging/wix/Product.wxs -ext WixToolset.Util.wixext -arch x64 -d "Version=$env:VERSION" -d BinDir=target/release -o "dist/secotron-akv-ksp-$env:VERSION-x64.msi"
+          wix build packaging/wix/Product.wxs -arch x64 -ext WixToolset.Util.wixext -d "Version=$env:VERSION" -d BinDir=target/release -o "dist/secotron-akv-ksp-$env:VERSION-x64.msi"
+          if ($LASTEXITCODE -ne 0) { throw 'wix build failed' }
       - name: Zip
         shell: pwsh
         run: |
@@ -101,24 +121,53 @@ jobs:
           ./packaging/winget/New-WingetManifests.ps1 -Version $env:VERSION -Msi $msi -InstallerUrl $url -OutDir dist/winget-stage
           Compress-Archive -Path dist/winget-stage/* -DestinationPath "dist/winget-manifests-$env:VERSION.zip"
           Remove-Item -Recurse dist/winget-stage
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-dist
+          path: dist
+          retention-days: 7
+          if-no-files-found: error
+
+  publish:
+    name: Attest and publish
+    needs: [release-please, build]
+    if: github.ref == 'refs/heads/main' && needs.release-please.outputs.release_created == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      TAG: ${{ needs.release-please.outputs.tag_name }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-dist
+          path: dist
       - name: Checksums
-        shell: pwsh
+        working-directory: dist
         run: |
-          Get-ChildItem dist -File | Sort-Object Name | ForEach-Object { "{0}  {1}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name } | Set-Content -Encoding ascii dist/SHA256SUMS
+          rm -f SHA256SUMS
+          find . -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort | xargs sha256sum > ../SHA256SUMS
+          mv ../SHA256SUMS SHA256SUMS
+          cat SHA256SUMS
       - name: Build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: dist/*
       - name: Upload to the draft release and publish it
-        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          gh release upload $env:TAG (Get-ChildItem dist -File).FullName --clobber
-          gh release edit $env:TAG --draft=false --latest
+          gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
+          gh release edit "$TAG" --draft=false --latest --repo "$GITHUB_REPOSITORY"
       - name: Summary
-        shell: pwsh
         run: |
-          "## Published $env:TAG`n`n| Asset | Size | SHA-256 |`n| --- | --- | --- |" | Out-File -Append $env:GITHUB_STEP_SUMMARY
-          Get-ChildItem dist -File | Sort-Object Name | ForEach-Object {
-            "| `$($_.Name)` | {0:N0} KB | `{1}` |" -f ($_.Length / 1KB), (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower().Substring(0, 16)
-          } | Out-File -Append $env:GITHUB_STEP_SUMMARY
-          "`nVerify: `gh attestation verify <file> --repo $env:GITHUB_REPOSITORY`" | Out-File -Append $env:GITHUB_STEP_SUMMARY
+          # shellcheck disable=SC2016 # backticks are Markdown code spans
+          {
+            printf '## Published %s\n\n| Asset | Size | SHA-256 |\n| --- | --- | --- |\n' "$TAG"
+            for f in dist/*; do
+              printf '| `%s` | %s KB | `%s` |\n' "$(basename "$f")" "$(( $(stat -c %s "$f") / 1024 ))" "$(sha256sum "$f" | cut -c1-16)"
+            done
+            printf '\nVerify: `gh attestation verify <file> --repo %s --signer-workflow %s/.github/workflows/release.yml`\n' "$GITHUB_REPOSITORY" "$GITHUB_REPOSITORY"
+          } >> "$GITHUB_STEP_SUMMARY"

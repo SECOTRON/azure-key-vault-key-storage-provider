@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       max_age_hours:
-        description: Destroy environments older than this many hours
+        description: Destroy environments older than this many hours (whole number, at least 3)
         default: "4"
 
 permissions:
@@ -25,15 +25,18 @@ env:
   ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
   ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
   CI_RESOURCE_GROUP: ${{ vars.AZURE_CI_RESOURCE_GROUP }}
+  STATE_RESOURCE_GROUP: ${{ vars.AZURE_STATE_RESOURCE_GROUP }}
   STATE_ACCOUNT: ${{ vars.AZURE_STATE_ACCOUNT }}
   KEYS_VAULT: ${{ vars.AZURE_KEYS_VAULT }}
   KEYS_RESOURCE_GROUP: ${{ vars.AZURE_KEYS_RESOURCE_GROUP }}
+  # Validated by vm-cleanup.sh (whole number >= 3).
   MAX_AGE_HOURS: ${{ github.event.inputs.max_age_hours || '4' }}
 
 jobs:
   cleanup:
     name: Destroy leftovers
     runs-on: ubuntu-latest
+    # main only (deployment branch policy of the environment).
     environment: azure-vm-tests
     timeout-minutes: 90
     permissions:
@@ -50,6 +53,9 @@ jobs:
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
       - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
         with:
+          tofu_version: 1.13.12
           tofu_wrapper: false
       - name: Clean up
+        env:
+          TF_STATE_PASSPHRASE: ${{ secrets.TF_STATE_PASSPHRASE }}
         run: scripts/ci/vm-cleanup.sh

@@ -278,6 +278,9 @@ resource "azurerm_windows_virtual_machine" "test" {
   size                = var.vm_size
   admin_username      = "akvadmin"
   admin_password      = random_password.vm_admin.result
+  # Azure Edition images are hotpatch-enabled (2025, 2022 Core); Azure requires platform
+  # orchestrated patching for them. Other images keep OS-managed updates.
+  patch_mode = can(regex("azure-edition", var.vm_image_sku)) ? "AutomaticByPlatform" : "AutomaticByOS"
 
   network_interface_ids = [azurerm_network_interface.test.id]
 

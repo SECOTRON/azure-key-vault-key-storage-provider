@@ -6,14 +6,21 @@
 #  2. any resource still tagged as a CI test resource and older than the cutoff: az delete
 #  3. Key Vault Crypto User assignments on the persistent HSM test keys whose VM is gone
 #     (e.g. the one the README step creates during the docs test)
-# Env: CI_RESOURCE_GROUP, STATE_ACCOUNT, KEYS_VAULT, KEYS_RESOURCE_GROUP, ARM_SUBSCRIPTION_ID,
-#      MAX_AGE_HOURS
+# Env: CI_RESOURCE_GROUP, STATE_ACCOUNT, TF_STATE_PASSPHRASE, KEYS_VAULT, KEYS_RESOURCE_GROUP,
+#      ARM_SUBSCRIPTION_ID, MAX_AGE_HOURS (>= 3, default 4)
 set -uo pipefail
 cd "$(dirname "$0")/../.." || exit 1
 # shellcheck source=scripts/ci/summary.sh
 . scripts/ci/summary.sh
-: "${CI_RESOURCE_GROUP:?}" "${STATE_ACCOUNT:?}" "${KEYS_VAULT:?}" "${KEYS_RESOURCE_GROUP:?}" "${ARM_SUBSCRIPTION_ID:?}"
+: "${CI_RESOURCE_GROUP:?}" "${STATE_ACCOUNT:?}" "${TF_STATE_PASSPHRASE:?}"
+: "${KEYS_VAULT:?}" "${KEYS_RESOURCE_GROUP:?}" "${ARM_SUBSCRIPTION_ID:?}"
 max_age=${MAX_AGE_HOURS:-4}
+# A whole number, and never younger than the longest run (build + 150 min VM job), so the
+# cleanup can never destroy an environment a running test still uses.
+if [[ ! "$max_age" =~ ^[0-9]+$ ]] || [ "$max_age" -lt 3 ]; then
+  echo "::error::MAX_AGE_HOURS must be a whole number >= 3 (got '${max_age}')"
+  exit 2
+fi
 cutoff=$(date -u -d "-${max_age} hours" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -v-"${max_age}"H +%Y-%m-%dT%H:%M:%SZ)
 { printf '## VM cleanup\n\nCutoff: `%s` (older than %s h)\n\n| Item | Action | Result |\n| --- | --- | --- |\n' "$cutoff" "$max_age"; } | summary
 found=0
@@ -25,12 +32,14 @@ while read -r blob modified; do
   [[ "$modified" > "$cutoff" ]] && continue
   found=1
   run_id=$(basename "$blob" .tfstate)
+  [[ "$run_id" =~ ^[A-Za-z0-9-]{1,40}$ ]] || { printf '| `%s` | skipped: unexpected name | %s |\n' "$blob" "$(result_label failure)" | summary; continue; }
   scripts/ci/az-relogin.sh || true   # destroys take a while; keep the CLI login fresh
   if RUN_ID="$run_id" scripts/ci/tofu-ci.sh destroy > "/tmp/destroy-$run_id.log" 2>&1; then
     az storage blob delete --auth-mode login --account-name "$STATE_ACCOUNT" -c tfstate -n "$blob" -o none
     printf '| state `%s` | tofu destroy | %s |\n' "$run_id" "$(result_label success)" | summary
   else
     printf '| state `%s` | tofu destroy | %s |\n' "$run_id" "$(result_label failure)" | summary
+    failed=1
     details "destroy log $run_id" "/tmp/destroy-$run_id.log" 40
   fi
 done < <(az storage blob list --auth-mode login --account-name "$STATE_ACCOUNT" -c tfstate --prefix ci/ \
@@ -50,6 +59,9 @@ for pass in 1 2 3; do
   for id in $rest; do
     if az resource delete --ids "$id" -o none 2>/dev/null; then
       printf '| `%s` | delete (pass %s) | %s |\n' "${id##*/}" "$pass" "$(result_label success)" | summary
+    elif [ "$pass" = 3 ]; then
+      printf '| `%s` | delete (pass %s) | %s |\n' "${id##*/}" "$pass" "$(result_label failure)" | summary
+      failed=1
     fi
   done
 done
@@ -59,8 +71,7 @@ done
 scripts/ci/az-relogin.sh || true
 vault_id="/subscriptions/${ARM_SUBSCRIPTION_ID}/resourceGroups/${KEYS_RESOURCE_GROUP}/providers/Microsoft.KeyVault/vaults/${KEYS_VAULT}"
 crypto_user=$(az role definition list --name "Key Vault Crypto User" --query "[0].name" -o tsv)
-if [ -n "$crypto_user" ] &&
-   live=$(az vm list -g "$CI_RESOURCE_GROUP" --query "[].identity.principalId" -o tsv) &&
+if live=$(az vm list -g "$CI_RESOURCE_GROUP" --query "[].identity.principalId" -o tsv) &&
    assignments=$(az rest --method get \
      --url "https://management.azure.com${vault_id}/providers/Microsoft.Authorization/roleAssignments?api-version=2022-04-01" \
      --query "value[?starts_with(properties.scope, '${vault_id}/keys/') && ends_with(properties.roleDefinitionId, '${crypto_user}') && properties.principalType == 'ServicePrincipal' && properties.createdOn < '${cutoff}'].[id, properties.principalId]" \
@@ -82,4 +93,5 @@ else
 fi
 
 [ "$found" = 0 ] && printf '| — | nothing older than the cutoff | %s |\n' "$(result_label success)" | summary
+# Fail the run when something could not be removed, so it shows up in the Actions UI.
 exit $failed
