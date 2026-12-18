@@ -67,3 +67,13 @@ variable "existing_premium_vault" {
   })
   default = null
 }
+
+variable "operator_principal_type" {
+  description = "Principal type of whoever runs tofu (gets data-plane roles on the test vaults and storage): User locally, ServicePrincipal in CI. Azure needs it explicitly for role assignments restricted by an ABAC PrincipalType condition."
+  type        = string
+  default     = "User"
+  validation {
+    condition     = contains(["User", "ServicePrincipal", "Group"], var.operator_principal_type)
+    error_message = "operator_principal_type must be User, ServicePrincipal or Group."
+  }
+}

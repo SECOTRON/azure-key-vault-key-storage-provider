@@ -25,5 +25,6 @@ fi
 tofu -chdir=infra init -input=false -reconfigure "${backend[@]}"
 vars=(-var "run_id=${RUN_ID}" -var "existing_resource_group=${CI_RESOURCE_GROUP}"
       -var "vm_image_sku=${IMAGE:-2022-datacenter-azure-edition}" -var "purge_vaults=false"
+      -var "operator_principal_type=ServicePrincipal"
       -var "existing_premium_vault={ name = \"${KEYS_VAULT}\", resource_group = \"${KEYS_RESOURCE_GROUP}\" }")
 tofu -chdir=infra "$1" -input=false -auto-approve "${vars[@]}"
