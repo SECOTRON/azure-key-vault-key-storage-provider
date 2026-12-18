@@ -49,6 +49,8 @@ jobs:
     steps:
       - uses: googleapis/release-please-action@551209b7dd10cb61b2fbcdce28aa097d1e689759 # v5.0.3
         id: rp
+        # A dry run (manual run) builds and signs only; it never touches the release PR or tags.
+        if: github.event_name == 'push'
         with:
           # A token other than GITHUB_TOKEN lets the release PR trigger CI (optional secret).
           token: ${{ secrets.RELEASE_TOKEN || github.token }}
