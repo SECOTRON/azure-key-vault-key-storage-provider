@@ -35,12 +35,20 @@
             <File Id="CliExe" Source="$(var.BinDir)\secotron-akv-ksp.exe" KeyPath="yes" />
             <Environment Id="PathEntry" Name="PATH" Value="[INSTALLDIR]" Action="set" Part="last" System="yes" Permanent="no" />
           </Component>
-          <Component Id="Docs" Bitness="always64">
+          <Component Id="DocReadme" Bitness="always64">
             <File Id="Readme" Source="README.md" KeyPath="yes" />
-            <File Id="License" Source="LICENSE" />
-            <File Id="Notice" Source="NOTICE" />
-            <File Id="Troubleshooting" Source="TROUBLESHOOTING.md" />
-            <File Id="ConfigExample" Source="packaging\config.example.json" />
+          </Component>
+          <Component Id="DocLicense" Bitness="always64">
+            <File Id="License" Source="LICENSE" KeyPath="yes" />
+          </Component>
+          <Component Id="DocNotice" Bitness="always64">
+            <File Id="Notice" Source="NOTICE" KeyPath="yes" />
+          </Component>
+          <Component Id="DocTroubleshooting" Bitness="always64">
+            <File Id="Troubleshooting" Source="TROUBLESHOOTING.md" KeyPath="yes" />
+          </Component>
+          <Component Id="DocConfigExample" Bitness="always64">
+            <File Id="ConfigExample" Source="packaging\config.example.json" KeyPath="yes" />
           </Component>
         </Directory>
       </Directory>
@@ -59,7 +67,11 @@
     <Feature Id="Main" Title="SECOTRON Azure Key Vault KSP" Level="1">
       <ComponentRef Id="KspDll" />
       <ComponentRef Id="Cli" />
-      <ComponentRef Id="Docs" />
+      <ComponentRef Id="DocReadme" />
+      <ComponentRef Id="DocLicense" />
+      <ComponentRef Id="DocNotice" />
+      <ComponentRef Id="DocTroubleshooting" />
+      <ComponentRef Id="DocConfigExample" />
     </Feature>
   </Package>
 </Wix>
