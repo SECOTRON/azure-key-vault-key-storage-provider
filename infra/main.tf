@@ -29,12 +29,12 @@ locals {
   sfx         = var.run_id == "" ? "" : "-${var.run_id}"
   rg_name     = var.existing_resource_group != "" ? data.azurerm_resource_group.existing[0].name : azurerm_resource_group.test[0].name
   rg_location = var.existing_resource_group != "" ? data.azurerm_resource_group.existing[0].location : azurerm_resource_group.test[0].location
-  tags = {
+  tags = merge({
     purpose = "akv-ksp-testing"
     env     = local.env
     run_id  = var.run_id == "" ? "dev" : var.run_id
     created = time_static.created.rfc3339
-  }
+  }, var.ttl_hours > 0 ? { ttl_hours = tostring(var.ttl_hours) } : {}) # soak.tf
   # Vault names: 3-24 chars, alphanumeric + hyphen, globally unique.
   vault_names = {
     std  = "${var.name_prefix}s${random_id.suffix.hex}"
@@ -362,7 +362,7 @@ resource "azurerm_role_assignment" "vm_blobs" {
 resource "azurerm_dev_test_global_vm_shutdown_schedule" "test" {
   virtual_machine_id    = azurerm_windows_virtual_machine.test.id
   location              = local.rg_location
-  enabled               = true
+  enabled               = var.auto_shutdown
   daily_recurrence_time = var.shutdown_time
   timezone              = "UTC"
 
