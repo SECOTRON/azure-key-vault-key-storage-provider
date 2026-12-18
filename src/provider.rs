@@ -1,5 +1,6 @@
 //! Platform-neutral provider logic. The FFI layer (`ffi`) is a thin shim over this.
 
+use crate::access;
 use crate::backend::{HashAlg, SigScheme, SignBackend};
 use crate::config::Config;
 use crate::der::{self, Curve, PublicKey};
@@ -49,6 +50,14 @@ fn u32_bytes(v: u32) -> Vec<u8> {
     v.to_le_bytes().to_vec()
 }
 
+/// File name of the executable this provider is loaded into, for events.
+pub fn process_name() -> String {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "unknown".into())
+}
+
 pub struct Provider {
     backend: Arc<dyn SignBackend>,
     config: Config,
@@ -59,20 +68,42 @@ impl Provider {
         Self { backend, config }
     }
 
-    /// Resolves a CNG key name through the config and fetches its public key.
+    /// Checks that the caller may use keys, resolves a CNG key name through the config and
+    /// fetches its public key.
     pub fn open_key(&self, name: &str) -> Result<Key, KspError> {
+        if let Err(refused) = access::check_caller(&self.config.allowed_callers) {
+            let process = process_name();
+            let mut ev = Event::new(
+                diag::id::CALLER_NOT_ALLOWED,
+                "CallerNotAllowed",
+                Level::Warning,
+                "A process tried to open a key but its identity is not allowed to use this \
+                 provider's keys. Allowed: LocalSystem, elevated members of Administrators, and \
+                 the SIDs in allowed_callers in config.json.",
+            )
+            .prop("callerSid", diag::sanitize(&refused.user))
+            .prop("process", diag::sanitize(&process));
+            if diag::audit_enabled() {
+                ev = ev.prop("requestedName", diag::sanitize(name));
+            }
+            diag::emit(ev);
+            return Err(KspError::AccessDenied);
+        }
         let Some(uri) = self.config.key_uri(name) else {
-            // Usually a typo in the application or in config.json; say which name was asked for.
-            diag::emit(
-                Event::new(
-                    diag::id::KEY_NOT_CONFIGURED,
-                    "KeyNotConfigured",
-                    Level::Warning,
-                    format!("Key {name:?} was requested but is not listed in config.json."),
-                )
-                .prop("requestedName", name)
-                .prop("configuredKeys", self.config.keys.len().to_string()),
-            );
+            // Usually a typo in the application or in config.json; the name itself only with
+            // audit on, since callers choose it.
+            let mut ev = Event::new(
+                diag::id::KEY_NOT_CONFIGURED,
+                "KeyNotConfigured",
+                Level::Warning,
+                "A key was requested that is not listed in config.json (names are \
+                 case-sensitive). Turn on diagnostics.audit to log the requested name.",
+            )
+            .prop("configuredKeys", self.config.keys.len().to_string());
+            if diag::audit_enabled() {
+                ev = ev.prop("requestedName", diag::sanitize(name));
+            }
+            diag::emit(ev);
             return Err(KspError::BadKeyset(name.to_string()));
         };
         let uri = uri.to_string();
@@ -91,6 +122,14 @@ impl Provider {
         let mut v: Vec<String> = self.config.keys.keys().cloned().collect();
         v.sort();
         v
+    }
+
+    /// A configured key's algorithm id if its public key is already cached; no network.
+    pub fn cached_algorithm(&self, name: &str) -> Option<&'static str> {
+        let spki = self
+            .backend
+            .cached_public_key_spki(self.config.key_uri(name)?)?;
+        Some(algorithm_of(&der::parse_spki(&spki).ok()?))
     }
 
     pub fn property(&self, name: &str) -> Result<Vec<u8>, KspError> {
@@ -114,6 +153,47 @@ impl Provider {
     }
 }
 
+/// BCRYPT_*_ALGORITHM id for a public key.
+fn algorithm_of(public: &PublicKey) -> &'static str {
+    match public {
+        PublicKey::Rsa { .. } => "RSA",
+        PublicKey::Ec {
+            curve: Curve::P256, ..
+        } => "ECDSA_P256",
+        PublicKey::Ec {
+            curve: Curve::P384, ..
+        } => "ECDSA_P384",
+        PublicKey::Ec {
+            curve: Curve::P521, ..
+        } => "ECDSA_P521",
+    }
+}
+
+/// The hash an RSA PKCS#1 v1.5 caller names in `BCRYPT_PKCS1_PADDING_INFO.pszAlgId`. It
+/// must be SHA-256/384/512 and agree with the digest length: Key Vault signs the digest with
+/// the algorithm we name, so a mismatch would produce a signature over the wrong DigestInfo.
+pub fn rsa_hash(alg_id: Option<&str>, digest_len: usize) -> Result<HashAlg, KspError> {
+    let alg_id = alg_id.ok_or(KspError::InvalidParameter(
+        "RSA needs BCRYPT_PKCS1_PADDING_INFO with pszAlgId",
+    ))?;
+    let (hash, len) = match alg_id {
+        "SHA256" => (HashAlg::Sha256, 32),
+        "SHA384" => (HashAlg::Sha384, 48),
+        "SHA512" => (HashAlg::Sha512, 64),
+        _ => {
+            return Err(KspError::NotSupported(
+                "hash algorithm (need SHA256/384/512)",
+            ))
+        }
+    };
+    if digest_len != len {
+        return Err(KspError::NotSupported(
+            "digest length does not match the padding hash algorithm",
+        ));
+    }
+    Ok(hash)
+}
+
 pub struct Key {
     backend: Arc<dyn SignBackend>,
     pub name: String,
@@ -131,18 +211,7 @@ impl Key {
 
     /// BCRYPT_*_ALGORITHM id for this key.
     pub fn algorithm(&self) -> &'static str {
-        match &self.public {
-            PublicKey::Rsa { .. } => "RSA",
-            PublicKey::Ec {
-                curve: Curve::P256, ..
-            } => "ECDSA_P256",
-            PublicKey::Ec {
-                curve: Curve::P384, ..
-            } => "ECDSA_P384",
-            PublicKey::Ec {
-                curve: Curve::P521, ..
-            } => "ECDSA_P521",
-        }
+        algorithm_of(&self.public)
     }
 
     pub fn algorithm_group(&self) -> &'static str {
@@ -188,27 +257,17 @@ impl Key {
         }
     }
 
-    /// Picks the signature scheme. The hash is inferred from the digest length, since
-    /// Key Vault signs a pre-computed digest and CNG gives no other reliable hint.
-    fn scheme(&self, digest_len: usize) -> Result<SigScheme, KspError> {
-        let hash = match digest_len {
-            32 => HashAlg::Sha256,
-            48 => HashAlg::Sha384,
-            64 => HashAlg::Sha512,
-            _ => {
-                return Err(KspError::NotSupported(
-                    "digest length (need SHA-256/384/512)",
-                ))
-            }
-        };
+    /// Picks the signature scheme. RSA takes the hash from the caller's PKCS#1 padding
+    /// information; ECDSA (no padding information in CNG) from the digest length, which Key
+    /// Vault pairs with exactly one curve each (ES256/P-256, ES384/P-384, ES512/P-521).
+    fn scheme(&self, digest_len: usize, rsa_alg: Option<&str>) -> Result<SigScheme, KspError> {
         match &self.public {
-            PublicKey::Rsa { .. } => Ok(SigScheme::RsaPkcs1(hash)),
+            PublicKey::Rsa { .. } => Ok(SigScheme::RsaPkcs1(rsa_hash(rsa_alg, digest_len)?)),
             PublicKey::Ec { curve, .. } => {
-                // Key Vault ES256/ES384/ES512 pair each curve with exactly one hash.
-                let want = match curve {
-                    Curve::P256 => 32,
-                    Curve::P384 => 48,
-                    Curve::P521 => 64,
+                let (want, hash) = match curve {
+                    Curve::P256 => (32, HashAlg::Sha256),
+                    Curve::P384 => (48, HashAlg::Sha384),
+                    Curve::P521 => (64, HashAlg::Sha512),
                 };
                 if digest_len == want {
                     Ok(SigScheme::Ecdsa(hash))
@@ -221,14 +280,27 @@ impl Key {
         }
     }
 
-    pub fn sign(&self, digest: &[u8], flags: u32) -> Result<Vec<u8>, KspError> {
+    /// Signs a digest. `flags` are the NCryptSignHash flags; `rsa_alg` is the
+    /// `pszAlgId` of the caller's BCRYPT_PKCS1_PADDING_INFO (RSA only).
+    pub fn sign(
+        &self,
+        digest: &[u8],
+        flags: u32,
+        rsa_alg: Option<&str>,
+    ) -> Result<Vec<u8>, KspError> {
+        let rsa = matches!(self.public, PublicKey::Rsa { .. });
         match flags & !NCRYPT_SILENT_FLAG {
-            0 => {}
-            BCRYPT_PAD_PKCS1 if matches!(self.public, PublicKey::Rsa { .. }) => {}
+            BCRYPT_PAD_PKCS1 if rsa => {}
+            0 if !rsa => {}
+            0 => {
+                return Err(KspError::InvalidParameter(
+                    "RSA signing needs BCRYPT_PAD_PKCS1",
+                ))
+            }
             BCRYPT_PAD_PSS => return Err(KspError::NotSupported("RSA-PSS")),
             _ => return Err(KspError::BadFlags),
         }
-        let scheme = self.scheme(digest.len())?;
+        let scheme = self.scheme(digest.len(), rsa_alg)?;
         let started = std::time::Instant::now();
         let signed = self.backend.sign_digest(&self.uri, scheme, digest);
         let ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -523,16 +595,18 @@ mod tests {
     }
 
     #[test]
-    fn rsa_sign_dispatches_scheme_by_digest_length() {
+    fn rsa_sign_uses_the_padding_hash() {
         let (backend, p) = setup();
         let k = p.open_key("RsaCA").unwrap();
         assert_eq!(k.signature_len(), 256);
-        for (len, hash) in [
-            (32, HashAlg::Sha256),
-            (48, HashAlg::Sha384),
-            (64, HashAlg::Sha512),
+        for (len, hash, name) in [
+            (32, HashAlg::Sha256, "SHA256"),
+            (48, HashAlg::Sha384, "SHA384"),
+            (64, HashAlg::Sha512, "SHA512"),
         ] {
-            let sig = k.sign(&vec![len as u8; len], BCRYPT_PAD_PKCS1).unwrap();
+            let sig = k
+                .sign(&vec![len as u8; len], BCRYPT_PAD_PKCS1, Some(name))
+                .unwrap();
             assert_eq!(sig.len(), 256);
             let calls = backend.calls.lock().unwrap();
             let (uri, scheme, digest) = calls.last().unwrap();
@@ -547,17 +621,17 @@ mod tests {
         let (backend, p) = setup();
         let k = p.open_key("EcCA").unwrap();
         assert_eq!(k.signature_len(), 64);
-        assert_eq!(k.sign(&[1; 32], 0).unwrap().len(), 64);
+        assert_eq!(k.sign(&[1; 32], 0, None).unwrap().len(), 64);
         assert_eq!(
             backend.calls.lock().unwrap().last().unwrap().1,
             SigScheme::Ecdsa(HashAlg::Sha256)
         );
         assert!(matches!(
-            k.sign(&[1; 48], 0),
+            k.sign(&[1; 48], 0, None),
             Err(KspError::NotSupported(_))
         ));
         let k384 = p.open_key("Ec384").unwrap();
-        assert_eq!(k384.sign(&[1; 48], 0).unwrap().len(), 96);
+        assert_eq!(k384.sign(&[1; 48], 0, None).unwrap().len(), 96);
     }
 
     #[test]
@@ -568,9 +642,9 @@ mod tests {
         let sink = Arc::new(Collect::default());
         diag::with_local_sinks(vec![sink.clone()], || {
             diag::set_audit(false);
-            k.sign(&[1; 32], 0).unwrap();
+            k.sign(&[1; 32], BCRYPT_PAD_PKCS1, Some("SHA256")).unwrap();
             diag::set_audit(true);
-            k.sign(&[1; 32], 0).unwrap();
+            k.sign(&[1; 32], BCRYPT_PAD_PKCS1, Some("SHA256")).unwrap();
             diag::set_audit(false);
         });
 
@@ -589,25 +663,134 @@ mod tests {
 
     #[test]
     fn sign_rejects_bad_input() {
-        let (_, p) = setup();
+        let (backend, p) = setup();
         let k = p.open_key("RsaCA").unwrap();
+        let pkcs1 = |digest: &[u8], alg: Option<&str>| k.sign(digest, BCRYPT_PAD_PKCS1, alg);
         assert!(matches!(
-            k.sign(&[1; 20], 0),
-            Err(KspError::NotSupported(_))
-        )); // SHA-1
-        assert!(matches!(
-            k.sign(&[1; 32], BCRYPT_PAD_PSS),
+            pkcs1(&[1; 20], Some("SHA1")),
             Err(KspError::NotSupported(_))
         ));
-        assert!(matches!(k.sign(&[1; 32], 0x1234), Err(KspError::BadFlags)));
-        assert!(k.sign(&[1; 32], NCRYPT_SILENT_FLAG).is_ok());
+        // The named hash must agree with the digest, and must be named at all.
+        assert!(matches!(
+            pkcs1(&[1; 32], Some("SHA512")),
+            Err(KspError::NotSupported(_))
+        ));
+        assert!(matches!(
+            pkcs1(&[1; 32], Some("MD5")),
+            Err(KspError::NotSupported(_))
+        ));
+        assert!(matches!(
+            pkcs1(&[1; 32], None),
+            Err(KspError::InvalidParameter(_))
+        ));
+        assert!(matches!(
+            k.sign(&[1; 32], 0, Some("SHA256")),
+            Err(KspError::InvalidParameter(_))
+        ));
+        assert!(matches!(
+            k.sign(&[1; 32], BCRYPT_PAD_PSS, Some("SHA256")),
+            Err(KspError::NotSupported(_))
+        ));
+        assert!(matches!(
+            k.sign(&[1; 32], 0x1234, Some("SHA256")),
+            Err(KspError::BadFlags)
+        ));
+        assert!(
+            backend.calls.lock().unwrap().is_empty(),
+            "nothing reached Key Vault"
+        );
+        assert!(k
+            .sign(
+                &[1; 32],
+                BCRYPT_PAD_PKCS1 | NCRYPT_SILENT_FLAG,
+                Some("SHA256")
+            )
+            .is_ok());
         // PKCS#1 padding flag is meaningless for ECDSA.
         let ec = p.open_key("EcCA").unwrap();
         assert!(matches!(
-            ec.sign(&[1; 32], BCRYPT_PAD_PKCS1),
+            ec.sign(&[1; 32], BCRYPT_PAD_PKCS1, Some("SHA256")),
             Err(KspError::BadFlags)
         ));
     }
+
+    #[test]
+    fn rsa_hash_names_and_lengths() {
+        assert_eq!(rsa_hash(Some("SHA384"), 48).unwrap(), HashAlg::Sha384);
+        assert!(rsa_hash(Some("sha256"), 32).is_err(), "CNG ids are exact");
+        assert!(rsa_hash(Some("SHA256"), 48).is_err());
+        assert!(rsa_hash(None, 32).is_err());
+    }
+
+    #[test]
+    fn callers_outside_the_policy_cannot_open_keys() {
+        use crate::diag::testing::Collect;
+        let (backend, p) = setup();
+        let user = "S-1-5-21-7-7-7-1001";
+        let sink = Arc::new(Collect::default());
+        let r = diag::with_local_sinks(vec![sink.clone()], || {
+            access::testing::as_caller(&[user, "S-1-5-32-545"], || p.open_key("RsaCA"))
+        });
+        assert!(matches!(r, Err(KspError::AccessDenied)));
+        let ev = sink.events();
+        assert_eq!(ev.len(), 1);
+        assert_eq!(
+            (ev[0].id, ev[0].level),
+            (diag::id::CALLER_NOT_ALLOWED, Level::Warning)
+        );
+        assert!(ev[0]
+            .props
+            .iter()
+            .any(|(k, v)| *k == "callerSid" && v == user));
+        assert!(!ev[0].text().contains("RsaCA"), "no key name without audit");
+        // Not even the public key was fetched for a refused caller.
+        assert!(backend.calls.lock().unwrap().is_empty());
+
+        // LocalSystem and administrators are allowed; extra SIDs come from the config.
+        access::testing::as_caller(&[crate::access::SYSTEM], || p.open_key("RsaCA")).unwrap();
+        access::testing::as_caller(&[user, crate::access::ADMINISTRATORS], || {
+            p.open_key("RsaCA")
+        })
+        .unwrap();
+        let config = Config::parse(&format!(
+            r#"{{"keys":{{"RsaCA":"https://v/keys/rsa/1"}},"allowed_callers":["{user}"]}}"#
+        ))
+        .unwrap();
+        let p2 = Provider::new(backend, config);
+        access::testing::as_caller(&[user], || p2.open_key("RsaCA")).unwrap();
+    }
+
+    #[test]
+    fn unknown_key_names_are_only_logged_with_audit() {
+        use crate::diag::testing::Collect;
+        let (_, p) = setup();
+        let sink = Arc::new(Collect::default());
+        diag::with_local_sinks(vec![sink.clone()], || {
+            let _ = p.open_key("Typo\r\nInjected: yes");
+        });
+        let ev = sink.events();
+        assert_eq!(ev[0].id, diag::id::KEY_NOT_CONFIGURED);
+        assert!(!ev[0].text().contains("Typo"), "{}", ev[0].text());
+    }
+
+    #[test]
+    fn algorithms_are_listed_only_from_the_cache() {
+        let (_, p) = setup();
+        // FakeBackend has no cache: nothing is known without a network lookup.
+        assert_eq!(p.cached_algorithm("EcCA"), None);
+        assert_eq!(p.cached_algorithm("NotConfigured"), None);
+        let config = Config::parse(r#"{"keys":{"EcCA":"https://v/keys/p256/1"}}"#).unwrap();
+        let cached = Provider::new(
+            Arc::new(
+                FakeBackend::default()
+                    .with_key("https://v/keys/p256/1", P256)
+                    .cached(),
+            ),
+            config,
+        );
+        assert_eq!(cached.cached_algorithm("EcCA"), Some("ECDSA_P256"));
+    }
+
     #[test]
     fn templates_describe_supported_lengths() {
         let lengths = |alg: &str| {

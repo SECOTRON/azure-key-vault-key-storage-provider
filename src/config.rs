@@ -7,7 +7,7 @@ use std::collections::HashMap;
 /// { "keys": { "MyCA": "https://myvault.vault.azure.net/keys/ca-key/abc123" },
 ///   "managed_identity_client_id": "optional, for a user-assigned identity" }
 /// ```
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct Config {
     pub keys: HashMap<String, String>,
     /// Client id of a user-assigned managed identity. Omit to use the system-assigned one.
@@ -18,6 +18,18 @@ pub struct Config {
     /// How to authenticate to Key Vault. Omit for the (recommended) managed identity.
     #[serde(default)]
     pub auth: Option<Auth>,
+    /// SIDs that may open the keys besides LocalSystem and BUILTIN\Administrators, e.g. a
+    /// group managed service account that runs a signing service.
+    #[serde(default)]
+    pub allowed_callers: Vec<String>,
+}
+
+/// Where a service principal's client secret is kept.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SecretStore {
+    /// LSA private data, written by `secotron-akv-ksp set-secret <client id>`.
+    Lsa,
 }
 
 /// Key Vault authentication.
@@ -33,17 +45,18 @@ pub enum Auth {
     /// An Entra ID app registration (service principal). Discouraged: a credential has to
     /// live on the CA server. Use exactly one of the two credential options.
     ServicePrincipal {
+        /// Directory (tenant) id: a GUID or a verified domain name.
         tenant_id: String,
+        /// Application (client) id, a GUID.
         client_id: String,
         /// SHA-1 thumbprint of a certificate in LocalMachine\My whose private key the
         /// provider may use (preferred over a secret).
         #[serde(default)]
         certificate_thumbprint: Option<String>,
-        /// Client secret encrypted with DPAPI (machine scope), produced by
-        /// `secotron-akv-ksp protect-secret`.
+        /// `"lsa"`: the client secret is in LSA private data (`set-secret`), never in the file.
         #[serde(default)]
-        client_secret_dpapi: Option<String>,
-        /// Sign-in host for sovereign clouds; default https://login.microsoftonline.com.
+        client_secret: Option<SecretStore>,
+        /// Entra ID sign-in host of a sovereign cloud; default https://login.microsoftonline.com.
         #[serde(default)]
         authority_host: Option<String>,
     },
@@ -81,55 +94,104 @@ impl Default for Diagnostics {
     }
 }
 
+/// Longest key name accepted (CNG `Max Name Length`).
+pub const MAX_KEY_NAME: usize = 255;
+
 impl Config {
     pub fn parse(json: &str) -> Result<Self, serde_json::Error> {
         // Notepad and Windows PowerShell write UTF-8 files with a BOM; JSON parsers reject it.
         serde_json::from_str(json.trim_start_matches('\u{feff}'))
     }
 
+    /// Parses and validates a configuration file's contents.
+    pub fn load(json: &str) -> Result<Self, String> {
+        let c = Self::parse(json).map_err(|e| e.to_string())?;
+        c.validate()?;
+        Ok(c)
+    }
+
+    /// Everything that can be checked without the network: authentication, allowed callers
+    /// and every key name and URI (Key Vault hosts of the Azure clouds only).
+    pub fn validate(&self) -> Result<(), String> {
+        self.effective_auth()?;
+        if let Some(bad) = self
+            .allowed_callers
+            .iter()
+            .find(|s| !crate::access::is_sid(s))
+        {
+            return Err(format!(
+                "allowed_callers: {bad:?} is not a SID (like S-1-5-21-...-1105)"
+            ));
+        }
+        for (name, uri) in &self.keys {
+            if name.is_empty()
+                || name.chars().count() > MAX_KEY_NAME
+                || name.chars().any(char::is_control)
+            {
+                return Err(format!("keys: {name:?} is not a valid key name"));
+            }
+            crate::keyvault::KeyRef::parse(uri, false)
+                .map_err(|e| format!("keys: {name:?}: {e}"))?;
+        }
+        Ok(())
+    }
+
     /// The authentication to use, after validation. `managed_identity_client_id` (the older
-    /// top-level setting) is honoured when no `auth` block is present.
+    /// top-level setting) is honoured when no `auth` block is present. A service principal's
+    /// `authority_host` comes back normalised to `https://<host>`.
     pub fn effective_auth(&self) -> Result<Auth, String> {
         let auth = self.auth.clone().unwrap_or(Auth::ManagedIdentity {
             client_id: self.managed_identity_client_id.clone(),
         });
-        if let Auth::ServicePrincipal {
+        let Auth::ServicePrincipal {
             tenant_id,
             client_id,
             certificate_thumbprint,
-            client_secret_dpapi,
+            client_secret,
             authority_host,
-        } = &auth
-        {
-            if tenant_id.trim().is_empty() || client_id.trim().is_empty() {
-                return Err("auth: tenant_id and client_id are required".into());
-            }
-            match (certificate_thumbprint, client_secret_dpapi) {
-                (Some(_), Some(_)) => {
-                    return Err(
-                        "auth: set either certificate_thumbprint or client_secret_dpapi, not both"
-                            .into(),
-                    )
-                }
-                (None, None) => return Err(
-                    "auth: a service principal needs certificate_thumbprint or client_secret_dpapi"
-                        .into(),
-                ),
-                (Some(t), None) => {
-                    let t = t.replace([' ', ':'], "");
-                    if t.len() != 40 || !t.chars().all(|c| c.is_ascii_hexdigit()) {
-                        return Err("auth: certificate_thumbprint must be a 40-character SHA-1 hex thumbprint".into());
-                    }
-                }
-                (None, Some(_)) => {}
-            }
-            if let Some(h) = authority_host {
-                if !h.starts_with("https://") {
-                    return Err("auth: authority_host must be https".into());
-                }
-            }
+        } = auth
+        else {
+            return Ok(auth);
+        };
+        let (tenant_id, client_id) = (tenant_id.trim().to_string(), client_id.trim().to_string());
+        if !crate::url::is_dns_name(&tenant_id) {
+            return Err(
+                "auth: tenant_id must be the directory (tenant) GUID or domain name".into(),
+            );
         }
-        Ok(auth)
+        if !crate::url::is_guid(&client_id) {
+            return Err("auth: client_id must be the application (client) id, a GUID".into());
+        }
+        match (&certificate_thumbprint, client_secret) {
+            (Some(_), Some(_)) => {
+                return Err(
+                    "auth: set either certificate_thumbprint or client_secret, not both".into(),
+                )
+            }
+            (None, None) => {
+                return Err(
+                    "auth: a service principal needs certificate_thumbprint or \"client_secret\": \"lsa\""
+                        .into(),
+                )
+            }
+            (Some(t), None) => {
+                let t = t.replace([' ', ':'], "");
+                if t.len() != 40 || !t.chars().all(|c| c.is_ascii_hexdigit()) {
+                    return Err("auth: certificate_thumbprint must be a 40-character SHA-1 hex thumbprint".into());
+                }
+            }
+            (None, Some(_)) => {}
+        }
+        let authority_host = authority_host
+            .map(|h| crate::url::authority(&h).map_err(|e| format!("auth: authority_host: {e}")))
+            .transpose()?;
+        Ok(Auth::ServicePrincipal {
+            tenant_id,
+            client_id,
+            certificate_thumbprint,
+            client_secret,
+            authority_host,
+        })
     }
 
     pub fn key_uri(&self, name: &str) -> Option<&str> {
@@ -177,33 +239,107 @@ mod tests {
         );
     }
 
+    const TENANT: &str = "72f988bf-86f1-41af-91ab-2d7cd011db47";
+    const CLIENT: &str = "00000000-1111-2222-3333-444444444444";
+
+    fn sp(extra: &str) -> Result<Auth, String> {
+        Config::parse(&format!(
+            r#"{{"keys":{{}},"auth":{{"method":"service_principal","tenant_id":"{TENANT}","client_id":"{CLIENT}"{extra}}}}}"#
+        ))
+        .unwrap()
+        .effective_auth()
+    }
+
     #[test]
     fn service_principal_needs_exactly_one_valid_credential() {
-        let sp = |extra: &str| {
-            Config::parse(&format!(
-                r#"{{"keys":{{}},"auth":{{"method":"service_principal","tenant_id":"t","client_id":"c"{extra}}}}}"#
-            ))
-            .unwrap()
-            .effective_auth()
-        };
         assert!(
             sp(r#","certificate_thumbprint":"0123456789abcdef0123456789ABCDEF01234567""#).is_ok()
         );
-        assert!(sp(r#","client_secret_dpapi":"AQID""#).is_ok());
+        assert!(sp(r#","client_secret":"lsa""#).is_ok());
         assert!(sp("").unwrap_err().contains("needs"));
-        assert!(sp(r#","certificate_thumbprint":"0123456789abcdef0123456789abcdef01234567","client_secret_dpapi":"AQID""#)
+        assert!(sp(r#","certificate_thumbprint":"0123456789abcdef0123456789abcdef01234567","client_secret":"lsa""#)
             .unwrap_err()
             .contains("not both"));
         assert!(sp(r#","certificate_thumbprint":"abc""#)
             .unwrap_err()
             .contains("40-character"));
-        assert!(
-            sp(r#","client_secret_dpapi":"AQID","authority_host":"http://x""#)
-                .unwrap_err()
-                .contains("https")
-        );
+        // A secret value (instead of where it is stored) is a parse error, never accepted.
+        assert!(Config::parse(&format!(
+            r#"{{"keys":{{}},"auth":{{"method":"service_principal","tenant_id":"{TENANT}","client_id":"{CLIENT}","client_secret":"s3cret"}}}}"#
+        ))
+        .is_err());
         // An unknown method is a parse error, not a silent fallback.
         assert!(Config::parse(r#"{"keys":{},"auth":{"method":"password"}}"#).is_err());
+    }
+
+    #[test]
+    fn service_principal_ids_and_authority_are_validated() {
+        let ok = r#","client_secret":"lsa""#;
+        let Auth::ServicePrincipal { authority_host, .. } = sp(&format!(
+            r#"{ok},"authority_host":"https://login.microsoftonline.us/""#
+        ))
+        .unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            authority_host.as_deref(),
+            Some("https://login.microsoftonline.us")
+        );
+        for bad_host in [
+            "http://login.microsoftonline.com",
+            "https://evil.example",
+            "https://login.microsoftonline.com/x",
+            "https://login.microsoftonline.com:8443",
+        ] {
+            let e = sp(&format!(r#"{ok},"authority_host":"{bad_host}""#)).unwrap_err();
+            assert!(e.contains("authority_host"), "{bad_host}: {e}");
+        }
+        let with_ids = |tenant: &str, client: &str| {
+            Config::parse(&format!(
+                r#"{{"keys":{{}},"auth":{{"method":"service_principal","tenant_id":"{tenant}","client_id":"{client}","client_secret":"lsa"}}}}"#
+            ))
+            .unwrap()
+            .effective_auth()
+        };
+        assert!(with_ids("contoso.onmicrosoft.com", CLIENT).is_ok());
+        for bad in ["..", "a/b", "t?x=1", "", "contoso..com"] {
+            assert!(
+                with_ids(bad, CLIENT).unwrap_err().contains("tenant_id"),
+                "{bad:?}"
+            );
+        }
+        for bad in ["c", "", "not-a-guid-at-all-0000-000000000000"] {
+            assert!(
+                with_ids(TENANT, bad).unwrap_err().contains("client_id"),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validation_covers_keys_and_allowed_callers() {
+        let ok = r#"{"keys":{"CA":"https://kv.vault.azure.net/keys/k/0123"},"allowed_callers":["S-1-5-21-1-2-3-1105"]}"#;
+        let c = Config::load(ok).unwrap();
+        assert_eq!(c.allowed_callers, ["S-1-5-21-1-2-3-1105"]);
+        for (bad, why) in [
+            (r#"{"keys":{"CA":"https://evil.example/keys/k/1"}}"#, "keys"),
+            (
+                r#"{"keys":{"CA":"http://kv.vault.azure.net/keys/k/1"}}"#,
+                "keys",
+            ),
+            (
+                r#"{"keys":{"":"https://kv.vault.azure.net/keys/k/1"}}"#,
+                "key name",
+            ),
+            (
+                r#"{"keys":{},"allowed_callers":["Domain Users"]}"#,
+                "allowed_callers",
+            ),
+            (r#"{"keys":{} "#, "EOF"),
+        ] {
+            let e = Config::load(bad).unwrap_err();
+            assert!(e.contains(why), "{bad}: {e}");
+        }
     }
 
     #[test]
@@ -212,9 +348,7 @@ mod tests {
         let mut n = 0;
         for e in std::fs::read_dir(dir).unwrap() {
             let p = e.unwrap().path();
-            let c = Config::parse(&std::fs::read_to_string(&p).unwrap())
-                .unwrap_or_else(|e| panic!("{}: {e}", p.display()));
-            c.effective_auth()
+            let c = Config::load(&std::fs::read_to_string(&p).unwrap())
                 .unwrap_or_else(|e| panic!("{}: {e}", p.display()));
             assert!(!c.keys.is_empty(), "{}", p.display());
             n += 1;

@@ -4,9 +4,10 @@
 //! for signatures over a pre-computed digest. The private key never leaves Key Vault.
 //! Authentication is a managed identity token from the Azure Instance Metadata Service.
 
-use crate::backend::{BackendError, HashAlg, SigScheme, SignBackend};
+use crate::backend::{BackendError, Deadline, HashAlg, SigScheme, SignBackend, OPERATION_BUDGET};
 use crate::der::{self, Curve};
 use crate::diag::{self, id, Event, Level};
+use crate::token_cache::TokenCache;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use serde::Deserialize;
@@ -20,8 +21,11 @@ const IMDS_ENDPOINT: &str = "http://169.254.169.254/metadata/identity/oauth2/tok
 const IMDS_API_VERSION: &str = "2018-02-01";
 /// Attempts per request (first try plus retries on throttling / transient errors).
 const MAX_ATTEMPTS: u32 = 4;
-/// Public keys are cached this long; signing always uses the version pinned at fetch time.
+/// Public keys are re-read this often (by their pinned version) so a disabled or deleted key
+/// is noticed; signing always uses the version pinned when the key was first resolved.
 const KEY_CACHE_TTL: Duration = Duration::from_secs(300);
+/// Upper bound for one HTTP request; the operation's deadline can make it shorter.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 /// Tokens are refreshed this long before they expire.
 const TOKEN_REFRESH_MARGIN: Duration = Duration::from_secs(300);
 
@@ -48,31 +52,42 @@ fn snippet(body: &str) -> String {
 // Key references
 // ---------------------------------------------------------------------------------------
 
-/// A validated `https://<vault host>/keys/<name>[/<version>]` URI.
+/// A validated `https://<vault host>/keys/<name>[/<version>]` URI on a Key Vault or Managed
+/// HSM host of one of the Azure clouds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyRef {
-    scheme: String,
-    host: String,
+    /// `host[:port]`; a port only ever appears on loopback test URIs.
+    authority: String,
+    /// OAuth resource (audience) for the host, from the allowlist.
+    resource: &'static str,
     /// URI without a trailing slash, query or fragment.
     pub base: String,
+    /// Key version, if the URI names one.
+    pub version: Option<String>,
 }
 
 impl KeyRef {
     pub fn parse(uri: &str, allow_insecure: bool) -> Result<Self, BackendError> {
         let bad = |why: &str| unavailable(format!("invalid Key Vault key URI {uri:?}: {why}"));
-        let (scheme, rest) = uri.split_once("://").ok_or_else(|| bad("no scheme"))?;
-        let local = rest.starts_with("127.0.0.1:") || rest.starts_with("localhost:");
-        match scheme {
-            "https" => {}
-            "http" if allow_insecure && local => {}
+        let u = crate::url::parse(uri).map_err(|e| bad(&e))?;
+        let test_host = allow_insecure && u.is_loopback();
+        let resource = match (u.scheme, crate::url::vault_resource(u.host)) {
+            ("https", Some(r)) if u.port.is_none() => r,
+            (_, _) if test_host => "https://vault.azure.net",
+            ("https", Some(_)) => return Err(bad("must not name a port")),
+            ("https", None) => {
+                return Err(bad(
+                    "host must be <name>.vault.azure.net or <name>.managedhsm.azure.net (or a sovereign cloud equivalent)",
+                ))
+            }
             _ => return Err(bad("must be https")),
-        }
-        if uri.contains(['?', '#', '@', '\\']) {
-            return Err(bad("must not contain a query, fragment or credentials"));
-        }
-        let (host, path) = rest.split_once('/').ok_or_else(|| bad("no path"))?;
-        if host.is_empty() {
-            return Err(bad("empty host"));
+        };
+        let path = u
+            .rest
+            .strip_prefix('/')
+            .ok_or_else(|| bad("path must be /keys/<name>[/<version>]"))?;
+        if path.contains(['?', '#']) {
+            return Err(bad("must not contain a query or fragment"));
         }
         let segs: Vec<&str> = path.trim_end_matches('/').split('/').collect();
         let valid_seg = |s: &str| {
@@ -80,27 +95,31 @@ impl KeyRef {
                 && s.chars()
                     .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
         };
-        match segs.as_slice() {
-            ["keys", name] if valid_seg(name) => {}
-            ["keys", name, version] if valid_seg(name) && valid_seg(version) => {}
+        let version = match segs.as_slice() {
+            ["keys", name] if valid_seg(name) => None,
+            ["keys", name, version] if valid_seg(name) && valid_seg(version) => {
+                Some(version.to_string())
+            }
             _ => return Err(bad("path must be /keys/<name>[/<version>]")),
-        }
+        };
+        let authority = u.authority().to_ascii_lowercase();
         Ok(Self {
-            scheme: scheme.to_string(),
-            host: host.to_string(),
-            base: format!("{scheme}://{host}/{}", segs.join("/")),
+            base: format!("{}://{authority}/{}", u.scheme, segs.join("/")),
+            authority,
+            resource,
+            version,
         })
     }
 
-    /// OAuth audience for this host: the host with its first label removed, so
-    /// `x.vault.azure.net` -> `https://vault.azure.net` and
-    /// `x.managedhsm.azure.net` -> `https://managedhsm.azure.net` (also sovereign clouds).
-    pub fn token_resource(&self) -> String {
-        let host = self
-            .host
-            .split_once('.')
-            .map_or(self.host.as_str(), |(_, r)| r);
-        format!("{}://{host}", self.scheme)
+    /// OAuth audience for this host, from the fixed suffix table (never derived from the
+    /// host itself).
+    pub fn token_resource(&self) -> &'static str {
+        self.resource
+    }
+
+    /// `host[:port]`, for events and same-origin checks.
+    pub fn host(&self) -> &str {
+        &self.authority
     }
 }
 
@@ -109,7 +128,8 @@ impl KeyRef {
 // ---------------------------------------------------------------------------------------
 
 pub trait TokenSource: Send + Sync {
-    fn token(&self, resource: &str) -> Result<String, BackendError>;
+    /// A bearer token for `resource`, obtained before `deadline`.
+    fn token(&self, resource: &str, deadline: Deadline) -> Result<String, BackendError>;
     /// Drop cached tokens after the service rejected one.
     fn invalidate(&self) {}
 }
@@ -118,7 +138,7 @@ pub trait TokenSource: Send + Sync {
 pub struct StaticToken(pub String);
 
 impl TokenSource for StaticToken {
-    fn token(&self, _: &str) -> Result<String, BackendError> {
+    fn token(&self, _: &str, _: Deadline) -> Result<String, BackendError> {
         Ok(self.0.clone())
     }
 }
@@ -131,7 +151,7 @@ pub struct ImdsToken {
     agent: ureq::Agent,
     endpoint: String,
     client_id: Option<String>,
-    cache: Mutex<HashMap<String, (String, SystemTime)>>,
+    cache: TokenCache,
 }
 
 #[derive(Deserialize)]
@@ -156,11 +176,15 @@ impl ImdsToken {
             agent,
             endpoint,
             client_id,
-            cache: Mutex::new(HashMap::new()),
+            cache: TokenCache::new(TOKEN_REFRESH_MARGIN),
         }
     }
 
-    fn fetch(&self, resource: &str) -> Result<(String, SystemTime), BackendError> {
+    fn fetch(
+        &self,
+        resource: &str,
+        time_left: Duration,
+    ) -> Result<(String, SystemTime), BackendError> {
         let mut req = self
             .agent
             .get(&self.endpoint)
@@ -171,6 +195,9 @@ impl ImdsToken {
             req = req.query("client_id", id);
         }
         let mut resp = req
+            .config()
+            .timeout_global(Some(time_left.min(REQUEST_TIMEOUT)))
+            .build()
             .call()
             .map_err(|e| unavailable(format!("managed identity endpoint unreachable: {e}")))?;
         let status = resp.status().as_u16();
@@ -199,25 +226,13 @@ impl ImdsToken {
 }
 
 impl TokenSource for ImdsToken {
-    fn token(&self, resource: &str) -> Result<String, BackendError> {
-        // Holding the lock across the fetch is deliberate: concurrent signers share one
-        // refresh instead of stampeding the metadata service.
-        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((tok, exp)) = cache.get(resource) {
-            if exp
-                .duration_since(SystemTime::now())
-                .is_ok_and(|left| left > TOKEN_REFRESH_MARGIN)
-            {
-                return Ok(tok.clone());
-            }
-        }
-        let (tok, exp) = self.fetch(resource)?;
-        cache.insert(resource.to_string(), (tok.clone(), exp));
-        Ok(tok)
+    fn token(&self, resource: &str, deadline: Deadline) -> Result<String, BackendError> {
+        self.cache
+            .get(resource, deadline, |left| self.fetch(resource, left))
     }
 
     fn invalidate(&self) {
-        self.cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.cache.clear();
     }
 }
 
@@ -227,7 +242,8 @@ impl TokenSource for ImdsToken {
 
 struct CachedKey {
     spki: Vec<u8>,
-    /// Versioned key id; signing is pinned to it so we sign with the key we reported.
+    /// Versioned key id, pinned for the life of the process: signing always uses it, so the
+    /// provider signs with the key it reported, even if a new version appears in Key Vault.
     kid: KeyRef,
     fetched: Instant,
 }
@@ -237,6 +253,8 @@ pub struct KeyVaultBackend {
     tokens: Box<dyn TokenSource>,
     allow_insecure: bool,
     retry_base: Duration,
+    /// Total time one CNG operation may take (see [`OPERATION_BUDGET`]).
+    budget: Duration,
     keys: Mutex<HashMap<String, std::sync::Arc<CachedKey>>>,
 }
 
@@ -275,7 +293,7 @@ fn agent_config(use_env_proxy: bool) -> ureq::Agent {
         .max_redirects(0)
         .http_status_as_error(false)
         .timeout_connect(Some(Duration::from_secs(5)))
-        .timeout_global(Some(Duration::from_secs(20)))
+        .timeout_global(Some(REQUEST_TIMEOUT))
         .build()
         .into()
 }
@@ -293,7 +311,7 @@ impl KeyVaultBackend {
         Ok(Self::with_tokens(agent, Box::new(tokens)))
     }
 
-    /// Production constructor from the configured authentication.
+    /// Production constructor from the configured (validated) authentication.
     pub fn from_auth(auth: &crate::config::Auth) -> Result<Self, BackendError> {
         use crate::config::Auth;
         match auth {
@@ -302,7 +320,7 @@ impl KeyVaultBackend {
                 tenant_id,
                 client_id,
                 certificate_thumbprint,
-                client_secret_dpapi,
+                client_secret,
                 authority_host,
             } => {
                 #[cfg(not(windows))]
@@ -311,26 +329,30 @@ impl KeyVaultBackend {
                         tenant_id,
                         client_id,
                         certificate_thumbprint,
-                        client_secret_dpapi,
+                        client_secret,
                         authority_host,
                     );
                     Err(BackendError::Unavailable(
-                        "auth: service principal credentials need Windows (certificate store / DPAPI)".into(),
+                        "auth: service principal credentials need Windows (certificate store / LSA)".into(),
                     ))
                 }
                 #[cfg(windows)]
                 {
-                    let credential = match (certificate_thumbprint, client_secret_dpapi) {
-                    (Some(t), _) => crate::entra::Credential::Certificate(Box::new(
-                        crate::entra::StoreCertificate::open(t)?,
-                    )),
-                    (None, Some(p)) => crate::entra::Credential::Secret(crate::entra::unprotect_secret(p)?),
-                    (None, None) => {
-                        return Err(BackendError::Unavailable(
-                            "auth: a service principal needs certificate_thumbprint or client_secret_dpapi".into(),
-                        ))
-                    }
-                };
+                    use crate::config::SecretStore;
+                    let credential = match (certificate_thumbprint, client_secret) {
+                        (Some(t), _) => crate::entra::Credential::Certificate(Box::new(
+                            crate::entra::StoreCertificate::open(t)?,
+                        )),
+                        (None, Some(SecretStore::Lsa)) => crate::entra::Credential::Secret(
+                            crate::lsa::retrieve(client_id)
+                                .map_err(|e| unavailable(format!("auth: {e}")))?,
+                        ),
+                        (None, None) => {
+                            return Err(BackendError::Unavailable(
+                                "auth: a service principal needs certificate_thumbprint or \"client_secret\": \"lsa\"".into(),
+                            ))
+                        }
+                    };
                     let agent = build_agent()?;
                     let tokens = crate::entra::ClientCredentialToken::new(
                         agent.clone(),
@@ -351,6 +373,7 @@ impl KeyVaultBackend {
             tokens,
             allow_insecure: false,
             retry_base: Duration::from_millis(250),
+            budget: OPERATION_BUDGET,
             keys: Mutex::new(HashMap::new()),
         }
     }
@@ -371,53 +394,88 @@ impl KeyVaultBackend {
         }
     }
 
-    /// Sends one authenticated request with refresh-on-401 and retry on throttling.
-    fn send(&self, kr: &KeyRef, url: &str, method: &Method) -> Result<(u16, String), BackendError> {
-        let resource = kr.token_resource();
+    /// Reports that an operation is being given up and returns the error for it.
+    fn give_up(&self, kr: &KeyRef, why: String) -> BackendError {
+        diag::emit(
+            Event::new(
+                id::KEYVAULT_UNAVAILABLE,
+                "KeyVaultUnavailable",
+                Level::Error,
+                format!("Key Vault {} {why}", kr.host()),
+            )
+            .prop("vault", kr.host().to_string()),
+        );
+        unavailable(format!("Key Vault request failed: {why}"))
+    }
+
+    /// Sends one authenticated request with refresh-on-401 and retry on throttling, all
+    /// within `deadline`.
+    fn send(
+        &self,
+        kr: &KeyRef,
+        url: &str,
+        method: &Method,
+        deadline: Deadline,
+    ) -> Result<(u16, String), BackendError> {
         let mut refreshed = false;
         let mut attempt = 0;
         loop {
-            let token = self.tokens.token(&resource).inspect_err(|e| {
-                diag::emit(Event::new(
-                    id::TOKEN_FAILURE,
-                    "TokenFailure",
-                    Level::Error,
+            if deadline.expired() {
+                return Err(self.give_up(
+                    kr,
                     format!(
-                        "Could not get an access token for Key Vault ({}): {e}",
-                        kr.host
+                        "did not answer within the {} s operation limit",
+                        self.budget.as_secs()
                     ),
-                ))
-            })?;
+                ));
+            }
+            let token = self
+                .tokens
+                .token(kr.token_resource(), deadline)
+                .inspect_err(|e| {
+                    diag::emit(Event::new(
+                        id::TOKEN_FAILURE,
+                        "TokenFailure",
+                        Level::Error,
+                        format!(
+                            "Could not get an access token for Key Vault ({}): {e}",
+                            kr.host()
+                        ),
+                    ))
+                })?;
             let auth = format!("Bearer {token}");
+            let timeout = Some(deadline.remaining().min(REQUEST_TIMEOUT));
             let result = match method {
-                Method::Get => self.agent.get(url).header("Authorization", &auth).call(),
+                Method::Get => self
+                    .agent
+                    .get(url)
+                    .header("Authorization", &auth)
+                    .config()
+                    .timeout_global(timeout)
+                    .build()
+                    .call(),
                 Method::Post(body) => self
                     .agent
                     .post(url)
                     .header("Authorization", &auth)
                     .header("Content-Type", "application/json")
+                    .config()
+                    .timeout_global(timeout)
+                    .build()
                     .send(*body),
             };
             let mut resp = match result {
                 Ok(r) => r,
                 Err(e) => {
                     attempt += 1;
-                    if attempt >= MAX_ATTEMPTS {
-                        diag::emit(
-                            Event::new(
-                                id::KEYVAULT_UNAVAILABLE,
-                                "KeyVaultUnavailable",
-                                Level::Error,
-                                format!(
-                                    "Key Vault {} is unreachable after {attempt} attempts: {e}",
-                                    kr.host
-                                ),
-                            )
-                            .prop("vault", kr.host.clone()),
-                        );
-                        return Err(unavailable(format!("Key Vault request failed: {e}")));
+                    let wait = self.delay(attempt - 1, None);
+                    if attempt >= MAX_ATTEMPTS || wait >= deadline.remaining() {
+                        return Err(self.give_up(
+                            kr,
+                            format!("is unreachable after {attempt} attempt(s): {e}"),
+                        ));
                     }
-                    std::thread::sleep(self.delay(attempt - 1, None));
+                    std::thread::sleep(wait);
                     continue;
                 }
             };
@@ -439,8 +497,8 @@ impl KeyVaultBackend {
             }
             if matches!(status, 429 | 500 | 502 | 503 | 504) {
                 attempt += 1;
-                if attempt < MAX_ATTEMPTS {
-                    let wait = self.delay(attempt - 1, retry_after.as_deref());
+                let wait = self.delay(attempt - 1, retry_after.as_deref());
+                if attempt < MAX_ATTEMPTS && wait < deadline.remaining() {
                     let (eid, name, what) = if status == 429 {
                         (
                             id::KEYVAULT_THROTTLED,
@@ -459,9 +517,9 @@ impl KeyVaultBackend {
                             eid,
                             name,
                             Level::Warning,
-                            format!("Key Vault {} {what} (HTTP {status}); retrying.", kr.host),
+                            format!("Key Vault {} {what} (HTTP {status}); retrying.", kr.host()),
                         )
-                        .prop("vault", kr.host.clone())
+                        .prop("vault", kr.host().to_string())
                         .prop("status", status.to_string())
                         .measure("attempt", attempt as f64)
                         .measure("retryDelayMs", wait.as_millis() as f64),
@@ -520,13 +578,14 @@ impl KeyVaultBackend {
                     id::KEYVAULT_ACCESS_DENIED,
                     "KeyVaultAccessDenied",
                     format!(
-                        "Key Vault {vault} denied access (HTTP {status}). The server's managed identity needs \
-                         'Key Vault Crypto User' on the key. {detail}"
+                        "Key Vault {vault} denied access (HTTP {status}). The identity needs keys/read and \
+                         keys/sign on the key: 'Key Vault Crypto User' or the narrower 'CA Key Signer' \
+                         custom role (samples/roles). {detail}"
                     ),
                 );
                 unavailable(format!(
                     "Key Vault denied access ({status}); the identity needs 'Key Vault Crypto User' \
-                     on the key: {detail}"
+                     or 'CA Key Signer' on the key: {detail}"
                 ))
             }
             400 => BackendError::Unsupported(format!("Key Vault rejected the request: {detail}")),
@@ -541,27 +600,70 @@ impl KeyVaultBackend {
         }
     }
 
-    /// Public key (and pinned key id) for a configured URI, cached.
-    fn resolve(&self, uri: &str) -> Result<std::sync::Arc<CachedKey>, BackendError> {
-        if let Some(c) = self.keys.lock().unwrap_or_else(|e| e.into_inner()).get(uri) {
+    /// Public key and pinned key id for a configured URI.
+    ///
+    /// The first lookup pins the version Key Vault returns (for an unversioned URI: the
+    /// current one, with a warning). Later refreshes re-read that same version, so a new key
+    /// version never silently replaces the CA key within a process.
+    fn resolve(
+        &self,
+        uri: &str,
+        deadline: Deadline,
+    ) -> Result<std::sync::Arc<CachedKey>, BackendError> {
+        let previous = self
+            .keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(uri)
+            .cloned();
+        if let Some(c) = &previous {
             if c.fetched.elapsed() < KEY_CACHE_TTL {
                 return Ok(c.clone());
             }
         }
-        let kr = KeyRef::parse(uri, self.allow_insecure)?;
+        let configured = KeyRef::parse(uri, self.allow_insecure)?;
+        let kr = previous
+            .as_ref()
+            .map_or(configured.clone(), |c| c.kid.clone());
         let url = format!("{}?api-version={API_VERSION}", kr.base);
-        let (status, body) = self.send(&kr, &url, &Method::Get)?;
+        let (status, body) = self.send(&kr, &url, &Method::Get, deadline)?;
         if status != 200 {
             return Err(self.error_for(status, &body, uri));
         }
         let (spki, kid) = parse_key_bundle(&body)?;
         // Never follow a key id to another host: the bearer token goes wherever we POST.
         let kid = KeyRef::parse(&kid, self.allow_insecure)?;
-        if kid.host != kr.host {
+        if kid.host() != kr.host() {
             return Err(unavailable(format!(
                 "Key Vault returned a key id on a different host ({}), refusing to use it",
-                kid.host
+                kid.host()
             )));
+        }
+        let Some(version) = kid.version.clone() else {
+            return Err(unavailable("Key Vault returned a key id without a version"));
+        };
+        if let Some(pinned) = kr.version.as_deref().filter(|v| *v != version) {
+            return Err(unavailable(format!(
+                "Key Vault returned version {version} for pinned version {pinned}, refusing to use it"
+            )));
+        }
+        if previous.is_none() && configured.version.is_none() {
+            let mut ev = Event::new(
+                id::KEY_VERSION_NOT_PINNED,
+                "KeyVersionNotPinned",
+                Level::Warning,
+                format!(
+                    "A key in config.json has no version; version {version} (the current one) is \
+                     used until the process restarts. Pin the version in config.json so a new key \
+                     version in Key Vault cannot change the CA key."
+                ),
+            )
+            .prop("vault", kr.host().to_string())
+            .prop("version", version);
+            if diag::audit_enabled() {
+                ev = ev.prop("keyUri", diag::sanitize(uri));
+            }
+            diag::emit(ev);
         }
         let cached = std::sync::Arc::new(CachedKey {
             spki,
@@ -645,7 +747,18 @@ fn parse_key_bundle(body: &str) -> Result<(Vec<u8>, String), BackendError> {
 
 impl SignBackend for KeyVaultBackend {
     fn public_key_spki(&self, key_uri: &str) -> Result<Vec<u8>, BackendError> {
-        Ok(self.resolve(key_uri)?.spki.clone())
+        Ok(self
+            .resolve(key_uri, Deadline::after(self.budget))?
+            .spki
+            .clone())
+    }
+
+    fn cached_public_key_spki(&self, key_uri: &str) -> Option<Vec<u8>> {
+        self.keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key_uri)
+            .map(|c| c.spki.clone())
     }
 
     fn sign_digest(
@@ -654,10 +767,12 @@ impl SignBackend for KeyVaultBackend {
         scheme: SigScheme,
         digest: &[u8],
     ) -> Result<Vec<u8>, BackendError> {
-        let key = self.resolve(key_uri)?;
+        // One deadline for the whole operation: key lookup, token, retries and the signature.
+        let deadline = Deadline::after(self.budget);
+        let key = self.resolve(key_uri, deadline)?;
         let url = format!("{}/sign?api-version={API_VERSION}", key.kid.base);
         let body = serde_json::json!({ "alg": jws_alg(scheme), "value": b64(digest) }).to_string();
-        let (status, resp) = self.send(&key.kid, &url, &Method::Post(&body))?;
+        let (status, resp) = self.send(&key.kid, &url, &Method::Post(&body), deadline)?;
         if status != 200 {
             return Err(self.error_for(status, &resp, key_uri));
         }
@@ -703,6 +818,10 @@ mod tests {
         KeyVaultBackend::for_tests(Box::new(StaticToken("tok".into())))
     }
 
+    fn soon() -> Deadline {
+        Deadline::after(Duration::from_secs(10))
+    }
+
     /// Counts token fetches and invalidations.
     #[derive(Default)]
     struct CountingToken {
@@ -711,7 +830,7 @@ mod tests {
     }
 
     impl TokenSource for Arc<CountingToken> {
-        fn token(&self, _: &str) -> Result<String, BackendError> {
+        fn token(&self, _: &str, _: Deadline) -> Result<String, BackendError> {
             let n = self.fetched.fetch_add(1, Ordering::SeqCst);
             Ok(format!("tok{n}"))
         }
@@ -724,7 +843,14 @@ mod tests {
     fn key_ref_validation() {
         let ok = |u: &str| KeyRef::parse(u, false);
         assert!(ok("https://v.vault.azure.net/keys/ca").is_ok());
-        assert!(ok("https://v.vault.azure.net/keys/ca/0123abcd/").is_ok());
+        let k = ok("https://V.vault.azure.net/keys/ca/0123abcd/").unwrap();
+        assert_eq!(k.base, "https://v.vault.azure.net/keys/ca/0123abcd");
+        assert_eq!(k.version.as_deref(), Some("0123abcd"));
+        assert_eq!(
+            ok("https://v.vault.azure.net/keys/ca").unwrap().version,
+            None
+        );
+        assert!(ok("https://h.managedhsm.azure.net/keys/ca/1").is_ok());
         for bad in [
             "http://v.vault.azure.net/keys/ca",
             "https://v.vault.azure.net/keys",
@@ -732,20 +858,28 @@ mod tests {
             "https://v.vault.azure.net/keys/ca/v/extra",
             "https://v.vault.azure.net/keys/../ca",
             "https://v.vault.azure.net/keys/ca?x=1",
+            "https://v.vault.azure.net/keys/ca#x",
             "https://user@v.vault.azure.net/keys/ca",
+            "https://v.vault.azure.net:8443/keys/ca",
             "https:///keys/ca",
             "v.vault.azure.net/keys/ca",
+            // Only Key Vault / Managed HSM hosts receive a Key Vault token.
+            "https://evil.example/keys/ca",
+            "https://v.vault.azure.net.evil.example/keys/ca",
+            "https://a.b.vault.azure.net/keys/ca",
+            "https://127.0.0.1/keys/ca",
         ] {
             assert!(ok(bad).is_err(), "{bad} should be rejected");
         }
         // Plain http is only ever allowed to loopback, and only when explicitly enabled.
         assert!(KeyRef::parse("http://127.0.0.1:99/keys/ca", false).is_err());
         assert!(KeyRef::parse("http://evil.example:99/keys/ca", true).is_err());
+        assert!(KeyRef::parse("http://127.0.0.1.evil.example:99/keys/ca", true).is_err());
         assert!(KeyRef::parse("http://127.0.0.1:99/keys/ca", true).is_ok());
     }
 
     #[test]
-    fn token_resource_from_host() {
+    fn token_resource_comes_from_the_allowlist() {
         let r = |u: &str| KeyRef::parse(u, false).unwrap().token_resource();
         assert_eq!(
             r("https://a.vault.azure.net/keys/k"),
@@ -758,6 +892,10 @@ mod tests {
         assert_eq!(
             r("https://a.vault.usgovcloudapi.net/keys/k"),
             "https://vault.usgovcloudapi.net"
+        );
+        assert_eq!(
+            r("https://a.vault.azure.cn/keys/k"),
+            "https://vault.azure.cn"
         );
     }
 
@@ -936,7 +1074,7 @@ mod tests {
 
         struct NoToken;
         impl TokenSource for NoToken {
-            fn token(&self, _: &str) -> Result<String, BackendError> {
+            fn token(&self, _: &str, _: Deadline) -> Result<String, BackendError> {
                 Err(BackendError::Unavailable("no identity".into()))
             }
         }
@@ -1061,8 +1199,8 @@ mod tests {
             format!("{}/metadata/identity/oauth2/token", m.base),
             Some("cid-123".into()),
         );
-        assert_eq!(t.token("https://vault.azure.net").unwrap(), "abc");
-        assert_eq!(t.token("https://vault.azure.net").unwrap(), "abc");
+        assert_eq!(t.token("https://vault.azure.net", soon()).unwrap(), "abc");
+        assert_eq!(t.token("https://vault.azure.net", soon()).unwrap(), "abc");
         assert_eq!(
             m.requests().len(),
             1,
@@ -1074,11 +1212,11 @@ mod tests {
         assert!(r.target.contains("client_id=cid-123"), "{}", r.target);
         assert!(r.target.contains("resource=https"), "{}", r.target);
         // A different audience is a separate token.
-        t.token("https://managedhsm.azure.net").unwrap();
+        t.token("https://managedhsm.azure.net", soon()).unwrap();
         assert_eq!(m.requests().len(), 2);
         // Invalidation forces a refetch.
         t.invalidate();
-        t.token("https://vault.azure.net").unwrap();
+        t.token("https://vault.azure.net", soon()).unwrap();
         assert_eq!(m.requests().len(), 3);
     }
 
@@ -1086,8 +1224,8 @@ mod tests {
     fn imds_refreshes_tokens_close_to_expiry() {
         let m = imds_mock(60); // inside the refresh margin: never served from cache
         let t = ImdsToken::with_endpoint(build_agent().unwrap(), format!("{}/t", m.base), None);
-        t.token("r").unwrap();
-        t.token("r").unwrap();
+        t.token("r", soon()).unwrap();
+        t.token("r", soon()).unwrap();
         assert_eq!(m.requests().len(), 2);
         assert!(!m.requests()[0].target.contains("client_id"));
     }
@@ -1096,7 +1234,7 @@ mod tests {
     fn imds_errors_are_descriptive() {
         let m = Mock::start(|_, _| json(400, r#"{"error":"invalid_request"}"#));
         let t = ImdsToken::with_endpoint(build_agent().unwrap(), format!("{}/t", m.base), None);
-        let e = t.token("r").unwrap_err();
+        let e = t.token("r", soon()).unwrap_err();
         assert!(
             e.to_string().contains("400") && e.to_string().contains("invalid_request"),
             "{e}"
@@ -1105,10 +1243,112 @@ mod tests {
         let t =
             ImdsToken::with_endpoint(build_agent().unwrap(), "http://127.0.0.1:1/t".into(), None);
         assert!(t
-            .token("r")
+            .token("r", soon())
             .unwrap_err()
             .to_string()
             .contains("unreachable"));
+    }
+
+    #[test]
+    fn an_operation_stops_at_its_deadline() {
+        // Key Vault asks for a 5 s pause; with a 300 ms budget the provider gives up at once
+        // instead of sleeping past the deadline.
+        let m = Mock::start(|_, _| Resp {
+            status: 429,
+            headers: vec![("Retry-After", "5".into())],
+            body: "{}".into(),
+        });
+        let mut b = backend();
+        b.budget = Duration::from_millis(300);
+        let start = Instant::now();
+        let (r, ev) = with_events(|| b.public_key_spki(&format!("{}/keys/ca/v1", m.base)));
+        assert!(r.is_err());
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            start.elapsed()
+        );
+        assert_eq!(m.requests().len(), 1);
+        assert!(ev
+            .iter()
+            .any(|e| e.id == id::KEYVAULT_THROTTLED || e.id == id::KEYVAULT_UNAVAILABLE));
+    }
+
+    #[test]
+    fn an_expired_deadline_sends_nothing() {
+        let m = Mock::start(|base, _| json(200, jwk_rsa(&format!("{base}/keys/ca/v1"))));
+        let mut b = backend();
+        b.budget = Duration::ZERO;
+        let (r, ev) = with_events(|| b.public_key_spki(&format!("{}/keys/ca/v1", m.base)));
+        assert!(r.unwrap_err().to_string().contains("operation limit"));
+        assert!(m.requests().is_empty());
+        assert_eq!(ev[0].id, id::KEYVAULT_UNAVAILABLE);
+    }
+
+    #[test]
+    fn an_unversioned_key_is_pinned_and_reported_once() {
+        let n = Arc::new(AtomicU32::new(0));
+        let n2 = n.clone();
+        let m = Mock::start(move |base, req| {
+            // The "current" version changes on every call, like a rotation would.
+            let v = n2.fetch_add(1, Ordering::SeqCst);
+            if req.target.starts_with("/keys/ca/ver0") {
+                json(200, jwk_rsa(&format!("{base}/keys/ca/ver0")))
+            } else {
+                json(200, jwk_rsa(&format!("{base}/keys/ca/ver{v}")))
+            }
+        });
+        let b = backend();
+        let uri = format!("{}/keys/ca", m.base);
+        let (_, ev) = with_events(|| b.public_key_spki(&uri).unwrap());
+        assert_eq!(ev.len(), 1, "{ev:?}");
+        assert_eq!(
+            (ev[0].id, ev[0].level),
+            (id::KEY_VERSION_NOT_PINNED, Level::Warning)
+        );
+        assert!(ev[0]
+            .props
+            .iter()
+            .any(|(k, v)| *k == "version" && v == "ver0"));
+        assert!(
+            !ev[0].text().contains("keys/ca"),
+            "no key URI without audit"
+        );
+        // Expire the cache: the refresh asks for the pinned version, not the current one.
+        if let Some(c) = b.keys.lock().unwrap().get_mut(&uri) {
+            *c = Arc::new(CachedKey {
+                spki: c.spki.clone(),
+                kid: c.kid.clone(),
+                fetched: Instant::now() - KEY_CACHE_TTL,
+            });
+        }
+        let (_, ev) = with_events(|| b.public_key_spki(&uri).unwrap());
+        assert!(ev.is_empty(), "{ev:?}");
+        assert_eq!(m.requests()[1].target, "/keys/ca/ver0?api-version=7.4");
+        assert_eq!(
+            b.keys.lock().unwrap()[&uri].kid.version.as_deref(),
+            Some("ver0")
+        );
+    }
+
+    #[test]
+    fn a_pinned_version_must_come_back_unchanged() {
+        let m = Mock::start(|base, _| json(200, jwk_rsa(&format!("{base}/keys/ca/other"))));
+        let e = backend()
+            .public_key_spki(&format!("{}/keys/ca/v1", m.base))
+            .unwrap_err();
+        assert!(e.to_string().contains("pinned version v1"), "{e}");
+    }
+
+    #[test]
+    fn cached_public_keys_need_no_network() {
+        let m = Mock::start(|base, _| json(200, jwk_rsa(&format!("{base}/keys/ca/v1"))));
+        let b = backend();
+        let uri = format!("{}/keys/ca/v1", m.base);
+        assert_eq!(b.cached_public_key_spki(&uri), None);
+        b.public_key_spki(&uri).unwrap();
+        assert_eq!(b.cached_public_key_spki(&uri).as_deref(), Some(RSA));
+        assert_eq!(m.requests().len(), 1);
     }
 
     #[test]

@@ -5,25 +5,26 @@
 //! - a certificate in `LocalMachine\My` (preferred): the provider signs a short-lived JWT
 //!   client assertion with the certificate's private key; the key never leaves its provider
 //!   (it can be non-exportable, TPM-backed or on a smart card);
-//! - a client secret, stored DPAPI-encrypted for the machine (`protect-secret` command).
+//! - a client secret, kept in LSA private data (`set-secret` command, see [`crate::lsa`]).
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use serde::Deserialize;
 use sha2::Digest;
 
-use crate::backend::BackendError;
+use crate::backend::{BackendError, Deadline};
 use crate::keyvault::TokenSource;
+use crate::token_cache::TokenCache;
 
 pub const DEFAULT_AUTHORITY: &str = "https://login.microsoftonline.com";
 const ASSERTION_TYPE: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
 const ASSERTION_LIFETIME: Duration = Duration::from_secs(600);
 const REFRESH_MARGIN: Duration = Duration::from_secs(300);
+/// Upper bound for one token request; the operation's deadline can make it shorter.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Signs RS256 client assertions: returns the DER certificate and PKCS#1 v1.5 SHA-256
 /// signatures. Implemented over the Windows certificate store; a fake in tests.
@@ -42,7 +43,7 @@ pub struct ClientCredentialToken {
     token_url: String,
     client_id: String,
     credential: Credential,
-    cache: Mutex<HashMap<String, (String, SystemTime)>>,
+    cache: TokenCache,
 }
 
 #[derive(Deserialize)]
@@ -62,6 +63,8 @@ fn unavailable(msg: impl Into<String>) -> BackendError {
 }
 
 impl ClientCredentialToken {
+    /// `authority` is a validated sign-in host (see [`crate::url::authority`]); `None` for
+    /// the Azure public cloud.
     pub fn new(
         agent: ureq::Agent,
         authority: Option<&str>,
@@ -75,11 +78,15 @@ impl ClientCredentialToken {
             token_url: format!("{authority}/{tenant_id}/oauth2/v2.0/token"),
             client_id: client_id.to_string(),
             credential,
-            cache: Mutex::new(HashMap::new()),
+            cache: TokenCache::new(REFRESH_MARGIN),
         }
     }
 
-    fn fetch(&self, resource: &str) -> Result<(String, SystemTime), BackendError> {
+    fn fetch(
+        &self,
+        resource: &str,
+        time_left: Duration,
+    ) -> Result<(String, SystemTime), BackendError> {
         let scope = format!("{}/.default", resource.trim_end_matches('/'));
         let mut form: Vec<(&str, String)> = vec![
             ("grant_type", "client_credentials".into()),
@@ -102,6 +109,9 @@ impl ClientCredentialToken {
         let mut resp = self
             .agent
             .post(&self.token_url)
+            .config()
+            .timeout_global(Some(time_left.min(REQUEST_TIMEOUT)))
+            .build()
             .send_form(form)
             .map_err(|e| unavailable(format!("Entra ID token endpoint unreachable: {e}")))?;
         let status = resp.status().as_u16();
@@ -138,23 +148,13 @@ impl ClientCredentialToken {
 }
 
 impl TokenSource for ClientCredentialToken {
-    fn token(&self, resource: &str) -> Result<String, BackendError> {
-        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((tok, exp)) = cache.get(resource) {
-            if exp
-                .duration_since(SystemTime::now())
-                .is_ok_and(|left| left > REFRESH_MARGIN)
-            {
-                return Ok(tok.clone());
-            }
-        }
-        let (tok, exp) = self.fetch(resource)?;
-        cache.insert(resource.to_string(), (tok.clone(), exp));
-        Ok(tok)
+    fn token(&self, resource: &str, deadline: Deadline) -> Result<String, BackendError> {
+        self.cache
+            .get(resource, deadline, |left| self.fetch(resource, left))
     }
 
     fn invalidate(&self) {
-        self.cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.cache.clear();
     }
 }
 
@@ -223,24 +223,14 @@ pub fn parse_thumbprint(t: &str) -> Option<[u8; 20]> {
     Some(out)
 }
 
-/// Decodes the base64 `client_secret_dpapi` value.
-pub fn decode_protected(b64: &str) -> Result<Vec<u8>, BackendError> {
-    STANDARD
-        .decode(b64.trim())
-        .map_err(|_| unavailable("auth: client_secret_dpapi is not valid base64"))
-}
-
 #[cfg(windows)]
-pub use self::windows::{protect_secret, unprotect_secret, StoreCertificate};
+pub use self::windows::StoreCertificate;
 
 #[cfg(windows)]
 mod windows {
     use super::*;
     use std::ptr::{null, null_mut};
-    use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Cryptography::*;
-
-    const DESCRIPTION: &str = "SECOTRON AKV KSP client secret";
 
     fn blob(data: &[u8]) -> CRYPT_INTEGER_BLOB {
         CRYPT_INTEGER_BLOB {
@@ -249,79 +239,13 @@ mod windows {
         }
     }
 
-    /// Encrypts with DPAPI for the local machine: any process on this machine can decrypt
-    /// it (the CA service runs as LocalSystem or NETWORK SERVICE), no other machine can.
-    /// Protect the config file with NTFS permissions accordingly.
-    pub fn protect_secret(secret: &str) -> Result<String, BackendError> {
-        let input = blob(secret.as_bytes());
-        let desc = crate::wide::to_wide(DESCRIPTION);
-        let mut out = CRYPT_INTEGER_BLOB {
-            cbData: 0,
-            pbData: null_mut(),
-        };
-        // SAFETY: valid blobs; the output buffer is LocalAlloc'ed by DPAPI and freed below.
-        let ok = unsafe {
-            CryptProtectData(
-                &input,
-                desc.as_ptr(),
-                null(),
-                null(),
-                null(),
-                CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBIDDEN,
-                &mut out,
-            )
-        };
-        if ok == 0 {
-            return Err(unavailable(format!(
-                "CryptProtectData failed: {}",
-                std::io::Error::last_os_error()
-            )));
-        }
-        // SAFETY: DPAPI returned cbData bytes at pbData.
-        let bytes = unsafe { std::slice::from_raw_parts(out.pbData, out.cbData as usize) }.to_vec();
-        unsafe { LocalFree(out.pbData as _) };
-        Ok(STANDARD.encode(bytes))
-    }
-
-    pub fn unprotect_secret(b64: &str) -> Result<String, BackendError> {
-        let data = decode_protected(b64)?;
-        let input = blob(&data);
-        let mut out = CRYPT_INTEGER_BLOB {
-            cbData: 0,
-            pbData: null_mut(),
-        };
-        // SAFETY: as above.
-        let ok = unsafe {
-            CryptUnprotectData(
-                &input,
-                null_mut(),
-                null(),
-                null(),
-                null(),
-                CRYPTPROTECT_UI_FORBIDDEN,
-                &mut out,
-            )
-        };
-        if ok == 0 {
-            return Err(unavailable(format!(
-                "auth: client_secret_dpapi could not be decrypted on this machine ({}); run protect-secret on this server",
-                std::io::Error::last_os_error()
-            )));
-        }
-        let bytes = unsafe { std::slice::from_raw_parts(out.pbData, out.cbData as usize) }.to_vec();
-        // Wipe DPAPI's copy before freeing it.
-        unsafe {
-            std::ptr::write_bytes(out.pbData, 0, out.cbData as usize);
-            LocalFree(out.pbData as _);
-        }
-        String::from_utf8(bytes)
-            .map_err(|_| unavailable("auth: decrypted client secret is not UTF-8"))
-    }
-
     /// A certificate from `LocalMachine\My` with a CNG private key.
     pub struct StoreCertificate {
         der: Vec<u8>,
         key: usize, // NCRYPT_KEY_HANDLE
+        /// When the key handle is owned by the certificate context (`must_free` was false),
+        /// the context is kept alive here and released instead of the key.
+        context: Option<usize>, // *const CERT_CONTEXT
     }
 
     // SAFETY: NCrypt key handles may be used from any thread.
@@ -381,16 +305,29 @@ mod windows {
                     &mut must_free,
                 );
                 let err = std::io::Error::last_os_error();
-                CertFreeCertificateContext(ctx);
+                // The store may close now: the context keeps what it needs alive.
                 CertCloseStore(store, 0);
                 if ok == 0 || spec != CERT_NCRYPT_KEY_SPEC {
+                    if ok != 0 && must_free != 0 && spec == CERT_NCRYPT_KEY_SPEC {
+                        NCryptFreeObject(key as _);
+                    }
+                    CertFreeCertificateContext(ctx);
                     return Err(unavailable(format!(
-                        "auth: no usable CNG private key for certificate {thumbprint} (does the CA service account have read access to the key?): {err}"
+                        "auth: no usable CNG private key for certificate {thumbprint} (it must be a CNG key, not a legacy CSP key, readable by SYSTEM): {err}"
                     )));
                 }
+                // Honour must_free: a caller-owned key outlives the context; a cached key
+                // belongs to the context, which must then stay open as long as we use it.
+                let context = if must_free != 0 {
+                    CertFreeCertificateContext(ctx);
+                    None
+                } else {
+                    Some(ctx as usize)
+                };
                 Ok(Self {
                     der,
                     key: key as usize,
+                    context,
                 })
             }
         }
@@ -398,8 +335,17 @@ mod windows {
 
     impl Drop for StoreCertificate {
         fn drop(&mut self) {
-            // SAFETY: handle obtained from CryptAcquireCertificatePrivateKey with caller-free.
-            unsafe { NCryptFreeObject(self.key as _) };
+            // SAFETY: either we own the key (must_free) or the context that owns it.
+            unsafe {
+                match self.context {
+                    None => {
+                        NCryptFreeObject(self.key as _);
+                    }
+                    Some(ctx) => {
+                        CertFreeCertificateContext(ctx as *const CERT_CONTEXT);
+                    }
+                }
+            }
         }
     }
 
@@ -458,6 +404,10 @@ mod windows {
 mod tests {
     use super::*;
     use crate::testutil::{json, Mock};
+
+    fn soon() -> Deadline {
+        Deadline::after(Duration::from_secs(10))
+    }
 
     struct FakeSigner;
     impl AssertionSigner for FakeSigner {
@@ -528,8 +478,8 @@ mod tests {
             "app",
             Credential::Secret("s3cret".into()),
         );
-        assert_eq!(t.token("https://vault.azure.net").unwrap(), "tok");
-        assert_eq!(t.token("https://vault.azure.net").unwrap(), "tok"); // cached: one request
+        assert_eq!(t.token("https://vault.azure.net", soon()).unwrap(), "tok");
+        assert_eq!(t.token("https://vault.azure.net", soon()).unwrap(), "tok"); // cached: one request
         let reqs = m.requests();
         assert_eq!(reqs.len(), 1);
         assert_eq!(
@@ -560,7 +510,10 @@ mod tests {
             "app",
             Credential::Secret("s3cret".into()),
         );
-        let e = t.token("https://vault.azure.net").unwrap_err().to_string();
+        let e = t
+            .token("https://vault.azure.net", soon())
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("AADSTS7000215"), "{e}");
         assert!(!e.contains("s3cret") && !e.contains("Trace ID"), "{e}");
     }
@@ -575,7 +528,7 @@ mod tests {
             "app",
             Credential::Certificate(Box::new(FakeSigner)),
         );
-        assert_eq!(t.token("https://vault.azure.net").unwrap(), "tok");
+        assert_eq!(t.token("https://vault.azure.net", soon()).unwrap(), "tok");
         let r = &m.requests()[0].body;
         assert!(r.contains("client_assertion_type=urn%3Aietf%3Aparams%3Aoauth%3Aclient-assertion-type%3Ajwt-bearer"));
         assert!(r.contains("client_assertion=ey"));

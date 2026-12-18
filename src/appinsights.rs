@@ -37,9 +37,10 @@ impl ConnectionString {
             .filter(|k| !k.is_empty())
             .ok_or("connection string has no InstrumentationKey")?;
         let mut endpoint = endpoint.unwrap_or_else(|| DEFAULT_ENDPOINT.to_string());
-        let loopback =
-            endpoint.starts_with("http://127.0.0.1") || endpoint.starts_with("http://localhost");
-        if !endpoint.starts_with("https://") && !loopback {
+        // Parsed, not prefix-matched: plain http only to the exact loopback host (local
+        // tests), never to a look-alike such as http://127.0.0.1.example.com.
+        let u = crate::url::parse(&endpoint).map_err(|e| format!("IngestionEndpoint: {e}"))?;
+        if u.scheme != "https" && !u.is_loopback() {
             return Err("IngestionEndpoint must be https".into());
         }
         if !endpoint.ends_with('/') {
@@ -201,6 +202,19 @@ mod tests {
             "InstrumentationKey=a;IngestionEndpoint=http://127.0.0.1:9/"
         )
         .is_ok());
+        for bad in [
+            "http://127.0.0.1.evil.example/",
+            "http://localhost.evil.example/",
+            "http://localhostevil.example/",
+            "https://user@we.in.applicationinsights.azure.com/",
+            "https://we.in.applicationinsights.azure.com:0/",
+        ] {
+            assert!(
+                ConnectionString::parse(&format!("InstrumentationKey=a;IngestionEndpoint={bad}"))
+                    .is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]
