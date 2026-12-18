@@ -75,11 +75,13 @@ jobs:
           rustup target add x86_64-pc-windows-gnu
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Provision
+        id: provision
         run: scripts/ci/tofu-ci.sh apply
       - name: Run the suite for each CA key
         run: scripts/ci/vm-matrix.sh
       - name: Destroy
-        if: always()
+        # Whenever provisioning started, even if it or the tests failed.
+        if: always() && steps.provision.outcome != 'skipped'
         run: scripts/ci/tofu-ci.sh destroy
       - name: Keep the logs
         if: always()
