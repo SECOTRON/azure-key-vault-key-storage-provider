@@ -2,7 +2,8 @@
 //!
 //! Two data-plane calls are used: `GET {kid}` for the public key and `POST {kid}/sign`
 //! for signatures over a pre-computed digest. The private key never leaves Key Vault.
-//! Authentication is a managed identity token from the Azure Instance Metadata Service.
+//! Authentication is a managed identity token (Azure Instance Metadata Service, or the Azure
+//! Arc agent: `arc`) or a service principal (`entra`).
 
 use crate::backend::{BackendError, Deadline, HashAlg, SigScheme, SignBackend, OPERATION_BUDGET};
 use crate::der::{self, Curve};
@@ -25,9 +26,9 @@ const MAX_ATTEMPTS: u32 = 4;
 /// is noticed; signing always uses the version pinned when the key was first resolved.
 const KEY_CACHE_TTL: Duration = Duration::from_secs(300);
 /// Upper bound for one HTTP request; the operation's deadline can make it shorter.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 /// Tokens are refreshed this long before they expire.
-const TOKEN_REFRESH_MARGIN: Duration = Duration::from_secs(300);
+pub(crate) const TOKEN_REFRESH_MARGIN: Duration = Duration::from_secs(300);
 
 fn unavailable(msg: impl Into<String>) -> BackendError {
     BackendError::Unavailable(msg.into())
@@ -145,8 +146,8 @@ impl TokenSource for StaticToken {
 
 /// Managed identity via the Azure Instance Metadata Service.
 ///
-/// Covers Azure VMs and scale sets. Azure Arc and App Service use a different local
-/// endpoint and are not supported yet.
+/// Covers Azure VMs and scale sets. Azure Arc-enabled servers use [`crate::arc::ArcToken`];
+/// App Service is not supported.
 pub struct ImdsToken {
     agent: ureq::Agent,
     endpoint: String,
@@ -205,24 +206,33 @@ impl ImdsToken {
             .body_mut()
             .read_to_string()
             .map_err(|e| unavailable(format!("reading managed identity response: {e}")))?;
-        if status != 200 {
-            return Err(unavailable(format!(
-                "managed identity token request failed ({status}): {}",
-                snippet(&body)
-            )));
-        }
-        let r: ImdsResponse = serde_json::from_str(&body)
-            .map_err(|e| unavailable(format!("bad managed identity response: {e}")))?;
-        let now = SystemTime::now();
-        let expiry = if let Some(on) = r.expires_on.as_ref().and_then(as_secs) {
-            UNIX_EPOCH + Duration::from_secs(on)
-        } else if let Some(secs) = r.expires_in.as_ref().and_then(as_secs) {
-            now + Duration::from_secs(secs)
-        } else {
-            return Err(unavailable("managed identity response has no expiry"));
-        };
-        Ok((r.access_token, expiry))
+        token_response(status, &body)
     }
+}
+
+/// A managed identity token endpoint's answer (Azure VM IMDS or the Azure Arc agent): the
+/// access token and when it expires.
+pub(crate) fn token_response(
+    status: u16,
+    body: &str,
+) -> Result<(String, SystemTime), BackendError> {
+    if status != 200 {
+        return Err(unavailable(format!(
+            "managed identity token request failed ({status}): {}",
+            snippet(body)
+        )));
+    }
+    let r: ImdsResponse = serde_json::from_str(body)
+        .map_err(|e| unavailable(format!("bad managed identity response: {e}")))?;
+    let now = SystemTime::now();
+    let expiry = if let Some(on) = r.expires_on.as_ref().and_then(as_secs) {
+        UNIX_EPOCH + Duration::from_secs(on)
+    } else if let Some(secs) = r.expires_in.as_ref().and_then(as_secs) {
+        now + Duration::from_secs(secs)
+    } else {
+        return Err(unavailable("managed identity response has no expiry"));
+    };
+    Ok((r.access_token, expiry))
 }
 
 impl TokenSource for ImdsToken {
@@ -305,17 +315,48 @@ enum Method<'a> {
 
 impl KeyVaultBackend {
     /// Production constructor: managed identity (system-assigned unless a client id is given).
-    pub fn managed_identity(client_id: Option<String>) -> Result<Self, BackendError> {
+    /// `source` picks the Azure VM metadata service or the Azure Arc agent; `auto` uses Arc
+    /// when the Arc agent's machine environment is present, else the VM metadata service.
+    pub fn managed_identity(
+        client_id: Option<String>,
+        source: crate::config::IdentitySource,
+    ) -> Result<Self, BackendError> {
+        use crate::config::IdentitySource;
+        let arc_endpoint = match source {
+            IdentitySource::Imds => None,
+            IdentitySource::Arc => Some(crate::arc::machine_endpoint()?.ok_or_else(|| {
+                unavailable(
+                    "auth: source \"arc\" but the Azure Arc agent is not installed \
+                     (no machine environment variable IDENTITY_ENDPOINT)",
+                )
+            })?),
+            IdentitySource::Auto => crate::arc::machine_endpoint()?,
+        };
         let agent = build_agent()?;
-        let tokens = ImdsToken::new(build_imds_agent()?, client_id);
-        Ok(Self::with_tokens(agent, Box::new(tokens)))
+        let tokens: Box<dyn TokenSource> = match arc_endpoint {
+            None => Box::new(ImdsToken::new(build_imds_agent()?, client_id)),
+            Some(_) if client_id.is_some() => {
+                return Err(unavailable(
+                    "auth: this server uses the Azure Arc agent, which only supports the \
+                     system-assigned managed identity; remove client_id",
+                ))
+            }
+            Some(endpoint) => Box::new(crate::arc::ArcToken::new(
+                build_imds_agent()?,
+                &endpoint,
+                crate::arc::tokens_dir()?,
+            )?),
+        };
+        Ok(Self::with_tokens(agent, tokens))
     }
 
     /// Production constructor from the configured (validated) authentication.
     pub fn from_auth(auth: &crate::config::Auth) -> Result<Self, BackendError> {
         use crate::config::Auth;
         match auth {
-            Auth::ManagedIdentity { client_id } => Self::managed_identity(client_id.clone()),
+            Auth::ManagedIdentity { client_id, source } => {
+                Self::managed_identity(client_id.clone(), *source)
+            }
             Auth::ServicePrincipal {
                 tenant_id,
                 client_id,

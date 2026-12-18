@@ -185,6 +185,11 @@ pub fn config_path() -> Result<PathBuf, String> {
     }
 }
 
+/// Machine environment (HKLM) and known-folder lookups, shared with the Azure Arc token
+/// source.
+#[cfg(windows)]
+pub(crate) use win::{machine_variable, program_data};
+
 /// Reads the configuration after checking the folder and the file (on Windows).
 pub fn read(path: &Path) -> Result<String, ReadError> {
     #[cfg(windows)]
