@@ -13,6 +13,7 @@ pub mod access;
 pub mod appinsights;
 pub mod backend;
 pub mod config;
+pub mod created;
 pub mod der;
 pub mod diag;
 pub mod entra;

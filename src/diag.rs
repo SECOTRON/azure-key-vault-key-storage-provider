@@ -44,6 +44,9 @@ pub mod id {
     pub const KEY_CREATION_REFUSED: u16 = 206;
     /// A process whose identity is not allowed tried to open a key.
     pub const CALLER_NOT_ALLOWED: u16 = 207;
+    /// A key was "created" under a configured name and bound to that Key Vault key (renewal
+    /// of a CA certificate with a new key).
+    pub const KEY_ADOPTED: u16 = 208;
     pub const TOKEN_FAILURE: u16 = 300;
     pub const SIGN_FAILED: u16 = 400;
     pub const SIGN_AUDIT: u16 = 410;
