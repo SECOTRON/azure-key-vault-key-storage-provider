@@ -31,7 +31,8 @@ optionally, to **Application Insights** as `customEvents` (cloud role
 | 207 | CallerNotAllowed | Warning | **Alert** - a process whose identity is not allowed tried to open a key |
 | 205 | KeyVersionNotPinned | Warning | Fix - pin the key version in config.json |
 | 204 | KeyNotConfigured | Warning | Config hygiene - an application asked for a key not in config.json |
-| 206 | KeyCreationRefused | Warning | Config hygiene - an application tried to create a key |
+| 206 | KeyCreationRefused | Warning | Config hygiene - an application tried to create a key that is not in config.json (or that differs from it) |
+| 208 | KeyAdopted | Information | A create request was bound to a configured key: expected only during a CA renewal with a new key |
 | 100, 410, 500 | ProviderLoaded, SignCompleted, Trace | Info | No alert (410 only with `audit=true`, 500 only with `diagnostics.verbose=true`) |
 
 Warnings and errors are rate-limited in the Event Log to one per event ID per

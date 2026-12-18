@@ -31,7 +31,7 @@ Needs `tofu`, `az login` on a subscription you own, and the mingw target.
 
 ```bash
 make vm-up        # vaults (Standard + Premium) with RSA/EC/HSM keys, storage, Windows VM
-make vm-test      # build, upload, run the AD CS suite on the VM (CA_KEY=StdRsa|PremRsa|StdEc)
+make vm-test      # build, upload, run the AD CS suite on the VM (CA_KEY=StdRsa|PremRsa|StdEc|PremEc; SUB_CA=1 adds the subordinate CA stages)
 make docs-test    # run the README quick start + TROUBLESHOOTING commands exactly as written
 scripts/azure/sp-test.sh   # service principal auth (throwaway app registration, deleted after)
 make vm-down      # destroy everything

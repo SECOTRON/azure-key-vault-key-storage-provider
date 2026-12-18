@@ -40,9 +40,11 @@ key **never leaves Key Vault** (Standard, Premium HSM or Managed HSM).
 
 | Feature | Status |
 | --- | --- |
-| Standalone root CA (install, issue, CRL, restart, renew with same key) | ✅ tested on every build ² |
+| Standalone root CA (install, issue, CRL, restart) | ✅ tested on every build ² |
+| CA certificate renewal with the same key, or with a [new Key Vault key](docs/TECHNICAL.md#-renewing-the-ca-certificate) | ✅ tested on every build ² |
+| Standalone subordinate CA | ✅ tested on every build ² |
 | RSA 2048 / 3072 / 4096 — PKCS#1 v1.5, SHA-256/384/512 | ✅ |
-| ECDSA P-256 / P-384 / P-521 | ✅ (CA on software P-256 tested) |
+| ECDSA P-256 / P-384 / P-521 | ✅ (CA on software and HSM P-256 tested) |
 | Key Vault **Standard** (software) and **Premium** (HSM) | ✅ both tested |
 | **Managed HSM** | ✅ same API (not in the test matrix) |
 | **Managed identity** (system- or user-assigned) | ✅ recommended |
@@ -50,8 +52,8 @@ key **never leaves Key Vault** (Standard, Premium HSM or Managed HSM).
 | **Private endpoints**, firewalled vaults, HTTPS proxy, TLS inspection | ✅ |
 | Event Log, optional Application Insights, Datadog / Azure Monitor samples | ✅ |
 | Windows Server 2019 / 2022 / 2025, Desktop Experience and Core | 🧪 VM test matrix |
-| Enterprise / subordinate CA, OCSP responder signing | 🔜 not yet tested |
-| Creating, importing or exporting private keys | ❌ by design: create keys in Key Vault |
+| Enterprise CA, OCSP responder signing | 🔜 not yet tested |
+| Creating, importing or exporting private keys | ❌ by design: create keys in Key Vault (a create request for a configured name [adopts that key](docs/TECHNICAL.md#new-key)) |
 | Decryption / key archival (KRA) | ❌ sign-only provider |
 
 ² Every build is tested on real Azure VMs with the full AD CS suite, see [the test setup](docs/TECHNICAL.md#-how-it-is-tested).
