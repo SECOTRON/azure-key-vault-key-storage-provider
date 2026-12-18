@@ -23,7 +23,7 @@ The [README](../README.md) has the short version.
 
 | Area | Requirement |
 | --- | --- |
-| OS | Windows Server 2022 (x64) tested; 2019 and 2025, Desktop Experience or Server Core, are in the VM test matrix but not yet validated ([testers wanted](TESTERS-WANTED.md)). 2016 is not supported |
+| OS | Windows Server 2019, 2022 and 2025 (x64), Desktop Experience or Server Core: all tested in the VM matrix (Datacenter, Azure images). Other editions and non-Azure installs: [testers wanted](TESTERS-WANTED.md). 2016 is not supported |
 | Role | AD CS Certification Authority (standalone root and standalone subordinate tested; enterprise: [testers wanted](TESTERS-WANTED.md)) |
 | Vault | Azure Key Vault **Standard** or **Premium** (both tested); **Managed HSM** uses the same API but is not validated yet ([testers wanted](TESTERS-WANTED.md)); RBAC permission model recommended |
 | Key | RSA 2048 / 4096 or EC P-256 (tested); RSA 3072, EC P-384 / P-521 ([testers wanted](TESTERS-WANTED.md)). `sign` operation enabled, created in Key Vault |
