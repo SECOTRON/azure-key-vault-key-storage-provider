@@ -36,7 +36,7 @@ updates:
         patterns: ["*"]
 
   - package-ecosystem: terraform
-    directory: /infra
+    directories: [/infra, /infra/shared]
     schedule:
       interval: weekly
     cooldown:

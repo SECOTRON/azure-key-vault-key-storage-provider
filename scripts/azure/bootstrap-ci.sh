@@ -13,6 +13,9 @@
 #       Role Based Access Control Administrator, restricted by an ABAC condition to granting
 #         only Key Vault Crypto Officer / Key Vault Crypto User / Storage Blob Data Contributor
 #       Storage Blob Data Contributor on the state account
+# Then: `make shared-apply` (infra/shared: the persistent Premium vault with the HSM test keys
+# every run reuses, and the CI identity's limited rights on it). Its outputs are the
+# AZURE_KEYS_* values printed below.
 # Prints the repository variables to set (scripts/repo/apply-settings.sh sets them).
 set -euo pipefail
 REPO="${REPO:?set REPO=Owner/name exactly as GitHub reports it (case matters for OIDC)}"
@@ -85,4 +88,6 @@ AZURE_TENANT_ID=$TENANT
 AZURE_SUBSCRIPTION_ID=$SUB
 AZURE_CI_RESOURCE_GROUP=$RG
 AZURE_STATE_ACCOUNT=$STATE
+AZURE_KEYS_RESOURCE_GROUP=$(tofu -chdir=infra/shared output -raw resource_group 2>/dev/null || echo "<run make shared-apply>")
+AZURE_KEYS_VAULT=$(tofu -chdir=infra/shared output -raw vault_name 2>/dev/null || echo "<run make shared-apply>")
 OUT

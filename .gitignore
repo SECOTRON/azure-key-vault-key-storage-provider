@@ -5,6 +5,7 @@
 
 # OpenTofu: state holds the VM admin password; keep it out of git
 infra/.terraform/
+infra/shared/.terraform/
 *.tfstate
 *.tfstate.*
 *.tfplan

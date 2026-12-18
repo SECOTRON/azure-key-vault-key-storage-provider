@@ -1,4 +1,4 @@
-.PHONY: docs-test test lint check deny build-windows infra-fmt vm-plan vm-up vm-test vm-down
+.PHONY: docs-test test lint check deny build-windows infra-fmt vm-plan vm-up vm-test vm-down shared-init shared-plan shared-apply
 
 # OpenTofu's azurerm provider needs the subscription; take it from `az login`.
 export ARM_SUBSCRIPTION_ID ?= $(shell az account show --query id -o tsv 2>/dev/null)
@@ -41,3 +41,19 @@ docs-test:
 
 vm-down:
 	$(TOFU) destroy
+
+# Long-lived CI resources (persistent Premium vault with the HSM test keys), never destroyed by
+# test runs. Remote state in the CI state account; a maintainer applies it with az login.
+SHARED ?= tofu -chdir=infra/shared
+STATE_ACCOUNT ?= $(shell az storage account list --query "[?tags.purpose=='akv-ksp-ci-state'].name | [0]" -o tsv 2>/dev/null)
+export TF_VAR_ci_principal_id ?= $(shell az ad sp list --display-name secotron-akv-ksp-ci --query "[0].id" -o tsv 2>/dev/null)
+export TF_VAR_operator_principal_ids ?= ["$(shell az ad signed-in-user show --query id -o tsv 2>/dev/null)"]
+
+shared-init:
+	$(SHARED) init -input=false -reconfigure -backend-config=storage_account_name=$(STATE_ACCOUNT)
+
+shared-plan: shared-init
+	$(SHARED) plan -input=false
+
+shared-apply: shared-init
+	$(SHARED) apply -input=false

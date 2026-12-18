@@ -51,3 +51,19 @@ variable "purge_vaults" {
   type        = bool
   default     = true
 }
+
+variable "existing_premium_vault" {
+  description = <<-EOT
+    Use this existing Premium vault and its HSM keys instead of creating a Premium vault per
+    environment (CI: HSM keys cost a monthly fee per key version, even when deleted after a
+    run). null = create one (local development). The keys must exist: RSA-HSM 2048 and
+    EC-HSM P-256 with sign/verify.
+  EOT
+  type = object({
+    name           = string
+    resource_group = string
+    rsa_key        = optional(string, "ca-test-key")
+    ec_key         = optional(string, "ec-test-key")
+  })
+  default = null
+}

@@ -8,24 +8,24 @@ output "vm_name" {
 
 output "vault_names" {
   description = "Comma-separated vault names for the integration script (Standard, Premium)"
-  value       = join(",", [azurerm_key_vault.v["std"].name, azurerm_key_vault.v["prem"].name])
+  value       = join(",", local.vault_name_list)
 }
 
 output "key_ids" {
-  value = { for k, key in azurerm_key_vault_key.ca : k => key.id }
+  value = local.ca_key_ids
 }
 
 output "ec_key_ids" {
-  value = { for k, key in azurerm_key_vault_key.ec : k => key.id }
+  value = local.ec_key_ids
 }
 
 # Name -> key URI map the on-VM tests use (written into the test package as keys.json).
 output "test_keys" {
   value = {
-    StdRsa  = azurerm_key_vault_key.ca["std"].id
-    PremRsa = azurerm_key_vault_key.ca["prem"].id
-    StdEc   = azurerm_key_vault_key.ec["std"].id
-    PremEc  = azurerm_key_vault_key.ec["prem"].id
+    StdRsa  = local.ca_key_ids["std"]
+    PremRsa = local.ca_key_ids["prem"]
+    StdEc   = local.ec_key_ids["std"]
+    PremEc  = local.ec_key_ids["prem"]
   }
 }
 

@@ -221,6 +221,8 @@ jobs:
           tofu -chdir=infra fmt -check -recursive
           tofu -chdir=infra init -backend=false -input=false
           tofu -chdir=infra validate
+          tofu -chdir=infra/shared init -backend=false -input=false
+          tofu -chdir=infra/shared validate
 
   secrets:
     name: Secret scan

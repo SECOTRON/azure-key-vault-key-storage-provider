@@ -74,6 +74,8 @@ cleanup() {
   [ "${KEEP_VM:-}" = "1" ] || az vm deallocate -g "$RG" -n "$VM" --no-wait -o none
 }
 trap cleanup EXIT
+# CI: a fresh OIDC login before the long run-command, and again before fetching the log.
+scripts/ci/az-relogin.sh
 echo "==> starting $VM"
 az vm start -g "$RG" -n "$VM" -o none
 
@@ -91,6 +93,7 @@ sleep 4; kill "$TAIL_PID" 2>/dev/null || true; TAIL_PID=""   # let the tail drai
 echo "$OUT"
 
 echo "==> fetching the full log"
+scripts/ci/az-relogin.sh || true
 if az storage blob download --auth-mode login --account-name "$ACCOUNT" --container-name "$CONTAINER" \
      --name "results/run-$RUN_ID.log" --file "$LOG" -o none 2>/dev/null; then
   echo "full log: $LOG"

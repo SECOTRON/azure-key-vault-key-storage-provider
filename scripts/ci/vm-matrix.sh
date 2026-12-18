@@ -23,6 +23,7 @@ overall=0
 
 for k in $keys; do
   start=$(date +%s)
+  scripts/ci/az-relogin.sh   # fresh OIDC login per suite (no-op outside Actions)
   KEEP_VM=1 RESET_CA=1 CA_KEY="$k" ./scripts/azure/test.sh > "target/vm-$k.out" 2>&1
   rc=$?
   secs=$(( $(date +%s) - start ))
@@ -34,6 +35,7 @@ done
 # The README quick start and TROUBLESHOOTING commands, exactly as documented.
 if [ "${DOCS_TEST:-1}" = 1 ]; then
   start=$(date +%s)
+  scripts/ci/az-relogin.sh
   KEEP_VM=1 ./scripts/azure/docs-test.sh > target/vm-docs.out 2>&1
   rc=$?
   secs=$(( $(date +%s) - start ))
