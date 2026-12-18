@@ -84,7 +84,7 @@ unless you set `existing_premium_vault`.
 [release-please](https://github.com/googleapis/release-please) keeps a release PR open from the
 commits on `main`. Merging it creates a draft release; the Release workflow builds the MSI, zip,
 SBOM, checksums, winget manifests and provenance attestations, then publishes. Releases are
-immutable. Only GitHub Actions may create `v*` tags (ruleset *release tag creation*), and
-nobody may move or delete them. The build job is read-only; a separate job attests and
-publishes. Verify a download with
+immutable. Nobody may move or delete `v*` tags (ruleset *release tags*), and the release
+build stops unless the tag points at the commit release-please released. The build job is
+read-only; a separate job attests and publishes. Verify a download with
 `gh attestation verify <file> --repo SECOTRON/azure-key-vault-key-storage-provider --signer-workflow SECOTRON/azure-key-vault-key-storage-provider/.github/workflows/release.yml`.
