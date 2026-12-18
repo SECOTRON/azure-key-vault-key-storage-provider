@@ -1,9 +1,19 @@
 name: VM tests
 
-# Integration tests on real Windows Server VMs in Azure: registers the provider, signs through
-# .NET, installs AD CS on a Key Vault key, issues a certificate, publishes a CRL, renews the CA.
+# Integration tests on real Windows Server VMs in Azure: installs the MSI, signs through .NET,
+# installs AD CS on a Key Vault key, issues a certificate, publishes a CRL, renews the CA.
 # Every run creates its own resources (suffix = run id) in a dedicated resource group and
 # destroys them at the end; vm-cleanup.yml removes anything a crashed run left behind.
+#
+# Two jobs, so that no third-party build code ever runs next to Azure credentials:
+#   build  Windows runner, no environment, no id-token: compiles (MSVC, --locked) and builds
+#          the MSI, uploads them as an artifact.
+#   vm     gets Azure access through OIDC; downloads the artifact, never compiles.
+#
+# Azure access is tied to a GitHub environment (the federated credential's subject):
+#   azure-vm-tests     main only (deployment branch policy): schedule, dispatch on main
+#   azure-vm-tests-pr  required reviewer: pull requests (label run-vm-tests) and dispatch on
+#                      any other branch. A maintainer approves each run in the Actions UI.
 
 on:
   workflow_dispatch:
@@ -17,7 +27,8 @@ on:
   schedule:
     - cron: "0 3 * * 0" # weekly, Sunday 03:00 UTC
   pull_request:
-    types: [labeled, synchronize]
+    # Only when the label is added. New pushes do not re-run; remove and re-add the label.
+    types: [labeled]
 
 permissions:
   contents: read
@@ -27,25 +38,58 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  ARM_USE_OIDC: "true"
-  ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
-  ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
-  ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
-  CI_RESOURCE_GROUP: ${{ vars.AZURE_CI_RESOURCE_GROUP }}
-  STATE_ACCOUNT: ${{ vars.AZURE_STATE_ACCOUNT }}
-  KEYS_VAULT: ${{ vars.AZURE_KEYS_VAULT }}
-  KEYS_RESOURCE_GROUP: ${{ vars.AZURE_KEYS_RESOURCE_GROUP }}
+  CARGO_TERM_COLOR: always
+  WIX_VERSION: 5.0.2
 
 jobs:
-  vm:
-    name: ${{ matrix.image }}
-    # Pull requests only on request (label) and never from forks: the job gets Azure access.
+  build:
+    name: Build (MSVC + MSI)
+    # Pull requests: only for the run-vm-tests label and never from forks.
     if: >-
       github.event_name != 'pull_request' ||
-      (contains(github.event.pull_request.labels.*.name, 'run-vm-tests') &&
+      (github.event.label.name == 'run-vm-tests' &&
        github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: false
+      - name: Build (MSVC, release)
+        run: cargo build --release --locked
+      - name: MSI (two versions, for the upgrade test)
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version $env:WIX_VERSION
+          wix extension add -g "WixToolset.Util.wixext/$env:WIX_VERSION"
+          $pkg = 'target/vm-prebuilt'
+          New-Item -ItemType Directory -Force $pkg | Out-Null
+          foreach ($v in '0.0.1', '0.0.2') {
+            wix build packaging/wix/Product.wxs -arch x64 -ext WixToolset.Util.wixext -d "Version=$v" -d BinDir=target/release -o "$pkg/secotron-akv-ksp-$v-x64.msi"
+            if ($LASTEXITCODE -ne 0) { throw "wix build $v failed" }
+          }
+          Copy-Item target/release/secotron_akv_ksp.dll, target/release/secotron-akv-ksp.exe $pkg
+          Get-ChildItem $pkg | Format-Table Name, Length
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vm-prebuilt
+          path: target/vm-prebuilt
+          retention-days: 3
+          if-no-files-found: error
+
+  vm:
+    name: ${{ matrix.image }}
+    needs: build
     runs-on: ubuntu-latest
-    environment: azure-vm-tests
+    # main (schedule, dispatch on main) -> azure-vm-tests; everything else needs an approval.
+    environment: ${{ (github.event_name != 'pull_request' && github.ref == 'refs/heads/main') && 'azure-vm-tests' || 'azure-vm-tests-pr' }}
     timeout-minutes: 150
     permissions:
       contents: read
@@ -56,13 +100,28 @@ jobs:
       matrix:
         image: ${{ fromJSON(github.event.inputs.images || '["2019-datacenter-gensecond","2019-datacenter-core-g2","2022-datacenter-azure-edition","2022-datacenter-azure-edition-core","2025-datacenter-azure-edition","2025-datacenter-azure-edition-core"]') }}
     env:
+      ARM_USE_OIDC: "true"
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      CI_RESOURCE_GROUP: ${{ vars.AZURE_CI_RESOURCE_GROUP }}
+      STATE_RESOURCE_GROUP: ${{ vars.AZURE_STATE_RESOURCE_GROUP }}
+      STATE_ACCOUNT: ${{ vars.AZURE_STATE_ACCOUNT }}
+      KEYS_VAULT: ${{ vars.AZURE_KEYS_VAULT }}
+      KEYS_RESOURCE_GROUP: ${{ vars.AZURE_KEYS_RESOURCE_GROUP }}
+      TF_STATE_PASSPHRASE: ${{ secrets.TF_STATE_PASSPHRASE }}
       RUN_ID: gh${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}
       IMAGE: ${{ matrix.image }}
       CA_KEYS: ${{ github.event.inputs.ca_keys || 'StdRsa PremRsa StdEc' }}
+      PREBUILT_PKG: ${{ github.workspace }}/target/vm-prebuilt
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vm-prebuilt
+          path: target/vm-prebuilt
       - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
         with:
           client-id: ${{ vars.AZURE_CLIENT_ID }}
@@ -70,12 +129,8 @@ jobs:
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
       - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
         with:
+          tofu_version: 1.13.12
           tofu_wrapper: false
-      - name: Toolchain (cross-compile to Windows)
-        run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq gcc-mingw-w64-x86-64 zip
-          rustup target add x86_64-pc-windows-gnu
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Provision
         id: provision
         run: scripts/ci/tofu-ci.sh apply
@@ -90,6 +145,8 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: vm-logs-${{ strategy.job-index }}
-          path: target/vm-*
+          path: |
+            target/vm-*.out
+            target/vm-test-*.log
           retention-days: 14
           if-no-files-found: ignore

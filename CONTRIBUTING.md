@@ -37,8 +37,26 @@ scripts/azure/sp-test.sh   # service principal auth (throwaway app registration,
 make vm-down      # destroy everything
 ```
 
-Maintainers can run the same suite in CI by adding the **`run-vm-tests`** label to a pull request
-(never runs for forks).
+#### VM tests in CI
+
+The *VM tests* workflow runs the same suites on Azure. It has two jobs: a **build** job on a
+Windows runner (no Azure access) compiles with `--locked` and builds the MSI, and the **vm**
+job downloads that artifact, never compiles, and installs the provider on each VM through the
+MSI (including an upgrade and an uninstall check). Azure access is OIDC only and tied to a
+GitHub environment:
+
+| Trigger | Environment | Gate |
+| --- | --- | --- |
+| weekly schedule, manual run on `main` | `azure-vm-tests` | deployments from `main` only |
+| `run-vm-tests` label on a pull request, manual run on any other branch | `azure-vm-tests-pr` | a maintainer approves the run (*Review deployments*) |
+
+Adding the **`run-vm-tests`** label starts a run (never for forks); new pushes do not re-run
+it, remove and re-add the label. Each matrix job waits for the approval, so with more images
+than `max-parallel` the later jobs may ask again. Read the diff before approving: the
+approved job runs the pull request's scripts with access to the CI resource group.
+OpenTofu state of CI runs is encrypted (`TF_STATE_PASSPHRASE`, an environment secret).
+Azure setup: [`scripts/azure/bootstrap-ci.sh`](scripts/azure/bootstrap-ci.sh), then
+`make shared-apply`; GitHub settings: [`scripts/repo/apply-settings.sh`](scripts/repo/apply-settings.sh).
 
 **Cost model.** Each CI run creates its own VM, Standard vault (software keys, no key fee),
 storage and monitoring, and destroys them at the end; the VM is billed per minute. Key Vault
@@ -66,4 +84,7 @@ unless you set `existing_premium_vault`.
 [release-please](https://github.com/googleapis/release-please) keeps a release PR open from the
 commits on `main`. Merging it creates a draft release; the Release workflow builds the MSI, zip,
 SBOM, checksums, winget manifests and provenance attestations, then publishes. Releases are
-immutable.
+immutable. Only GitHub Actions may create `v*` tags (ruleset *release tag creation*), and
+nobody may move or delete them. The build job is read-only; a separate job attests and
+publishes. Verify a download with
+`gh attestation verify <file> --repo SECOTRON/azure-key-vault-key-storage-provider --signer-workflow SECOTRON/azure-key-vault-key-storage-provider/.github/workflows/release.yml`.

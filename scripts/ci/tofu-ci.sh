@@ -1,22 +1,29 @@
 #!/usr/bin/env bash
-# OpenTofu for CI: remote state per run (keyless, OIDC) in the CI resource group.
+# OpenTofu for CI: remote state per run (keyless, OIDC) in the state account, encrypted with
+# OpenTofu state encryption (see tofu-encryption.sh).
 # Usage: tofu-ci.sh apply|destroy
-# Env:   RUN_ID, IMAGE, CI_RESOURCE_GROUP, STATE_ACCOUNT,
+# Env:   RUN_ID, IMAGE, CI_RESOURCE_GROUP, STATE_ACCOUNT, TF_STATE_PASSPHRASE,
 #        KEYS_VAULT, KEYS_RESOURCE_GROUP   persistent Premium vault with the HSM test keys
+#        STATE_RESOURCE_GROUP (optional)
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 : "${RUN_ID:?}" "${CI_RESOURCE_GROUP:?}" "${STATE_ACCOUNT:?}" "${KEYS_VAULT:?}" "${KEYS_RESOURCE_GROUP:?}"
+case "${1:-}" in apply|destroy) ;; *) echo "usage: $0 apply|destroy" >&2; exit 2 ;; esac
+# Run ids end up in a blob name and in resource names.
+[[ "$RUN_ID" =~ ^[A-Za-z0-9-]{1,40}$ ]] || { echo "invalid RUN_ID" >&2; exit 2; }
 [[ "$KEYS_VAULT$KEYS_RESOURCE_GROUP" =~ ^[A-Za-z0-9_.-]+$ ]] || { echo "invalid KEYS_VAULT / KEYS_RESOURCE_GROUP" >&2; exit 2; }
+# shellcheck source=scripts/ci/tofu-encryption.sh
+. scripts/ci/tofu-encryption.sh
+
 cp ci/backend_override.tf infra/backend_override.tf
-tofu -chdir=infra init -input=false -reconfigure \
-  -backend-config="storage_account_name=${STATE_ACCOUNT}" \
-  -backend-config="container_name=tfstate" \
-  -backend-config="key=ci/${RUN_ID}.tfstate"
+backend=(-backend-config="storage_account_name=${STATE_ACCOUNT}"
+         -backend-config="container_name=tfstate"
+         -backend-config="key=ci/${RUN_ID}.tfstate")
+if [ -n "${STATE_RESOURCE_GROUP:-}" ]; then
+  backend+=(-backend-config="resource_group_name=${STATE_RESOURCE_GROUP}")
+fi
+tofu -chdir=infra init -input=false -reconfigure "${backend[@]}"
 vars=(-var "run_id=${RUN_ID}" -var "existing_resource_group=${CI_RESOURCE_GROUP}"
       -var "vm_image_sku=${IMAGE:-2022-datacenter-azure-edition}" -var "purge_vaults=false"
       -var "existing_premium_vault={ name = \"${KEYS_VAULT}\", resource_group = \"${KEYS_RESOURCE_GROUP}\" }")
-case "${1:-}" in
-  apply) tofu -chdir=infra apply -input=false -auto-approve "${vars[@]}" ;;
-  destroy) tofu -chdir=infra destroy -input=false -auto-approve "${vars[@]}" ;;
-  *) echo "usage: $0 apply|destroy" >&2; exit 2 ;;
-esac
+tofu -chdir=infra "$1" -input=false -auto-approve "${vars[@]}"

@@ -1,0 +1,6 @@
+# Pinned so CI, releases and local builds use the same compiler. Bump deliberately.
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt", "llvm-tools-preview"]
+targets = ["x86_64-pc-windows-gnu"]
+profile = "minimal"

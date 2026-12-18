@@ -21,8 +21,13 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-$work = 'C:\akvksp'
-New-Item -ItemType Directory -Force $work, "$work\logs" | Out-Null
+# Working folder: SYSTEM and Administrators only (no inherited access for Users), because the
+# package can carry test credentials (sp suite) and the logs name keys and vaults.
+$work = Join-Path $env:ProgramData 'akvksp'
+New-Item -ItemType Directory -Force $work | Out-Null
+& icacls.exe $work /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "icacls on $work failed ($LASTEXITCODE)" }
+New-Item -ItemType Directory -Force "$work\logs" | Out-Null
 
 $tokenUri = 'http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https%3A%2F%2Fstorage.azure.com%2F'
 $token = (Invoke-RestMethod -Headers @{ Metadata = 'true' } -Uri $tokenUri).access_token
@@ -47,9 +52,13 @@ if ($ProgressBlob) {
 }
 
 Say "VM: downloading package $Blob"
-Invoke-WebRequest -UseBasicParsing -Headers $headers -Uri "$base/$Blob" -OutFile "$work\pkg.zip"
 Remove-Item "$work\pkg" -Recurse -Force -ErrorAction SilentlyContinue
-Expand-Archive "$work\pkg.zip" "$work\pkg" -Force
+try {
+  Invoke-WebRequest -UseBasicParsing -Headers $headers -Uri "$base/$Blob" -OutFile "$work\pkg.zip"
+  Expand-Archive "$work\pkg.zip" "$work\pkg" -Force
+} finally {
+  Remove-Item "$work\pkg.zip" -Force -ErrorAction SilentlyContinue
+}
 
 Say 'VM: package extracted, starting tests'
 $log = "$work\logs\run.log"

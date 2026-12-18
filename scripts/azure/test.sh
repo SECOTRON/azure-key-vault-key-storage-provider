@@ -11,8 +11,13 @@
 #        SUITE=docs              run the README / TROUBLESHOOTING commands instead
 #        SUITE=sp                service principal auth test (set by scripts/azure/sp-test.sh)
 #                                (set by scripts/azure/docs-test.sh with VAULT_NAME, KEY_VERSION)
+#        PREBUILT_PKG=dir|zip    use these binaries instead of building: secotron_akv_ksp.dll,
+#                                secotron-akv-ksp.exe and optionally secotron-akv-ksp-*.msi
+#                                (CI builds them in a separate job). With MSIs, the VM suites
+#                                install through the MSI, as users do.
 #
-# Needs: az login, `make vm-up` already applied, rustup target x86_64-pc-windows-gnu.
+# Needs: az login, `make vm-up` already applied, and (without PREBUILT_PKG) the rustup target
+# x86_64-pc-windows-gnu.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
@@ -26,15 +31,26 @@ PKG="target/vm-package"
 ZIP="target/vm-package.zip"
 LOG="target/vm-test-$RUN_ID.log"
 
-echo "==> building Windows binaries"
-cargo build --release --target x86_64-pc-windows-gnu
-
-echo "==> packaging"
 rm -rf "$PKG" "$ZIP"
 mkdir -p "$PKG"
-cp target/x86_64-pc-windows-gnu/release/secotron_akv_ksp.dll \
-   target/x86_64-pc-windows-gnu/release/secotron-akv-ksp.exe \
-   scripts/windows/integration.ps1 scripts/windows/docs-test.ps1 scripts/windows/sp-test.ps1 \
+if [ -n "${PREBUILT_PKG:-}" ]; then
+  echo "==> using prebuilt binaries from $PREBUILT_PKG"
+  src="$PREBUILT_PKG"
+  if [ -f "$PREBUILT_PKG" ]; then
+    src="target/vm-prebuilt-unzipped"; rm -rf "$src"; mkdir -p "$src"
+    unzip -q -j "$PREBUILT_PKG" -d "$src"
+  fi
+  cp "$src/secotron_akv_ksp.dll" "$src/secotron-akv-ksp.exe" "$PKG/"
+  for m in "$src"/secotron-akv-ksp-*.msi; do if [ -f "$m" ]; then cp "$m" "$PKG/"; fi; done
+else
+  echo "==> building Windows binaries"
+  cargo build --release --locked --target x86_64-pc-windows-gnu
+  cp target/x86_64-pc-windows-gnu/release/secotron_akv_ksp.dll \
+     target/x86_64-pc-windows-gnu/release/secotron-akv-ksp.exe "$PKG/"
+fi
+
+echo "==> packaging"
+cp scripts/windows/integration.ps1 scripts/windows/docs-test.ps1 scripts/windows/sp-test.ps1 scripts/windows/msi.ps1 \
    README.md TROUBLESHOOTING.md "$PKG/"
 # Extra files for a suite (sp-test.sh: test credential files). Space-separated paths.
 for f in ${EXTRA_FILES:-}; do cp "$f" "$PKG/"; done
