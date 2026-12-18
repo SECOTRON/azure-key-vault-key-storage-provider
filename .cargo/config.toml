@@ -1,0 +1,5 @@
+# Release and test builds link the C runtime statically on MSVC, so the DLL and the CLI do not
+# depend on VCRUNTIME140.dll (absent on a fresh Server Core install, and a DLL search-order
+# planting target when it is resolved through PATH). MinGW builds link it statically already.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
