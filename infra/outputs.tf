@@ -29,6 +29,14 @@ output "test_keys" {
   }
 }
 
+# CA key name -> URI of a second key, for the new-key renewal test (software keys only).
+output "renewal_keys" {
+  value = {
+    StdRsa = azurerm_key_vault_key.ca_k1["std"].id
+    StdEc  = azurerm_key_vault_key.ec_k1["std"].id
+  }
+}
+
 output "storage_account" {
   value = azurerm_storage_account.artifacts.name
 }

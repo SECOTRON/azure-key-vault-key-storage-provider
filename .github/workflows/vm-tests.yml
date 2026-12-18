@@ -23,7 +23,7 @@ on:
         default: '["2019-datacenter-gensecond","2019-datacenter-core-g2","2022-datacenter-azure-edition","2022-datacenter-azure-edition-core","2025-datacenter-azure-edition","2025-datacenter-azure-edition-core"]'
       ca_keys:
         description: CA keys to test (space separated)
-        default: StdRsa PremRsa StdEc
+        default: StdRsa PremRsa StdEc PremEc
   schedule:
     - cron: "0 3 * * 0" # weekly, Sunday 03:00 UTC
   pull_request:
@@ -112,7 +112,7 @@ jobs:
       TF_STATE_PASSPHRASE: ${{ secrets.TF_STATE_PASSPHRASE }}
       RUN_ID: gh${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}
       IMAGE: ${{ matrix.image }}
-      CA_KEYS: ${{ github.event.inputs.ca_keys || 'StdRsa PremRsa StdEc' }}
+      CA_KEYS: ${{ github.event.inputs.ca_keys || 'StdRsa PremRsa StdEc PremEc' }}
       PREBUILT_PKG: ${{ github.workspace }}/target/vm-prebuilt
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

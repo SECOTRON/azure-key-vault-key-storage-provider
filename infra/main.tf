@@ -161,6 +161,33 @@ resource "azurerm_key_vault_key" "ec" {
   depends_on = [time_sleep.rbac]
 }
 
+# Second software keys for the new-key CA renewal test ("<CA name>(1)"). Standard vault only:
+# software keys have no monthly fee, while every HSM key version costs one. The provider path
+# is the same for HSM keys; only Key Vault differs.
+resource "azurerm_key_vault_key" "ca_k1" {
+  for_each = { for k, v in local.vaults : k => v if k == "std" }
+
+  name         = "ca-test-key-k1"
+  key_vault_id = azurerm_key_vault.v[each.key].id
+  key_type     = "RSA"
+  key_size     = 2048
+  key_opts     = ["sign", "verify"]
+
+  depends_on = [time_sleep.rbac]
+}
+
+resource "azurerm_key_vault_key" "ec_k1" {
+  for_each = { for k, v in local.vaults : k => v if k == "std" }
+
+  name         = "ec-test-key-k1"
+  key_vault_id = azurerm_key_vault.v[each.key].id
+  key_type     = "EC"
+  curve        = "P-256"
+  key_opts     = ["sign", "verify"]
+
+  depends_on = [time_sleep.rbac]
+}
+
 # ---- Artifact storage: ships the build to the VM and brings test logs back ----
 # Keyless: shared-key access is off, everything authenticates with Entra ID / managed identity.
 
