@@ -1,0 +1,15 @@
+{
+  "Name": "CA Key Signer",
+  "IsCustom": true,
+  "Description": "Read the public key of and sign with a Key Vault key. Nothing else: no encrypt, decrypt, wrap, unwrap, create, update or delete. Assign at the scope of a single CA key.",
+  "Actions": [],
+  "NotActions": [],
+  "DataActions": [
+    "Microsoft.KeyVault/vaults/keys/read",
+    "Microsoft.KeyVault/vaults/keys/sign/action"
+  ],
+  "NotDataActions": [],
+  "AssignableScopes": [
+    "/subscriptions/00000000-0000-0000-0000-000000000000"
+  ]
+}

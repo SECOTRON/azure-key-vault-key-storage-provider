@@ -11,6 +11,12 @@ workspace (for `Event`) or the Application Insights resource (for
 | Signing failures | App Insights | see 2 | Number of results > 0 | 5 min / 5 min | 1 (Error) |
 | Sustained throttling | App Insights | see 3 | Number of results > 0 | 15 min / 30 min | 2 (Warning) |
 | KSP not signing anymore (optional) | App Insights | see 4 | Number of results > 0 | 1 h / 1 h | 2 (Warning) |
+| CA key used by another identity or address | Workspace | [`misuse-detection.kql`](misuse-detection.kql) m1 | Number of results > 0 | 5 min / 5 min | 0 (Critical) |
+| Unusual signing volume | Workspace | `misuse-detection.kql` m2 | Number of results > 0 | 1 h / 1 h | 1 (Error) |
+| CA key changed, backed up, deleted or rotated | Workspace | `misuse-detection.kql` m3 | Number of results > 0 | 5 min / 5 min | 0 (Critical) |
+| Role assignment changes | Workspace | `misuse-detection.kql` m4 | Number of results > 0 | 5 min / 5 min | 1 (Error) |
+| Vault changes or Run Command / extensions on the CA VM | Workspace | `misuse-detection.kql` m5 | Number of results > 0 | 5 min / 5 min | 1 (Error) |
+| Caller refused by the provider | Workspace | `misuse-detection.kql` m6 | Number of results > 0 | 5 min / 5 min | 1 (Error) |
 
 Split by `Computer` / `cloud_RoleInstance` (*dimensions* in the rule) to get
 one alert per server.
@@ -20,7 +26,7 @@ one alert per server.
 ```kusto
 Event
 | where Source == "SECOTRON-AKV-KSP"
-| where EventID in (101, 202, 203, 300, 400, 900)
+| where EventID in (101, 202, 203, 205, 207, 300, 400, 900)
     or (EventID == 200 and EventLevelName == "Error")
 | project TimeGenerated, Computer, EventID, RenderedDescription
 ```
@@ -62,6 +68,10 @@ customEvents
 | summarize signatures = count()
 | where signatures == 0
 ```
+
+The misuse queries (m1-m5) read Key Vault's `AuditEvent` log and the Azure Activity log, so they
+work even if the CA server itself is compromised. They need the vault's diagnostic settings
+(AuditEvent → the workspace) and the subscription activity log in the same workspace.
 
 ## Notes
 

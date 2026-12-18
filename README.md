@@ -46,7 +46,7 @@ key **never leaves Key Vault** (Standard, Premium HSM or Managed HSM).
 | Key Vault **Standard** (software) and **Premium** (HSM) | ✅ both tested |
 | **Managed HSM** | ✅ same API (not in the test matrix) |
 | **Managed identity** (system- or user-assigned) | ✅ recommended |
-| **Service principal** (certificate or DPAPI-protected secret) | ✅ supported, [discouraged](docs/TECHNICAL.md#service-principal-discouraged) |
+| **Service principal** (certificate, or secret in LSA private data) | ✅ supported, [discouraged](docs/TECHNICAL.md#service-principal-discouraged) |
 | **Private endpoints**, firewalled vaults, HTTPS proxy, TLS inspection | ✅ |
 | Event Log, optional Application Insights, Datadog / Azure Monitor samples | ✅ |
 | Windows Server 2019 / 2022 / 2025, Desktop Experience and Core | 🧪 VM test matrix |
@@ -54,7 +54,7 @@ key **never leaves Key Vault** (Standard, Premium HSM or Managed HSM).
 | Creating, importing or exporting private keys | ❌ by design: create keys in Key Vault |
 | Decryption / key archival (KRA) | ❌ sign-only provider |
 
-² Every release runs the full AD CS suite on real Azure VMs, see [the test setup](docs/TECHNICAL.md#-how-it-is-tested).
+² Every build is tested on real Azure VMs with the full AD CS suite, see [the test setup](docs/TECHNICAL.md#-how-it-is-tested).
 
 ## 🚀 Quick start (5 steps)
 
@@ -66,7 +66,8 @@ key **never leaves Key Vault** (Standard, Premium HSM or Managed HSM).
 az keyvault key create --vault-name kv-pki --name secotron-root-ca-r1 --kty RSA-HSM --size 4096 --ops sign
 ```
 
-**2. Give the CA server access**: its managed identity gets **Key Vault Crypto User** on that key.
+**2. Give the CA server access**: its managed identity gets **Key Vault Crypto User** on **that key**
+(never on the vault; for least privilege use the [`CA Key Signer` custom role](samples/roles)).
 
 ```bash
 az role assignment create --role "Key Vault Crypto User" --assignee-object-id <vm-identity-principal-id> \
@@ -74,7 +75,27 @@ az role assignment create --role "Key Vault Crypto User" --assignee-object-id <v
   --scope "$(az keyvault show -n kv-pki --query id -o tsv)/keys/secotron-root-ca-r1"
 ```
 
-**3. Install** the MSI (winget: `SECOTRON.AzureKeyVaultKSP`, once listed) and write the config:
+**3. Install** the MSI from the [releases](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/releases)
+(winget: `SECOTRON.AzureKeyVaultKSP`, once listed). Verify it first: compare it with `SHA256SUMS`
+and check its build provenance:
+
+```shell
+gh attestation verify secotron-akv-ksp-<version>-x64.msi --repo SECOTRON/azure-key-vault-key-storage-provider \
+  --signer-workflow SECOTRON/azure-key-vault-key-storage-provider/.github/workflows/release.yml
+```
+
+The MSI creates the configuration folder so that only SYSTEM and Administrators can change it; the
+provider refuses a `config.json` anyone else could have written. Writing the folder yourself (or
+unsure)? Lock it (elevated):
+
+```powershell
+$dir = "$env:ProgramData\SECOTRON\AKV-KSP"
+New-Item -ItemType Directory -Force $dir | Out-Null
+icacls $dir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F'
+icacls $dir /setowner '*S-1-5-32-544' /T
+```
+
+Then write the config:
 
 ```json
 // %ProgramData%\SECOTRON\AKV-KSP\config.json
@@ -96,6 +117,13 @@ Install-AdcsCertificationAuthority -CAType StandaloneRootCA `
 ```
 
 Done. Every certificate and CRL the CA signs is now signed inside Key Vault.
+
+> **Security.** Anything that can run code on the CA server, or Azure roles that can run code on
+> the VM, can sign with the CA key: treat the CA VM, its resource group and its identity as
+> **Tier 0**. Read the [security model](docs/TECHNICAL.md#-security-model) and the
+> [vault checklist](docs/TECHNICAL.md#-vault-setup-for-a-ca-key) before going to production.
+>
+> **Upgrades.** `Stop-Service certsvc`, install the new MSI, `Start-Service certsvc`.
 
 > **Naming.** The key container name is the CA name AD CS shows. We use the common
 > `<Org> <Role> CA <Generation>` scheme (**SECOTRON Root CA R1**, **SECOTRON IM SSL CA X1**, …);
