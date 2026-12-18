@@ -40,6 +40,16 @@ make vm-down      # destroy everything
 Maintainers can run the same suite in CI by adding the **`run-vm-tests`** label to a pull request
 (never runs for forks).
 
+**Cost model.** Each CI run creates its own VM, Standard vault (software keys, no key fee),
+storage and monitoring, and destroys them at the end; the VM is billed per minute. Key Vault
+HSM keys are different: they are billed per key version and month, even if deleted an hour
+later (RSA-HSM 2048 ≈ 1 USD, RSA-HSM 3072/4096 and EC-HSM ≈ 5 USD). CI therefore never creates
+HSM keys: all runs share one persistent Premium vault with fixed HSM keys (≈ 11 USD/month),
+managed separately in [`infra/shared`](infra/shared) (`make shared-plan` / `make shared-apply`,
+own state, never destroyed by a run). A run only grants its VM identity *Key Vault Crypto User*
+on those keys, and removes that again. Local `make vm-up` still creates its own Premium vault
+unless you set `existing_premium_vault`.
+
 ## Pull requests
 
 - Branch from `main`; keep PRs focused.

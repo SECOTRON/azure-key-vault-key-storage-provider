@@ -8,6 +8,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
+scripts/ci/az-relogin.sh   # CI: fresh OIDC login (no-op outside GitHub Actions)
 tf() { tofu -chdir=infra output -raw "$1" 2>/dev/null; }
 RG="$(tf resource_group)"
 VM="$(tf vm_name)"

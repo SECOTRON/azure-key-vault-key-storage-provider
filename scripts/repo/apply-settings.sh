@@ -73,7 +73,7 @@ echo "==> environment azure-vm-tests"
 gh api -X PUT "repos/$REPO/environments/azure-vm-tests" --silent && ok "environment"
 # shellcheck source=/dev/null
 if [ -n "${AZURE_VARS_FILE:-}" ]; then set -a; . "$AZURE_VARS_FILE"; set +a; fi
-for v in AZURE_CLIENT_ID AZURE_TENANT_ID AZURE_SUBSCRIPTION_ID AZURE_CI_RESOURCE_GROUP AZURE_STATE_ACCOUNT; do
+for v in AZURE_CLIENT_ID AZURE_TENANT_ID AZURE_SUBSCRIPTION_ID AZURE_CI_RESOURCE_GROUP AZURE_STATE_ACCOUNT AZURE_KEYS_RESOURCE_GROUP AZURE_KEYS_VAULT; do
   if [ -n "${!v:-}" ]; then
     gh variable set "$v" --repo "$REPO" --env azure-vm-tests --body "${!v}" && ok "variable $v"
   else

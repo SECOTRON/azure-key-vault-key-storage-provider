@@ -4,16 +4,20 @@
 # Destroys CI test environments older than MAX_AGE_HOURS (default 4) and writes a summary.
 #  1. every per-run state blob older than the cutoff: `tofu destroy` with that state
 #  2. any resource still tagged as a CI test resource and older than the cutoff: az delete
-# Env: CI_RESOURCE_GROUP, STATE_ACCOUNT, MAX_AGE_HOURS
+#  3. Key Vault Crypto User assignments on the persistent HSM test keys whose VM is gone
+#     (e.g. the one the README step creates during the docs test)
+# Env: CI_RESOURCE_GROUP, STATE_ACCOUNT, KEYS_VAULT, KEYS_RESOURCE_GROUP, ARM_SUBSCRIPTION_ID,
+#      MAX_AGE_HOURS
 set -uo pipefail
 cd "$(dirname "$0")/../.." || exit 1
 # shellcheck source=scripts/ci/summary.sh
 . scripts/ci/summary.sh
-: "${CI_RESOURCE_GROUP:?}" "${STATE_ACCOUNT:?}"
+: "${CI_RESOURCE_GROUP:?}" "${STATE_ACCOUNT:?}" "${KEYS_VAULT:?}" "${KEYS_RESOURCE_GROUP:?}" "${ARM_SUBSCRIPTION_ID:?}"
 max_age=${MAX_AGE_HOURS:-4}
 cutoff=$(date -u -d "-${max_age} hours" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -v-"${max_age}"H +%Y-%m-%dT%H:%M:%SZ)
 { printf '## VM cleanup\n\nCutoff: `%s` (older than %s h)\n\n| Item | Action | Result |\n| --- | --- | --- |\n' "$cutoff" "$max_age"; } | summary
 found=0
+failed=0
 
 # 1. Stale per-run states.
 while read -r blob modified; do
@@ -21,6 +25,7 @@ while read -r blob modified; do
   [[ "$modified" > "$cutoff" ]] && continue
   found=1
   run_id=$(basename "$blob" .tfstate)
+  scripts/ci/az-relogin.sh || true   # destroys take a while; keep the CLI login fresh
   if RUN_ID="$run_id" scripts/ci/tofu-ci.sh destroy > "/tmp/destroy-$run_id.log" 2>&1; then
     az storage blob delete --auth-mode login --account-name "$STATE_ACCOUNT" -c tfstate -n "$blob" -o none
     printf '| state `%s` | tofu destroy | %s |\n' "$run_id" "$(result_label success)" | summary
@@ -34,6 +39,7 @@ done < <(az storage blob list --auth-mode login --account-name "$STATE_ACCOUNT" 
 # 2. Tagged leftovers without state (e.g. state never written). VMs first, then the rest,
 #    in a few passes because of dependencies (NIC before VNet, and so on).
 for pass in 1 2 3; do
+  scripts/ci/az-relogin.sh || true
   ids=$(az resource list -g "$CI_RESOURCE_GROUP" --tag purpose=akv-ksp-testing \
           --query "[?tags.created < '${cutoff}'].id" -o tsv 2>/dev/null)
   [ -z "$ids" ] && break
@@ -48,5 +54,32 @@ for pass in 1 2 3; do
   done
 done
 
+# 3. Stale role assignments on the persistent HSM keys: Key Vault Crypto User, below the vault
+#    (key scope), for a principal that is no identity of a VM that still exists.
+scripts/ci/az-relogin.sh || true
+vault_id="/subscriptions/${ARM_SUBSCRIPTION_ID}/resourceGroups/${KEYS_RESOURCE_GROUP}/providers/Microsoft.KeyVault/vaults/${KEYS_VAULT}"
+crypto_user=$(az role definition list --name "Key Vault Crypto User" --query "[0].name" -o tsv)
+if [ -n "$crypto_user" ] &&
+   live=$(az vm list -g "$CI_RESOURCE_GROUP" --query "[].identity.principalId" -o tsv) &&
+   assignments=$(az rest --method get \
+     --url "https://management.azure.com${vault_id}/providers/Microsoft.Authorization/roleAssignments?api-version=2022-04-01" \
+     --query "value[?starts_with(properties.scope, '${vault_id}/keys/') && ends_with(properties.roleDefinitionId, '${crypto_user}') && properties.principalType == 'ServicePrincipal' && properties.createdOn < '${cutoff}'].[id, properties.principalId]" \
+     -o tsv); then
+  while read -r aid principal; do
+    [ -z "$aid" ] && continue
+    grep -qx "$principal" <<<"$live" && continue
+    found=1
+    if az role assignment delete --ids "$aid" -o none; then
+      printf '| role assignment for `%s` | delete | %s |\n' "$principal" "$(result_label success)" | summary
+    else
+      printf '| role assignment for `%s` | delete | %s |\n' "$principal" "$(result_label failure)" | summary
+      failed=1
+    fi
+  done <<<"$assignments"
+else
+  printf '| role assignments on `%s` | list | %s |\n' "$KEYS_VAULT" "$(result_label failure)" | summary
+  failed=1
+fi
+
 [ "$found" = 0 ] && printf '| — | nothing older than the cutoff | %s |\n' "$(result_label success)" | summary
-exit 0
+exit $failed

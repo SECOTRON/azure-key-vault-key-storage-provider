@@ -40,10 +40,30 @@ locals {
     std  = "${var.name_prefix}s${random_id.suffix.hex}"
     prem = "${var.name_prefix}p${random_id.suffix.hex}"
   }
-  vaults = {
+  all_vaults = {
     std  = { sku = "standard", key_type = "RSA" }
     prem = { sku = "premium", key_type = "RSA-HSM" }
   }
+  # HSM keys are billed per key version and month, whether used for a minute or all month.
+  # CI therefore reuses one persistent Premium vault with fixed HSM test keys
+  # (existing_premium_vault) and only creates the Standard vault (software keys, no key fee).
+  use_existing_prem = var.existing_premium_vault != null
+  vaults            = { for k, v in local.all_vaults : k => v if !(k == "prem" && local.use_existing_prem) }
+
+  vault_name_list = [for k in ["std", "prem"] : local.use_existing_prem && k == "prem" ? data.azurerm_key_vault.prem[0].name : azurerm_key_vault.v[k].name]
+  ca_key_ids = merge(
+    { for k, key in azurerm_key_vault_key.ca : k => key.id },
+    local.use_existing_prem ? { prem = data.azurerm_key_vault_key.prem_rsa[0].id } : {},
+  )
+  ec_key_ids = merge(
+    { for k, key in azurerm_key_vault_key.ec : k => key.id },
+    local.use_existing_prem ? { prem = data.azurerm_key_vault_key.prem_ec[0].id } : {},
+  )
+  # ARM scopes of the existing HSM keys: the run's VM gets access to these keys only.
+  existing_prem_key_scopes = local.use_existing_prem ? {
+    rsa = "${data.azurerm_key_vault.prem[0].id}/keys/${var.existing_premium_vault.rsa_key}"
+    ec  = "${data.azurerm_key_vault.prem[0].id}/keys/${var.existing_premium_vault.ec_key}"
+  } : {}
   vm_name = "vm-${var.name_prefix}${local.sfx}"
 }
 
@@ -66,6 +86,25 @@ moved {
 }
 
 # ---- Key Vaults: Standard (software keys) and Premium (HSM-backed keys) ----
+
+# CI: the persistent Premium vault and its HSM keys (created by scripts/azure/bootstrap-ci.sh).
+data "azurerm_key_vault" "prem" {
+  count               = local.use_existing_prem ? 1 : 0
+  name                = var.existing_premium_vault.name
+  resource_group_name = var.existing_premium_vault.resource_group
+}
+
+data "azurerm_key_vault_key" "prem_rsa" {
+  count        = local.use_existing_prem ? 1 : 0
+  name         = var.existing_premium_vault.rsa_key
+  key_vault_id = data.azurerm_key_vault.prem[0].id
+}
+
+data "azurerm_key_vault_key" "prem_ec" {
+  count        = local.use_existing_prem ? 1 : 0
+  name         = var.existing_premium_vault.ec_key
+  key_vault_id = data.azurerm_key_vault.prem[0].id
+}
 
 resource "azurerm_key_vault" "v" {
   for_each = local.vaults
@@ -259,13 +298,23 @@ resource "azurerm_windows_virtual_machine" "test" {
   }
 }
 
-# VM identity may only sign with / read the two test vaults.
+# VM identity may only sign with / read the test vaults it was given.
 resource "azurerm_role_assignment" "vm_crypto_user" {
   for_each = azurerm_key_vault.v
 
   scope                = each.value.id
   role_definition_name = "Key Vault Crypto User"
   principal_id         = azurerm_windows_virtual_machine.test.identity[0].principal_id
+}
+
+# CI: the persistent HSM keys, at key scope (removed again by destroy).
+resource "azurerm_role_assignment" "vm_crypto_user_existing" {
+  for_each = local.existing_prem_key_scopes
+
+  scope                = each.value
+  role_definition_name = "Key Vault Crypto User"
+  principal_id         = azurerm_windows_virtual_machine.test.identity[0].principal_id
+  principal_type       = "ServicePrincipal"
 }
 
 # The VM reads the build and writes test logs.
