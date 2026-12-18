@@ -57,7 +57,8 @@ instead of RBAC (then grant the `get` and `sign` key permissions). Role assignme
 few minutes to apply.
 
 ```bash
-az role assignment list --scope "$(az keyvault show -n <vault> --query id -o tsv)/keys/<key>" -o table
+az role assignment list --scope "$(az keyvault show -n <vault> --query id -o tsv)/keys/<key>" \
+  --query "[].{role:roleDefinitionName, principal:principalName, type:principalType, scope:scope}" -o table
 ```
 
 ### Event 203 — key not found
