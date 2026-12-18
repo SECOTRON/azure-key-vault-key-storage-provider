@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.1](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/compare/v0.1.0...v0.1.1) (2026-12-18)
+
+
+### Documentation
+
+* raise the quota note to 20 vCPUs, add an app-control hash fallback, drop .wixpdb from releases ([19df068](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/commit/19df068bdb0eef03ee18fdd532273746e5ab254b))
+* releases are Authenticode-signed by SECOTRON from v0.1.1 ([4346046](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/commit/4346046f45d7228ce1dd6896c064a7b38c55a0ed))
+
 ## 0.1.0 (2026-12-18)
 
 
