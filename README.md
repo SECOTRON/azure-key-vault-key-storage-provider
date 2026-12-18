@@ -16,7 +16,7 @@
 
 A Windows **CNG Key Storage Provider** for Active Directory Certificate Services. AD CS signs
 certificates and CRLs as usual; every signature is an Azure Key Vault `sign` call. The private
-key **never leaves Key Vault** (Standard, Premium HSM or Managed HSM).
+key **never leaves Key Vault** (Standard or Premium HSM; Managed HSM [testers wanted](docs/TESTERS-WANTED.md)).
 
 ![Architecture](docs/diagrams/architecture.png)
 
@@ -25,7 +25,7 @@ key **never leaves Key Vault** (Standard, Premium HSM or Managed HSM).
 | | Key on the CA server | Network HSM appliance | **This KSP + Key Vault** |
 | --- | :---: | :---: | :---: |
 | Private key can be copied off the server | ⚠️ yes (admin, backup, malware) | ✅ no | ✅ no |
-| FIPS 140 Level 3 hardware | ❌ | ✅ | ✅ Premium / Managed HSM |
+| FIPS 140 Level 3 hardware | ❌ | ✅ | ✅ Premium HSM |
 | Upfront cost | none | €€€€ (pair + support) | **none** |
 | Running cost | none | support + rack + people | **≈ $1–$5 per key per month** ¹ |
 | Central RBAC, audit log, private endpoint | ❌ | vendor-specific | ✅ Azure native |
@@ -34,29 +34,38 @@ key **never leaves Key Vault** (Standard, Premium HSM or Managed HSM).
 
 ![Which vault tier](docs/diagrams/vault-tiers.png)
 
-*Which vault tier for a CA key: Standard, Premium or Managed HSM.*
+*Which vault tier for a CA key: Standard, Premium or Managed HSM (Managed HSM: [testers wanted](docs/TESTERS-WANTED.md)).*
 
 ## 🧩 What is supported
 
 | Feature | Status |
 | --- | --- |
 | Standalone root CA (install, issue, CRL, restart) | ✅ tested on every build ² |
-| CA certificate renewal with the same key, or with a [new Key Vault key](docs/TECHNICAL.md#-renewing-the-ca-certificate) | ✅ tested on every build ² |
+| CA certificate renewal with the same key, or with a [new Key Vault key](docs/TECHNICAL.md#-renewing-the-ca-certificate) | ✅ tested on every build ² (new key: software keys; new HSM key: [🧪 testers wanted](docs/TESTERS-WANTED.md)) |
 | Standalone subordinate CA | ✅ tested on every build ² |
-| RSA 2048 / 3072 / 4096 — PKCS#1 v1.5, SHA-256/384/512 | ✅ |
-| ECDSA P-256 / P-384 / P-521 | ✅ (CA on software and HSM P-256 tested) |
+| RSA 2048 / 4096 — PKCS#1 v1.5, SHA-256/384/512 | ✅ tested |
+| RSA 3072, ECDSA P-384 / P-521 | [🧪 testers wanted](docs/TESTERS-WANTED.md) |
+| ECDSA P-256 | ✅ tested (software and HSM) |
 | Key Vault **Standard** (software) and **Premium** (HSM) | ✅ both tested |
-| **Managed HSM** | ✅ same API (not in the test matrix) |
-| **Managed identity** (system- or user-assigned) | ✅ recommended |
-| **Service principal** (certificate, or secret in LSA private data) | ✅ supported, [discouraged](docs/TECHNICAL.md#service-principal-discouraged) |
-| **Private endpoints**, firewalled vaults, HTTPS proxy, TLS inspection | ✅ |
-| Event Log, optional Application Insights, Datadog / Azure Monitor samples | ✅ |
-| Windows Server 2019 / 2022 / 2025, Desktop Experience and Core | 🧪 VM test matrix |
-| Enterprise CA, OCSP responder signing | 🔜 not yet tested |
+| **Managed HSM** | [🧪 testers wanted](docs/TESTERS-WANTED.md) (same API, never run) |
+| **Managed identity**, Azure VM, system-assigned | ✅ tested, recommended |
+| Managed identity, user-assigned; **Azure Arc-enabled servers** (new) | [🧪 testers wanted](docs/TESTERS-WANTED.md) |
+| **Service principal** (certificate, or secret in LSA private data) | ✅ tested on an Azure VM, [discouraged](docs/TECHNICAL.md#service-principal-discouraged); on-premises: [🧪 testers wanted](docs/TESTERS-WANTED.md) |
+| Sovereign clouds (US Government, China) | [🧪 testers wanted](docs/TESTERS-WANTED.md) |
+| **Private endpoints**, firewalled vaults, HTTPS proxy, TLS inspection | [🧪 testers wanted](docs/TESTERS-WANTED.md) |
+| Event Log, optional Application Insights | ✅ |
+| Datadog / Azure Monitor samples | samples, not tested end to end |
+| Windows Server 2022 Datacenter Azure Edition | ✅ tested on every build ² |
+| Windows Server 2019 / 2025, Server Core | in the VM test matrix, not yet passed; [🧪 testers wanted](docs/TESTERS-WANTED.md) |
+| Enterprise CA, OCSP responder signing | [🧪 testers wanted](docs/TESTERS-WANTED.md) (lab-tested quarterly; real-forest reports welcome) |
+| Clustered / failover AD CS, very high signing volumes | [🧪 testers wanted](docs/TESTERS-WANTED.md) |
+| Windows Server 2016 | ❌ not supported |
 | Creating, importing or exporting private keys | ❌ by design: create keys in Key Vault (a create request for a configured name [adopts that key](docs/TECHNICAL.md#new-key)) |
 | Decryption / key archival (KRA) | ❌ sign-only provider |
 
 ² Every build is tested on real Azure VMs with the full AD CS suite, see [the test setup](docs/TECHNICAL.md#-how-it-is-tested).
+Implemented but not yet validated on real infrastructure? It says **🧪 testers wanted**: please
+[try it and tell us](docs/TESTERS-WANTED.md).
 
 ## 🚀 Quick start (5 steps)
 
@@ -142,6 +151,7 @@ Done. Every certificate and CRL the CA signs is now signed inside Key Vault.
 | [docs/TECHNICAL.md](docs/TECHNICAL.md) | Requirements, full configuration reference with examples, authentication, private endpoints and proxies, Key Vault limits and retry behaviour, events, security model, cost comparison |
 | [docs/COMPLIANCE.md](docs/COMPLIANCE.md) | Standard vs Premium vs Managed HSM, and mapping to ISO 27001, NIS2, CIS, CSA CCM, CA/B Forum, PCI DSS, NIST |
 | [TROUBLESHOOTING.md](TROUBLESHOOTING.md) | Symptoms, event IDs, debug tracing, support bundle |
+| [docs/TESTERS-WANTED.md](docs/TESTERS-WANTED.md) | Implemented but not yet validated: what we would like you to test, and how to report |
 | [samples/](samples) | Config examples, Datadog, Azure Monitor workbook / alerts / KQL |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Build, test, VM tests, release process |
 | [SECURITY.md](SECURITY.md) | Reporting a vulnerability |

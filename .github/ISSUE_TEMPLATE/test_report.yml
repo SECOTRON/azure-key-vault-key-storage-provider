@@ -1,0 +1,108 @@
+name: Test report
+description: You tried a scenario from "Testers wanted" (or any other setup). Thank you!
+title: "test report: "
+labels: [test-report]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for testing! See [docs/TESTERS-WANTED.md](https://github.com/secotron/azure-key-vault-key-storage-provider/blob/main/docs/TESTERS-WANTED.md) for what we would like to know.
+        **Never paste secrets, tokens, connection strings, private keys or the content of files under `AzureConnectedMachineAgent\Tokens`.** Remove tenant ids, internal host names and user names you do not want to share. Key Vault key names are fine.
+  - type: dropdown
+    id: scenario
+    attributes:
+      label: Scenario
+      options:
+        - Azure Arc-enabled server (managed identity via the Arc agent)
+        - Managed HSM
+        - Sovereign cloud (US Government / China)
+        - On-premises CA with a service principal
+        - User-assigned managed identity
+        - Private endpoint / firewall / HTTPS proxy / TLS inspection
+        - Other Windows Server version or edition
+        - Clustered / failover AD CS
+        - Enterprise CA / OCSP in a production forest
+        - CA renewal with a new HSM-backed key
+        - Other key size or curve (RSA 3072, P-384, P-521)
+        - High signing volume / throttling
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Provider version
+      description: Output of `secotron-akv-ksp version`
+      placeholder: secotron-akv-ksp 0.1.0
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows Server version and edition
+      placeholder: Windows Server 2022 Standard (Server Core), on-premises Hyper-V
+    validations:
+      required: true
+  - type: dropdown
+    id: ca_type
+    attributes:
+      label: CA type
+      options:
+        - Standalone root CA
+        - Standalone subordinate CA
+        - Enterprise root CA
+        - Enterprise subordinate CA
+        - Online Responder (OCSP) signing key
+        - No CA (other CNG application)
+    validations:
+      required: true
+  - type: dropdown
+    id: vault
+    attributes:
+      label: Key Vault tier and key
+      options:
+        - Standard (software key)
+        - Premium (HSM key)
+        - Managed HSM
+    validations:
+      required: true
+  - type: input
+    id: key
+    attributes:
+      label: Key type and size
+      placeholder: RSA-HSM 4096 / EC P-384
+  - type: dropdown
+    id: auth
+    attributes:
+      label: Authentication
+      options:
+        - Managed identity, Azure VM, system-assigned
+        - Managed identity, Azure VM, user-assigned
+        - Managed identity, Azure Arc
+        - Service principal, certificate
+        - Service principal, LSA secret
+    validations:
+      required: true
+  - type: dropdown
+    id: result
+    attributes:
+      label: Result
+      options:
+        - Worked as documented
+        - Worked, with workarounds or doc gaps (please describe)
+        - Did not work
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What did you do, and what happened?
+      description: Steps, network setup (proxy, private endpoint), anything that differed from the docs.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Output of `secotron-akv-ksp status` and relevant events (source SECOTRON-AKV-KSP)
+      description: Redact secrets, tokens, tenant ids and internal names before pasting.
+      render: text
