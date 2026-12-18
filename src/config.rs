@@ -10,6 +10,12 @@ use std::collections::HashMap;
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Config {
     pub keys: HashMap<String, String>,
+    /// Keys a caller is going to create, such as AD CS renewing a CA certificate with a new
+    /// key (`"<CA name>(1)"`). Same form as `keys`, but each stays invisible until a caller
+    /// creates it (`NCryptCreatePersistedKey`), which binds the name to this Key Vault key
+    /// (see `created`). Nothing is ever generated.
+    #[serde(default)]
+    pub new_keys: HashMap<String, String>,
     /// Client id of a user-assigned managed identity. Omit to use the system-assigned one.
     #[serde(default)]
     pub managed_identity_client_id: Option<String>,
@@ -123,15 +129,22 @@ impl Config {
                 "allowed_callers: {bad:?} is not a SID (like S-1-5-21-...-1105)"
             ));
         }
-        for (name, uri) in &self.keys {
-            if name.is_empty()
-                || name.chars().count() > MAX_KEY_NAME
-                || name.chars().any(char::is_control)
-            {
-                return Err(format!("keys: {name:?} is not a valid key name"));
+        for (section, map) in [("keys", &self.keys), ("new_keys", &self.new_keys)] {
+            for (name, uri) in map {
+                if name.is_empty()
+                    || name.chars().count() > MAX_KEY_NAME
+                    || name.chars().any(char::is_control)
+                {
+                    return Err(format!("{section}: {name:?} is not a valid key name"));
+                }
+                crate::keyvault::KeyRef::parse(uri, false)
+                    .map_err(|e| format!("{section}: {name:?}: {e}"))?;
             }
-            crate::keyvault::KeyRef::parse(uri, false)
-                .map_err(|e| format!("keys: {name:?}: {e}"))?;
+        }
+        if let Some(both) = self.new_keys.keys().find(|n| self.keys.contains_key(*n)) {
+            return Err(format!(
+                "new_keys: {both:?} is also listed under keys; a key is either existing or new"
+            ));
         }
         Ok(())
     }
@@ -196,6 +209,11 @@ impl Config {
 
     pub fn key_uri(&self, name: &str) -> Option<&str> {
         self.keys.get(name).map(String::as_str)
+    }
+
+    /// The URI of a `new_keys` entry (whether or not it was created yet).
+    pub fn new_key_uri(&self, name: &str) -> Option<&str> {
+        self.new_keys.get(name).map(String::as_str)
     }
 }
 
@@ -336,6 +354,14 @@ mod tests {
                 "allowed_callers",
             ),
             (r#"{"keys":{} "#, "EOF"),
+            (
+                r#"{"keys":{},"new_keys":{"CA(1)":"https://evil.example/keys/k/1"}}"#,
+                "new_keys",
+            ),
+            (
+                r#"{"keys":{"CA":"https://kv.vault.azure.net/keys/k/1"},"new_keys":{"CA":"https://kv.vault.azure.net/keys/k1/1"}}"#,
+                "either existing or new",
+            ),
         ] {
             let e = Config::load(bad).unwrap_err();
             assert!(e.contains(why), "{bad}: {e}");

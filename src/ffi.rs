@@ -5,7 +5,7 @@
 
 use crate::diag::{self, id, Event, Level};
 use crate::error::{KspError, STATUS_OK};
-use crate::provider::{Key, Provider, Template, ALGORITHMS, PROVIDER_NAME};
+use crate::provider::{Adoption, Creation, Key, Provider, Template, ALGORITHMS, PROVIDER_NAME};
 use crate::runtime;
 use crate::wide::{from_pcwstr, to_wide};
 use std::any::Any;
@@ -22,8 +22,9 @@ use windows_sys::Win32::Security::Cryptography::{
     BCryptBufferDesc, NCryptAlgorithmName, NCryptKeyName, AT_KEYEXCHANGE, AT_SIGNATURE,
     BCRYPT_INTERFACE_VERSION, BCRYPT_PAD_PKCS1, BCRYPT_PAD_PSS, BCRYPT_PKCS1_PADDING_INFO,
     NCRYPT_ASYMMETRIC_ENCRYPTION_INTERFACE, NCRYPT_KEY_HANDLE, NCRYPT_KEY_STORAGE_FUNCTION_TABLE,
-    NCRYPT_MACHINE_KEY_FLAG, NCRYPT_PERSIST_ONLY_FLAG, NCRYPT_PROV_HANDLE, NCRYPT_SECRET_HANDLE,
-    NCRYPT_SIGNATURE_INTERFACE, NCRYPT_SIGNATURE_OPERATION, NCRYPT_SILENT_FLAG,
+    NCRYPT_MACHINE_KEY_FLAG, NCRYPT_OVERWRITE_KEY_FLAG, NCRYPT_PERSIST_ONLY_FLAG,
+    NCRYPT_PROV_HANDLE, NCRYPT_SECRET_HANDLE, NCRYPT_SIGNATURE_INTERFACE,
+    NCRYPT_SIGNATURE_OPERATION, NCRYPT_SILENT_FLAG,
 };
 
 // ---------------------------------------------------------------------------------------
@@ -75,10 +76,13 @@ impl<T> HandleTable<T> {
     }
 }
 
-/// A key handle is either a real Key Vault key or a capability-probing template.
+/// A key handle is a real Key Vault key (opened, or created under a configured name and
+/// therefore bound to it), or a capability-probing template.
 enum KeyObj {
     Real(Key),
     Template(Mutex<Template>),
+    /// From `CreatePersistedKey` with a configured name; usable once finalized.
+    Adopted(Key, Mutex<Adoption>),
 }
 
 struct KeyEntry {
@@ -91,19 +95,25 @@ impl KeyEntry {
     fn key(&self) -> Result<&Key, KspError> {
         match &self.obj {
             KeyObj::Real(k) => Ok(k),
+            KeyObj::Adopted(k, a) if lock(a).finalized() => Ok(k),
+            KeyObj::Adopted(..) => Err(KspError::NotSupported("key is not finalized")),
             KeyObj::Template(_) => Err(KspError::NotSupported("key template has no key material")),
         }
     }
 
     fn label(&self) -> String {
         match &self.obj {
-            KeyObj::Real(k) => format!("{:?}", diag::sanitize(&k.name)),
+            KeyObj::Real(k) | KeyObj::Adopted(k, _) => format!("{:?}", diag::sanitize(&k.name)),
             KeyObj::Template(t) => format!(
                 "<template {}>",
                 t.lock().map(|t| t.algorithm).unwrap_or("?")
             ),
         }
     }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 static PROVIDERS: HandleTable<Provider> = HandleTable::new();
@@ -367,10 +377,8 @@ unsafe extern "system" fn get_key_property(
         });
         let data = match &entry.obj {
             KeyObj::Real(k) => k.property(&prop, hprov)?,
-            KeyObj::Template(t) => t
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .property(&prop)?,
+            KeyObj::Adopted(k, a) => lock(a).property(k, &prop, hprov)?,
+            KeyObj::Template(t) => lock(t).property(&prop)?,
         };
         // SAFETY: pointer contract is ncrypt's.
         unsafe { write_out(&data, pb, cb, pcb) }
@@ -748,38 +756,53 @@ fn verify_local(
 }
 
 // ---------------------------------------------------------------------------------------
-// Key creation: only capability-probing templates. Keys themselves are created in Key Vault.
+// Key creation. Keys are only ever created in Key Vault. CreatePersistedKey gives either a
+// capability-probing template (no name) or, for a name listed in config.json, a handle bound
+// to that pre-provisioned key (adoption, used by AD CS to renew a CA with a new key).
 // ---------------------------------------------------------------------------------------
 
 /// `what` names the operation; `name` (caller-chosen) is only logged with audit on.
 fn refuse_creation(what: &str, name: Option<&str>) -> KspError {
+    let audit_name = name.filter(|_| diag::audit_enabled()).map(diag::sanitize);
+    let add = match &audit_name {
+        Some(n) => format!("add '{n}' to config.json"),
+        None => "add the requested name to config.json (turn on diagnostics.audit to log it)"
+            .to_string(),
+    };
     let mut ev = Event::new(
         id::KEY_CREATION_REFUSED,
         "KeyCreationRefused",
         Level::Warning,
         format!(
             "{what} was refused: this provider only uses keys that already exist in Azure Key \
-             Vault. Create the key in Key Vault, add it to config.json, and select it as an \
-             existing key (for AD CS: -KeyContainerName)."
+             Vault. Create the key in Key Vault and {add} with its key id (under new_keys for a \
+             key a caller creates), then restart the service (for AD CS setup: select it as an \
+             existing key, -KeyContainerName; for a \
+             CA renewal with a new key the name is the CA name followed by the number of CA \
+             certificates so far (certutil -cainfo certcount), e.g. 'SECOTRON Root CA R1(1)')."
         ),
     );
-    if let Some(n) = name.filter(|_| diag::audit_enabled()) {
-        ev = ev.prop("requestedName", diag::sanitize(n));
+    if let Some(n) = audit_name {
+        ev = ev.prop("requestedName", n);
     }
     diag::emit(ev);
     KspError::NotSupported("key creation")
 }
+
+/// Flags `NCryptCreatePersistedKey` may pass. NCRYPT_OVERWRITE_KEY_FLAG is accepted and has no
+/// effect: an adopted key is never generated or replaced, so there is nothing to overwrite.
+const CREATE_FLAGS: u32 = NCRYPT_SILENT_FLAG | NCRYPT_MACHINE_KEY_FLAG | NCRYPT_OVERWRITE_KEY_FLAG;
 
 unsafe extern "system" fn create_persisted_key(
     hprov: NCRYPT_PROV_HANDLE,
     phkey: *mut NCRYPT_KEY_HANDLE,
     alg: PCWSTR,
     name: PCWSTR,
-    _key_spec: u32,
-    _flags: u32,
+    key_spec: u32,
+    flags: u32,
 ) -> i32 {
     run("CreatePersistedKey", || {
-        PROVIDERS.get(hprov)?;
+        let provider = PROVIDERS.get(hprov)?;
         if phkey.is_null() {
             return Err(KspError::InvalidParameter("phKey"));
         }
@@ -788,22 +811,35 @@ unsafe extern "system" fn create_persisted_key(
         let name = unsafe { from_pcwstr(name) };
         diag::detail(|| {
             format!(
-                "alg={:?} name={:?}",
+                "alg={:?} name={:?} legacyKeySpec={key_spec} flags=0x{flags:X}",
                 diag::sanitize(&alg),
                 name.as_deref().map(diag::sanitize)
             )
         });
-        // A named key would have to be persisted: that only happens in Key Vault.
-        if let Some(n) = name {
-            return Err(refuse_creation(
-                &format!("Creating a named {} key", diag::sanitize(&alg)),
-                Some(&n),
-            ));
+        if flags & !CREATE_FLAGS != 0 {
+            return Err(KspError::BadFlags);
         }
-        let template = Template::new(&alg)?;
+        let obj = match name {
+            // No name: a template that only answers capability questions.
+            None => KeyObj::Template(Mutex::new(Template::new(&alg)?)),
+            // A configured name (keys or new_keys): bind to that Key Vault key. Same caller
+            // check as OpenKey.
+            Some(n) if provider.creation(&n) != Creation::NotConfigured => {
+                let adoption = Adoption::new(&alg)?;
+                let key = provider.key_for_creation(&n)?;
+                KeyObj::Adopted(key, Mutex::new(adoption))
+            }
+            // Any other name would have to be generated and persisted: only in Key Vault.
+            Some(n) => {
+                return Err(refuse_creation(
+                    &format!("Creating a named {} key", diag::sanitize(&alg)),
+                    Some(&n),
+                ))
+            }
+        };
         let h = KEYS.insert(KeyEntry {
             provider: hprov,
-            obj: KeyObj::Template(Mutex::new(template)),
+            obj,
         });
         // SAFETY: checked non-null above.
         unsafe { *phkey = h };
@@ -836,12 +872,16 @@ unsafe extern "system" fn set_key_property(
             unsafe { std::slice::from_raw_parts(pb, cb as usize) }
         };
         match &entry.obj {
-            KeyObj::Template(t) => t
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .set_property(&prop, value),
+            KeyObj::Template(t) => lock(t).set_property(&prop, value),
+            KeyObj::Adopted(_, a) => lock(a).set_property(&prop, value),
             // Real keys are configured in Key Vault; only per-call UI hints are accepted.
-            KeyObj::Real(_) if prop == "Use Context" || prop == "HWND Handle" => Ok(()),
+            // A Windows security descriptor has nothing to protect here (access is Azure RBAC
+            // plus the caller check); AD CS sets one on its CA keys and must not fail on it.
+            KeyObj::Real(_)
+                if prop == "Use Context" || prop == "HWND Handle" || prop == "Security Descr" =>
+            {
+                Ok(())
+            }
             KeyObj::Real(_) => Err(KspError::NotSupported(
                 "key properties are set in Key Vault",
             )),
@@ -856,9 +896,79 @@ unsafe extern "system" fn finalize_key(
 ) -> i32 {
     run("FinalizeKey", || {
         let entry = key_entry(hprov, hkey)?;
-        diag::detail(|| format!("key={}", entry.label()));
-        Err(refuse_creation("Finalizing a new key", None))
+        diag::detail(|| format!("key={} flags=0x{_flags:X}", entry.label()));
+        match &entry.obj {
+            KeyObj::Adopted(key, a) => finalize_adopted(&*PROVIDERS.get(hprov)?, key, &mut lock(a)),
+            KeyObj::Real(_) => Err(KspError::InvalidParameter("key is already finalized")),
+            KeyObj::Template(_) => Err(refuse_creation("Finalizing a new key", None)),
+        }
     })
+}
+
+fn finalize_adopted(
+    provider: &Provider,
+    key: &Key,
+    adoption: &mut Adoption,
+) -> Result<(), KspError> {
+    if adoption.finalized() {
+        return Err(KspError::InvalidParameter("key is already finalized"));
+    }
+    let with_name = |mut ev: Event| {
+        if diag::audit_enabled() {
+            ev = ev.prop("key", diag::sanitize(&key.name));
+        }
+        ev
+    };
+    match adoption.finalize(key) {
+        Ok(()) => {
+            // A new_keys entry exists from now on, for every process (the CA service too).
+            if let Err(e) = provider.record_creation(key) {
+                adoption.unfinalize();
+                diag::emit(Event::new(
+                    id::INTERNAL_ERROR,
+                    "KeyCreationNotRecorded",
+                    Level::Error,
+                    format!(
+                        "A new key was bound to its Key Vault key but could not be recorded \
+                         ({e}); the key was not created. Run the operation elevated."
+                    ),
+                ));
+                return Err(e);
+            }
+            diag::emit(with_name(
+                Event::new(
+                    id::KEY_ADOPTED,
+                    "KeyAdopted",
+                    Level::Info,
+                    format!(
+                        "A new key was requested under a name listed in config.json; it was \
+                         bound to that existing {} {}-bit Key Vault key (nothing was generated).",
+                        key.algorithm(),
+                        key.bits()
+                    ),
+                )
+                .prop("process", diag::sanitize(&crate::provider::process_name())),
+            ));
+            Ok(())
+        }
+        Err(m) => {
+            diag::emit(with_name(Event::new(
+                id::KEY_CREATION_REFUSED,
+                "KeyAdoptionRefused",
+                Level::Warning,
+                format!(
+                    "A new key was requested under a name listed in config.json, but the request \
+                     ({}) does not match the Key Vault key configured under that name ({}). \
+                     Create a Key Vault key with the requested algorithm and size and point \
+                     config.json at it, or request the size of the existing key.",
+                    m.requested, m.actual
+                ),
+            )));
+            Err(KspError::InvalidParameter(
+                "requested algorithm or length differs from the Key Vault key",
+            ))
+        }
+    }
 }
 
 unsafe extern "system" fn delete_key(
@@ -869,11 +979,13 @@ unsafe extern "system" fn delete_key(
     run("DeleteKey", || {
         let entry = key_entry(hprov, hkey)?;
         diag::detail(|| format!("key={}", entry.label()));
-        match entry.obj {
-            // Deleting a template just discards it (like freeing it).
+        match &entry.obj {
+            // Deleting a template, or a create that was never finalized (a caller cleaning up
+            // after a failure), just discards the handle. Key Vault is never touched.
             KeyObj::Template(_) => KEYS.remove(hkey),
+            KeyObj::Adopted(_, a) if !lock(a).finalized() => KEYS.remove(hkey),
             // Never delete anything in Key Vault from here.
-            KeyObj::Real(_) => Err(KspError::NotSupported(
+            KeyObj::Real(_) | KeyObj::Adopted(..) => Err(KspError::NotSupported(
                 "keys are deleted in Key Vault, not through CNG",
             )),
         }
@@ -994,17 +1106,19 @@ mod tests {
     }
 
     fn env() -> Env<'static> {
+        env_with(r#"{"keys":{"RsaCA":"https://v/keys/rsa/1","EcCA":"https://v/keys/ec/1"}}"#)
+    }
+
+    fn env_with(config: &str) -> Env<'static> {
         let guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let backend = Arc::new(
             FakeBackend::default()
                 .with_key("https://v/keys/rsa/1", RSA)
+                .with_key("https://v/keys/rsa-k1/1", RSA)
                 .with_key("https://v/keys/ec/1", P256)
                 .cached(),
         );
-        let config = Config::parse(
-            r#"{"keys":{"RsaCA":"https://v/keys/rsa/1","EcCA":"https://v/keys/ec/1"}}"#,
-        )
-        .unwrap();
+        let config = Config::parse(config).unwrap();
         runtime::set_override(Some((backend.clone(), config)));
         let mut p: *const NCRYPT_KEY_STORAGE_FUNCTION_TABLE = std::ptr::null();
         assert_eq!(
@@ -1531,5 +1645,279 @@ mod tests {
             },
             NTE_NOT_SUPPORTED
         );
+    }
+
+    /// CreatePersistedKey through the table: (status, handle).
+    fn create(e: &Env, hp: usize, alg: &str, name: Option<&str>, flags: u32) -> (i32, usize) {
+        let alg = to_wide(alg);
+        let name = name.map(to_wide);
+        let mut hk = 0;
+        let s = unsafe {
+            (e.t.CreatePersistedKey.unwrap())(
+                hp,
+                &mut hk,
+                alg.as_ptr(),
+                name.as_ref().map_or(std::ptr::null(), |n| n.as_ptr()),
+                0,
+                flags,
+            )
+        };
+        (s, hk)
+    }
+
+    fn set_u32(e: &Env, hp: usize, hk: usize, prop: &str, v: u32) -> i32 {
+        let prop = to_wide(prop);
+        let v = v.to_le_bytes();
+        unsafe { (e.t.SetKeyProperty.unwrap())(hp, hk, prop.as_ptr(), v.as_ptr(), 4, 0) }
+    }
+
+    fn get_u32(e: &Env, hp: usize, hk: usize, prop: &str) -> (i32, u32) {
+        let prop = to_wide(prop);
+        let mut buf = [0u8; 4];
+        let mut n = 0u32;
+        let s = unsafe {
+            (e.t.GetKeyProperty.unwrap())(hp, hk, prop.as_ptr(), buf.as_mut_ptr(), 4, &mut n, 0)
+        };
+        (s, u32::from_le_bytes(buf))
+    }
+
+    fn sign_rsa(e: &Env, hp: usize, hk: usize) -> i32 {
+        let digest = [9u8; 32];
+        let (_w, pad) = pkcs1("SHA256");
+        let mut sig = vec![0u8; 256];
+        let mut n = 0u32;
+        unsafe {
+            (e.t.SignHash.unwrap())(
+                hp,
+                hk,
+                &pad as *const _ as *const c_void,
+                digest.as_ptr(),
+                32,
+                sig.as_mut_ptr(),
+                256,
+                &mut n,
+                BCRYPT_PAD_PKCS1,
+            )
+        }
+    }
+
+    const MACHINE_OVERWRITE: u32 = NCRYPT_MACHINE_KEY_FLAG | NCRYPT_OVERWRITE_KEY_FLAG;
+
+    #[test]
+    fn creating_a_configured_name_adopts_the_key_vault_key() {
+        let e = env();
+        let (hp, _) = open(&e, "EcCA");
+        let sink = Arc::new(crate::diag::testing::Collect::default());
+        let (s, hk) = diag::with_local_sinks(vec![sink.clone()], || {
+            // What AD CS does to renew "RsaCA" with a new key, with the name it would use.
+            let (s, hk) = create(&e, hp, "RSA", Some("RsaCA"), MACHINE_OVERWRITE);
+            assert_eq!(s, 0);
+            // Not usable before it is finalized: no signature, no public key.
+            assert_eq!(sign_rsa(&e, hp, hk), NTE_NOT_SUPPORTED);
+            let ty = to_wide("RSAPUBLICBLOB");
+            let mut n = 0u32;
+            let x = unsafe {
+                (e.t.ExportKey.unwrap())(
+                    hp,
+                    hk,
+                    0,
+                    ty.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    0,
+                    &mut n,
+                    0,
+                )
+            };
+            assert_eq!(x, NTE_NOT_SUPPORTED);
+            // The settings AD CS makes before finalizing are accepted.
+            assert_eq!(set_u32(&e, hp, hk, "Length", 2048), 0);
+            assert_eq!(set_u32(&e, hp, hk, "Export Policy", 0), 0);
+            assert_eq!(set_u32(&e, hp, hk, "Key Usage", 0x00FF_FFFF), 0);
+            assert_eq!(set_u32(&e, hp, hk, "Security Descr", 0), 0);
+            assert_eq!(get_u32(&e, hp, hk, "Length"), (0, 2048));
+            let f = unsafe { (e.t.FinalizeKey.unwrap())(hp, hk, 0) };
+            (f, hk)
+        });
+        assert_eq!(s, 0);
+        assert!(
+            e.backend.calls.lock().unwrap().is_empty(),
+            "nothing signed yet"
+        );
+        // Now it signs with the configured Key Vault key.
+        assert_eq!(sign_rsa(&e, hp, hk), 0);
+        assert_eq!(e.backend.calls.lock().unwrap()[0].0, "https://v/keys/rsa/1");
+        let ev = sink.events();
+        assert!(
+            ev.iter()
+                .any(|x| x.id == id::KEY_ADOPTED && x.level == Level::Info),
+            "{ev:?}"
+        );
+        assert!(
+            !ev.iter().any(|x| x.text().contains("RsaCA")),
+            "no name without audit"
+        );
+        unsafe {
+            // Finalized once only; afterwards it is an ordinary key: no deletion, no settings.
+            assert_eq!((e.t.FinalizeKey.unwrap())(hp, hk, 0), NTE_INVALID_PARAMETER);
+            assert_eq!((e.t.DeleteKey.unwrap())(hp, hk, 0), NTE_NOT_SUPPORTED);
+            assert_eq!(set_u32(&e, hp, hk, "Length", 2048), NTE_NOT_SUPPORTED);
+            assert_eq!(set_u32(&e, hp, hk, "Use Context", 0), 0);
+            // AD CS sets the CA key's security descriptor after finalizing it.
+            assert_eq!(set_u32(&e, hp, hk, "Security Descr", 0), 0);
+            assert_eq!((e.t.FreeKey.unwrap())(hp, hk), 0);
+        }
+    }
+
+    #[test]
+    fn adoption_is_idempotent_and_ignores_the_overwrite_flag() {
+        let e = env();
+        let (hp, _) = open(&e, "RsaCA");
+        for flags in [
+            0,
+            NCRYPT_MACHINE_KEY_FLAG,
+            MACHINE_OVERWRITE | NCRYPT_SILENT_FLAG,
+        ] {
+            let (s, hk) = create(&e, hp, "ECDSA_P256", Some("EcCA"), flags);
+            assert_eq!(s, 0, "flags 0x{flags:X}");
+            assert_eq!(unsafe { (e.t.FinalizeKey.unwrap())(hp, hk, 0) }, 0);
+        }
+        // The generic ECDSA id (curve chosen by property) matches any EC key.
+        let (s, hk) = create(&e, hp, "ECDSA", Some("EcCA"), 0);
+        assert_eq!(s, 0);
+        assert_eq!(unsafe { (e.t.FinalizeKey.unwrap())(hp, hk, 0) }, 0);
+        // Flags CreatePersistedKey does not define are refused, named or not.
+        assert_eq!(create(&e, hp, "RSA", Some("RsaCA"), 0x1).0, NTE_BAD_FLAGS);
+        assert_eq!(create(&e, hp, "RSA", None, 0x1).0, NTE_BAD_FLAGS);
+        // An algorithm the provider cannot sign with is refused before Key Vault is asked.
+        assert_eq!(create(&e, hp, "AES", Some("RsaCA"), 0).0, NTE_NOT_SUPPORTED);
+    }
+
+    #[test]
+    fn adoption_refuses_a_request_that_differs_from_the_key() {
+        let e = env();
+        let (hp, _) = open(&e, "RsaCA");
+        let sink = Arc::new(crate::diag::testing::Collect::default());
+        diag::with_local_sinks(vec![sink.clone()], || unsafe {
+            // Wrong size.
+            let (s, hk) = create(&e, hp, "RSA", Some("RsaCA"), 0);
+            assert_eq!(s, 0);
+            assert_eq!(set_u32(&e, hp, hk, "Length", 4096), 0);
+            assert_eq!(get_u32(&e, hp, hk, "Length"), (0, 4096));
+            assert_eq!((e.t.FinalizeKey.unwrap())(hp, hk, 0), NTE_INVALID_PARAMETER);
+            assert_eq!(sign_rsa(&e, hp, hk), NTE_NOT_SUPPORTED);
+            // A caller cleaning up after the failure: the handle goes, Key Vault is untouched.
+            assert_eq!((e.t.DeleteKey.unwrap())(hp, hk, 0), 0);
+            assert_eq!((e.t.FreeKey.unwrap())(hp, hk), NTE_INVALID_HANDLE);
+            // Wrong algorithm or curve.
+            for alg in ["RSA", "ECDSA_P384"] {
+                let (s, hk) = create(&e, hp, alg, Some("EcCA"), 0);
+                assert_eq!(s, 0);
+                assert_eq!(
+                    (e.t.FinalizeKey.unwrap())(hp, hk, 0),
+                    NTE_INVALID_PARAMETER,
+                    "{alg}"
+                );
+            }
+            // Exportable keys are never offered.
+            let (_, hk) = create(&e, hp, "RSA", Some("RsaCA"), 0);
+            assert_eq!(set_u32(&e, hp, hk, "Export Policy", 1), NTE_NOT_SUPPORTED);
+            assert_eq!(set_u32(&e, hp, hk, "Bogus", 1), NTE_NOT_SUPPORTED);
+        });
+        let refused: Vec<_> = sink
+            .events()
+            .into_iter()
+            .filter(|x| x.id == id::KEY_CREATION_REFUSED)
+            .collect();
+        assert_eq!(refused.len(), 3);
+        assert!(
+            refused[0].message.contains("RSA 4096 bits")
+                && refused[0].message.contains("RSA 2048 bits"),
+            "{}",
+            refused[0].message
+        );
+        assert!(refused[1].message.contains("ECDSA_P256 256 bits"));
+        assert!(e.backend.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn adoption_applies_the_caller_check() {
+        let e = env();
+        let (hp, _) = open(&e, "RsaCA");
+        let (s, hk) = crate::access::testing::as_caller(&["S-1-5-21-5-5-5-1001"], || {
+            create(&e, hp, "RSA", Some("RsaCA"), 0)
+        });
+        assert_eq!(s, windows_sys::Win32::Foundation::NTE_PERM);
+        assert_eq!(hk, 0);
+        // Templates stay available to everyone (certificate enrollment probes with them).
+        let (s, _) = crate::access::testing::as_caller(&["S-1-5-21-5-5-5-1001"], || {
+            create(&e, hp, "RSA", None, 0)
+        });
+        assert_eq!(s, 0);
+    }
+
+    #[test]
+    fn refused_creation_names_the_key_with_audit_on() {
+        let e = env();
+        let (hp, _) = open(&e, "RsaCA");
+        let sink = Arc::new(crate::diag::testing::Collect::default());
+        let s = diag::with_local_sinks(vec![sink.clone()], || {
+            diag::set_audit(true);
+            let s = create(&e, hp, "RSA", Some("RsaCA(1)"), MACHINE_OVERWRITE).0;
+            diag::set_audit(false);
+            s
+        });
+        assert_eq!(s, NTE_NOT_SUPPORTED);
+        let ev = sink.events();
+        let ev = ev
+            .iter()
+            .find(|x| x.id == id::KEY_CREATION_REFUSED)
+            .unwrap();
+        assert!(
+            ev.message.contains("add 'RsaCA(1)' to config.json"),
+            "{}",
+            ev.message
+        );
+    }
+
+    #[test]
+    fn a_new_key_appears_once_created_as_ad_cs_renews_with_a_new_key() {
+        // Names unique to this test: the record of created keys is process-wide.
+        let e = env_with(
+            r#"{"keys":{"Renew CA":"https://v/keys/rsa/1"},
+                "new_keys":{"Renew CA(1)":"https://v/keys/rsa-k1/1","Renew CA(2)":"https://v/keys/rsa-k1/1"}}"#,
+        );
+        let name = to_wide(PROVIDER_NAME);
+        let open_new = |key: &str| {
+            let (mut hp, mut hk) = (0, 0);
+            let k = to_wide(key);
+            unsafe {
+                assert_eq!((e.t.OpenProvider.unwrap())(&mut hp, name.as_ptr(), 0), 0);
+                (e.t.OpenKey.unwrap())(hp, &mut hk, k.as_ptr(), 0, 0x60)
+            }
+        };
+        let (hp, _) = open(&e, "Renew CA");
+        // 1. AD CS checks that the new key does not exist yet.
+        assert_eq!(open_new("Renew CA(1)"), NTE_BAD_KEYSET);
+        // 2. It creates it, sets the length, finalizes.
+        let (s, hk) = create(&e, hp, "RSA", Some("Renew CA(1)"), NCRYPT_MACHINE_KEY_FLAG);
+        assert_eq!(s, 0);
+        assert_eq!(set_u32(&e, hp, hk, "Length", 2048), 0);
+        assert_eq!(unsafe { (e.t.FinalizeKey.unwrap())(hp, hk, 0) }, 0);
+        assert_eq!(sign_rsa(&e, hp, hk), 0);
+        assert_eq!(
+            e.backend.calls.lock().unwrap()[0].0,
+            "https://v/keys/rsa-k1/1"
+        );
+        // 3. From now on every process (the CA service) opens it.
+        assert_eq!(open_new("Renew CA(1)"), 0);
+        // A request that does not match the key creates nothing.
+        let (s, hk) = create(&e, hp, "ECDSA_P256", Some("Renew CA(2)"), 0);
+        assert_eq!(s, 0);
+        assert_eq!(
+            unsafe { (e.t.FinalizeKey.unwrap())(hp, hk, 0) },
+            NTE_INVALID_PARAMETER
+        );
+        assert_eq!(open_new("Renew CA(2)"), NTE_BAD_KEYSET);
     }
 }

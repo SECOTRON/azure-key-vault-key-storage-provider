@@ -3,6 +3,7 @@
 use crate::access;
 use crate::backend::{HashAlg, SigScheme, SignBackend};
 use crate::config::Config;
+use crate::created::{self, CreatedKeys};
 use crate::der::{self, Curve, PublicKey};
 use crate::diag::{self, Event, Level};
 use crate::error::KspError;
@@ -34,6 +35,8 @@ pub const PROP_KEY_TYPE: &str = "Key Type";
 pub const PROP_LENGTHS: &str = "Lengths";
 pub const PROP_USE_CONTEXT: &str = "Use Context";
 pub const PROP_WINDOW_HANDLE: &str = "HWND Handle";
+/// NCRYPT_SECURITY_DESCR_PROPERTY: accepted and ignored (see the security model).
+pub const PROP_SECURITY_DESCR: &str = "Security Descr";
 
 /// Longest key name accepted (characters). Certificate enrollment and AD CS setup refuse a
 /// provider that does not report this.
@@ -61,35 +64,90 @@ pub fn process_name() -> String {
 pub struct Provider {
     backend: Arc<dyn SignBackend>,
     config: Config,
+    created: Arc<dyn CreatedKeys>,
+}
+
+/// What `CreatePersistedKey` may do with a name.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Creation {
+    /// Listed under `keys`: an existing key; creating it again binds to it (idempotent).
+    Existing,
+    /// Listed under `new_keys`: invisible until created; creating it records the binding.
+    New,
+    /// Not in config.json: refused.
+    NotConfigured,
 }
 
 impl Provider {
     pub fn new(backend: Arc<dyn SignBackend>, config: Config) -> Self {
-        Self { backend, config }
+        Self::with_created(backend, config, created::store())
+    }
+
+    pub fn with_created(
+        backend: Arc<dyn SignBackend>,
+        config: Config,
+        created: Arc<dyn CreatedKeys>,
+    ) -> Self {
+        Self {
+            backend,
+            config,
+            created,
+        }
+    }
+
+    /// The URI a name opens: a `keys` entry, or a `new_keys` entry once a caller created it
+    /// (bound to the same URI that config.json still lists).
+    fn resolve(&self, name: &str) -> Option<&str> {
+        self.config.key_uri(name).or_else(|| {
+            let uri = self.config.new_key_uri(name)?;
+            (self.created.uri(name).as_deref() == Some(uri)).then_some(uri)
+        })
+    }
+
+    /// Refuses callers outside the policy (event 207).
+    fn check_caller(&self, name: &str) -> Result<(), KspError> {
+        let Err(refused) = access::check_caller(&self.config.allowed_callers) else {
+            return Ok(());
+        };
+        let process = process_name();
+        let mut ev = Event::new(
+            diag::id::CALLER_NOT_ALLOWED,
+            "CallerNotAllowed",
+            Level::Warning,
+            "A process tried to open a key but its identity is not allowed to use this \
+             provider's keys. Allowed: LocalSystem, elevated members of Administrators, and \
+             the SIDs in allowed_callers in config.json.",
+        )
+        .prop("callerSid", diag::sanitize(&refused.user))
+        .prop("process", diag::sanitize(&process));
+        if diag::audit_enabled() {
+            ev = ev.prop("requestedName", diag::sanitize(name));
+        }
+        diag::emit(ev);
+        Err(KspError::AccessDenied)
+    }
+
+    fn fetch(&self, name: &str, uri: &str) -> Result<Key, KspError> {
+        let spki = self.backend.public_key_spki(uri)?;
+        let public = der::parse_spki(&spki)?;
+        Ok(Key {
+            backend: Arc::clone(&self.backend),
+            name: name.to_string(),
+            uri: uri.to_string(),
+            public,
+        })
     }
 
     /// Checks that the caller may use keys, resolves a CNG key name through the config and
     /// fetches its public key.
     pub fn open_key(&self, name: &str) -> Result<Key, KspError> {
-        if let Err(refused) = access::check_caller(&self.config.allowed_callers) {
-            let process = process_name();
-            let mut ev = Event::new(
-                diag::id::CALLER_NOT_ALLOWED,
-                "CallerNotAllowed",
-                Level::Warning,
-                "A process tried to open a key but its identity is not allowed to use this \
-                 provider's keys. Allowed: LocalSystem, elevated members of Administrators, and \
-                 the SIDs in allowed_callers in config.json.",
-            )
-            .prop("callerSid", diag::sanitize(&refused.user))
-            .prop("process", diag::sanitize(&process));
-            if diag::audit_enabled() {
-                ev = ev.prop("requestedName", diag::sanitize(name));
+        self.check_caller(name)?;
+        let Some(uri) = self.resolve(name) else {
+            // A new key that was not created yet does not exist: that is what its creator
+            // (AD CS) checks before creating it, so it is no configuration problem.
+            if self.config.new_key_uri(name).is_some() {
+                return Err(KspError::BadKeyset(name.to_string()));
             }
-            diag::emit(ev);
-            return Err(KspError::AccessDenied);
-        }
-        let Some(uri) = self.config.key_uri(name) else {
             // Usually a typo in the application or in config.json; the name itself only with
             // audit on, since callers choose it.
             let mut ev = Event::new(
@@ -106,29 +164,60 @@ impl Provider {
             diag::emit(ev);
             return Err(KspError::BadKeyset(name.to_string()));
         };
-        let uri = uri.to_string();
-        let spki = self.backend.public_key_spki(&uri)?;
-        let public = der::parse_spki(&spki)?;
-        Ok(Key {
-            backend: Arc::clone(&self.backend),
-            name: name.to_string(),
-            uri,
-            public,
-        })
+        self.fetch(name, uri)
     }
 
-    /// Configured key names, sorted for stable enumeration.
+    /// Whether `CreatePersistedKey` may bind `name`, and how.
+    pub fn creation(&self, name: &str) -> Creation {
+        if self.config.key_uri(name).is_some() {
+            Creation::Existing
+        } else if self.config.new_key_uri(name).is_some() {
+            Creation::New
+        } else {
+            Creation::NotConfigured
+        }
+    }
+
+    /// The configured key a creation request binds to: same caller check as `open_key`,
+    /// and a `new_keys` entry is found whether or not it was created before.
+    pub fn key_for_creation(&self, name: &str) -> Result<Key, KspError> {
+        self.check_caller(name)?;
+        let uri = self
+            .config
+            .key_uri(name)
+            .or_else(|| self.config.new_key_uri(name))
+            .ok_or_else(|| KspError::BadKeyset(name.to_string()))?;
+        self.fetch(name, uri)
+    }
+
+    /// Makes a created `new_keys` entry visible to every process from now on.
+    pub fn record_creation(&self, key: &Key) -> Result<(), KspError> {
+        if self.creation(&key.name) != Creation::New {
+            return Ok(());
+        }
+        self.created
+            .record(&key.name, &key.uri)
+            .map_err(KspError::Internal)
+    }
+
+    /// Key names that exist (`keys`, and `new_keys` that were created), sorted for stable
+    /// enumeration.
     pub fn key_names(&self) -> Vec<String> {
-        let mut v: Vec<String> = self.config.keys.keys().cloned().collect();
+        let mut v: Vec<String> = self
+            .config
+            .keys
+            .keys()
+            .chain(self.config.new_keys.keys())
+            .filter(|n| self.resolve(n).is_some())
+            .cloned()
+            .collect();
         v.sort();
         v
     }
 
     /// A configured key's algorithm id if its public key is already cached; no network.
     pub fn cached_algorithm(&self, name: &str) -> Option<&'static str> {
-        let spki = self
-            .backend
-            .cached_public_key_spki(self.config.key_uri(name)?)?;
+        let spki = self.backend.cached_public_key_spki(self.resolve(name)?)?;
         Some(algorithm_of(&der::parse_spki(&spki).ok()?))
     }
 
@@ -435,6 +524,114 @@ impl Template {
     }
 }
 
+/// What a caller asked for when it created a key under a configured name.
+///
+/// `NCryptCreatePersistedKey` with a name that is listed in `config.json` does not generate
+/// anything: the handle is bound to that pre-provisioned Key Vault key ("adoption"). This is
+/// what AD CS needs to renew a CA certificate with a new key: it creates `<CA name>(1)`, sets
+/// the length, finalizes, then signs. `finalize` only succeeds when the caller's request
+/// matches the key that is already in Key Vault, so nobody ends up with a CA whose key is not
+/// what they asked for.
+pub struct Adoption {
+    /// The algorithm id passed to `NCryptCreatePersistedKey`.
+    requested_algorithm: String,
+    /// `NCRYPT_LENGTH_PROPERTY`, if the caller set it.
+    length: Option<u32>,
+    finalized: bool,
+}
+
+/// Why an adoption request does not match the configured key.
+#[derive(Debug, PartialEq, Eq)]
+pub struct AdoptionMismatch {
+    pub requested: String,
+    pub actual: String,
+}
+
+impl Adoption {
+    /// `algorithm` must be one this provider signs with (or the generic `ECDSA`).
+    pub fn new(algorithm: &str) -> Result<Self, KspError> {
+        if !ALGORITHMS.contains(&algorithm) && algorithm != "ECDSA" {
+            return Err(KspError::NotSupported("algorithm"));
+        }
+        Ok(Self {
+            requested_algorithm: algorithm.to_string(),
+            length: None,
+            finalized: false,
+        })
+    }
+
+    pub fn finalized(&self) -> bool {
+        self.finalized
+    }
+
+    /// Properties of a key that is not finalized yet: those of the Key Vault key, except the
+    /// length a caller set (CNG reports a pending key's settings back to its creator).
+    pub fn property(&self, key: &Key, name: &str, hprov: usize) -> Result<Vec<u8>, KspError> {
+        match (name, self.length) {
+            (PROP_LENGTH, Some(bits)) if !self.finalized => Ok(u32_bytes(bits)),
+            _ => key.property(name, hprov),
+        }
+    }
+
+    /// Settings a caller makes between create and finalize. Nothing is written to Key Vault;
+    /// the values are checked against the key at `finalize`.
+    pub fn set_property(&mut self, name: &str, value: &[u8]) -> Result<(), KspError> {
+        if self.finalized {
+            // Like an opened key: only per-call UI hints.
+            return match name {
+                PROP_USE_CONTEXT | PROP_WINDOW_HANDLE | PROP_SECURITY_DESCR => Ok(()),
+                _ => Err(KspError::NotSupported(
+                    "key properties are set in Key Vault",
+                )),
+            };
+        }
+        let as_u32 = || -> Result<u32, KspError> {
+            value
+                .get(..4)
+                .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+                .ok_or(KspError::InvalidParameter("property value too short"))
+        };
+        match name {
+            PROP_LENGTH => {
+                self.length = Some(as_u32()?);
+                Ok(())
+            }
+            // Key Vault keys are never exportable.
+            PROP_EXPORT_POLICY if as_u32()? == 0 => Ok(()),
+            PROP_EXPORT_POLICY => Err(KspError::NotSupported("exportable keys")),
+            // Usage is fixed in Key Vault (sign); access control is Azure RBAC plus the
+            // provider's caller check, so a Windows security descriptor has nothing to protect.
+            PROP_KEY_USAGE | PROP_USE_CONTEXT | PROP_WINDOW_HANDLE | PROP_SECURITY_DESCR => Ok(()),
+            _ => Err(KspError::NotSupported("unknown key property")),
+        }
+    }
+
+    /// Checks the request against the Key Vault key and, if it matches, makes the handle
+    /// usable. Idempotent: the key already exists, so nothing is generated or overwritten.
+    pub fn finalize(&mut self, key: &Key) -> Result<(), AdoptionMismatch> {
+        let alg_ok = self.requested_algorithm == key.algorithm()
+            || (self.requested_algorithm == "ECDSA" && key.algorithm_group() == "ECDSA");
+        let len_ok = self.length.is_none_or(|bits| bits == key.bits());
+        if !(alg_ok && len_ok) {
+            let describe = |alg: &str, bits: Option<u32>| match bits {
+                Some(b) => format!("{alg} {b} bits"),
+                None => alg.to_string(),
+            };
+            return Err(AdoptionMismatch {
+                requested: describe(&self.requested_algorithm, self.length),
+                actual: describe(key.algorithm(), Some(key.bits())),
+            });
+        }
+        self.finalized = true;
+        Ok(())
+    }
+
+    /// Undoes `finalize` when the creation could not be completed.
+    pub fn unfinalize(&mut self) {
+        self.finalized = false;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -492,6 +689,7 @@ mod tests {
             wstr(c::NCRYPT_SECURITY_DESCR_SUPPORT_PROPERTY)
         );
         assert_eq!(PROP_KEY_TYPE, wstr(c::NCRYPT_KEY_TYPE_PROPERTY));
+        assert_eq!(PROP_SECURITY_DESCR, wstr(c::NCRYPT_SECURITY_DESCR_PROPERTY));
         assert_eq!(BLOB_RSA_PUBLIC, wstr(c::BCRYPT_RSAPUBLIC_BLOB));
         assert_eq!(BLOB_ECC_PUBLIC, wstr(c::BCRYPT_ECCPUBLIC_BLOB));
         assert_eq!(ALGORITHMS[0], wstr(c::BCRYPT_RSA_ALGORITHM));
@@ -789,6 +987,60 @@ mod tests {
             config,
         );
         assert_eq!(cached.cached_algorithm("EcCA"), Some("ECDSA_P256"));
+    }
+
+    #[test]
+    fn new_keys_stay_hidden_until_created() {
+        use crate::created::Memory;
+        use crate::diag::testing::Collect;
+        let backend = Arc::new(
+            FakeBackend::default()
+                .with_key("https://v/keys/rsa/1", RSA)
+                .with_key("https://v/keys/rsa-k1/1", RSA),
+        );
+        let config = Config::parse(
+            r#"{"keys":{"CA":"https://v/keys/rsa/1"},"new_keys":{"CA(1)":"https://v/keys/rsa-k1/1"}}"#,
+        )
+        .unwrap();
+        let created = Arc::new(Memory::default());
+        let p = Provider::with_created(backend.clone(), config, created.clone());
+        let sink = Arc::new(Collect::default());
+        let r = diag::with_local_sinks(vec![sink.clone()], || p.open_key("CA(1)"));
+        // Not there yet (what AD CS checks before creating it), and no "not configured" noise.
+        assert!(matches!(r, Err(KspError::BadKeyset(_))));
+        assert!(sink.events().is_empty(), "{:?}", sink.events());
+        assert_eq!(p.key_names(), ["CA"]);
+        assert_eq!(p.creation("CA"), Creation::Existing);
+        assert_eq!(p.creation("CA(1)"), Creation::New);
+        assert_eq!(p.creation("CA(2)"), Creation::NotConfigured);
+        // Creating binds it; recording makes it visible.
+        let k = p.key_for_creation("CA(1)").unwrap();
+        assert_eq!(k.uri, "https://v/keys/rsa-k1/1");
+        p.record_creation(&k).unwrap();
+        assert_eq!(
+            created.uri("CA(1)").as_deref(),
+            Some("https://v/keys/rsa-k1/1")
+        );
+        assert_eq!(p.open_key("CA(1)").unwrap().uri, "https://v/keys/rsa-k1/1");
+        assert_eq!(p.key_names(), ["CA", "CA(1)"]);
+        // Existing keys are never recorded.
+        p.record_creation(&p.open_key("CA").unwrap()).unwrap();
+        assert_eq!(created.uri("CA"), None);
+        // A record for another URI (config.json changed since) does not count.
+        let moved = Config::parse(
+            r#"{"keys":{"CA":"https://v/keys/rsa/1"},"new_keys":{"CA(1)":"https://v/keys/rsa/1"}}"#,
+        )
+        .unwrap();
+        let p2 = Provider::with_created(backend, moved, created);
+        assert!(matches!(p2.open_key("CA(1)"), Err(KspError::BadKeyset(_))));
+    }
+
+    #[test]
+    fn creation_applies_the_caller_check() {
+        let (_, p) = setup();
+        let r =
+            access::testing::as_caller(&["S-1-5-21-7-7-7-1001"], || p.key_for_creation("RsaCA"));
+        assert!(matches!(r, Err(KspError::AccessDenied)));
     }
 
     #[test]
