@@ -1,0 +1,6 @@
+{
+  "keys": {
+    "SECOTRON Root CA R1": "https://kv-pki.vault.azure.net/keys/secotron-root-ca-r1/0123456789abcdef0123456789abcdef"
+  },
+  "auth": { "method": "managed_identity", "source": "arc" }
+}

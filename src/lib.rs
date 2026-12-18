@@ -6,11 +6,14 @@
 //! - `provider`: platform-neutral key and signing logic
 //! - `ffi`: NCRYPT_KEY_STORAGE_FUNCTION_TABLE and the `GetKeyStorageInterface` export
 //! - `runtime`: backend and config wiring
+//! - `keyvault`, `arc`, `entra`: Key Vault REST and the token sources (Azure VM, Azure Arc,
+//!   service principal)
 //! - `access`, `secure_config`, `lsa`: who may use keys, where the config lives and how it
 //!   is protected, and where a service principal secret is kept
 
 pub mod access;
 pub mod appinsights;
+pub mod arc;
 pub mod backend;
 pub mod config;
 pub mod created;

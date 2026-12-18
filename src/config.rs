@@ -44,9 +44,13 @@ pub enum SecretStore {
 pub enum Auth {
     /// The server's Azure managed identity (recommended): no credential on the server.
     ManagedIdentity {
-        /// Client id of a user-assigned identity; omit for the system-assigned one.
+        /// Client id of a user-assigned identity; omit for the system-assigned one. Not
+        /// supported on Azure Arc-enabled servers.
         #[serde(default)]
         client_id: Option<String>,
+        /// Where the token comes from; default `auto`.
+        #[serde(default)]
+        source: IdentitySource,
     },
     /// An Entra ID app registration (service principal). Discouraged: a credential has to
     /// live on the CA server. Use exactly one of the two credential options.
@@ -66,6 +70,20 @@ pub enum Auth {
         #[serde(default)]
         authority_host: Option<String>,
     },
+}
+
+/// Where a managed identity token comes from.
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum IdentitySource {
+    /// The Azure Arc agent if it is installed (its machine environment variable
+    /// `IDENTITY_ENDPOINT` exists), else the Azure VM metadata service.
+    #[default]
+    Auto,
+    /// The Azure VM / scale set Instance Metadata Service (169.254.169.254).
+    Imds,
+    /// The Azure Arc Connected Machine agent (localhost:40342), for Arc-enabled servers.
+    Arc,
 }
 
 /// What the provider reports and where.
@@ -155,7 +173,19 @@ impl Config {
     pub fn effective_auth(&self) -> Result<Auth, String> {
         let auth = self.auth.clone().unwrap_or(Auth::ManagedIdentity {
             client_id: self.managed_identity_client_id.clone(),
+            source: IdentitySource::Auto,
         });
+        if let Auth::ManagedIdentity {
+            client_id: Some(_),
+            source: IdentitySource::Arc,
+        } = auth
+        {
+            return Err(
+                "auth: Azure Arc-enabled servers only support the system-assigned managed \
+                 identity; remove client_id"
+                    .into(),
+            );
+        }
         let Auth::ServicePrincipal {
             tenant_id,
             client_id,
@@ -237,13 +267,17 @@ mod tests {
         let c = Config::parse(r#"{"keys":{}}"#).unwrap();
         assert_eq!(
             c.effective_auth().unwrap(),
-            Auth::ManagedIdentity { client_id: None }
+            Auth::ManagedIdentity {
+                client_id: None,
+                source: IdentitySource::Auto
+            }
         );
         let c = Config::parse(r#"{"keys":{},"managed_identity_client_id":"abc"}"#).unwrap();
         assert_eq!(
             c.effective_auth().unwrap(),
             Auth::ManagedIdentity {
-                client_id: Some("abc".into())
+                client_id: Some("abc".into()),
+                source: IdentitySource::Auto
             }
         );
         let c =
@@ -252,9 +286,52 @@ mod tests {
         assert_eq!(
             c.effective_auth().unwrap(),
             Auth::ManagedIdentity {
-                client_id: Some("x".into())
+                client_id: Some("x".into()),
+                source: IdentitySource::Auto
             }
         );
+    }
+
+    #[test]
+    fn managed_identity_source() {
+        let auth = |a: &str| {
+            Config::parse(&format!(r#"{{"keys":{{}},"auth":{a}}}"#))
+                .map_err(|e| e.to_string())?
+                .effective_auth()
+        };
+        for (json, source) in [
+            (r#"{"method":"managed_identity"}"#, IdentitySource::Auto),
+            (
+                r#"{"method":"managed_identity","source":"auto"}"#,
+                IdentitySource::Auto,
+            ),
+            (
+                r#"{"method":"managed_identity","source":"imds"}"#,
+                IdentitySource::Imds,
+            ),
+            (
+                r#"{"method":"managed_identity","source":"arc"}"#,
+                IdentitySource::Arc,
+            ),
+        ] {
+            assert_eq!(
+                auth(json).unwrap(),
+                Auth::ManagedIdentity {
+                    client_id: None,
+                    source
+                },
+                "{json}"
+            );
+        }
+        // Arc has no user-assigned identities.
+        let e =
+            auth(r#"{"method":"managed_identity","source":"arc","client_id":"x"}"#).unwrap_err();
+        assert!(
+            e.contains("system-assigned") && e.contains("client_id"),
+            "{e}"
+        );
+        // An unknown source is a parse error, not a silent fallback.
+        assert!(auth(r#"{"method":"managed_identity","source":"appservice"}"#).is_err());
     }
 
     const TENANT: &str = "72f988bf-86f1-41af-91ab-2d7cd011db47";
