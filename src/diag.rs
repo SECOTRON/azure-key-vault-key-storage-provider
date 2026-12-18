@@ -39,7 +39,11 @@ pub mod id {
     pub const KEYVAULT_ACCESS_DENIED: u16 = 202;
     pub const KEY_NOT_FOUND: u16 = 203;
     pub const KEY_NOT_CONFIGURED: u16 = 204;
+    /// A key URI without a version: the current version is pinned for the process.
+    pub const KEY_VERSION_NOT_PINNED: u16 = 205;
     pub const KEY_CREATION_REFUSED: u16 = 206;
+    /// A process whose identity is not allowed tried to open a key.
+    pub const CALLER_NOT_ALLOWED: u16 = 207;
     pub const TOKEN_FAILURE: u16 = 300;
     pub const SIGN_FAILED: u16 = 400;
     pub const SIGN_AUDIT: u16 = 410;
@@ -134,13 +138,34 @@ pub fn trace(what: &str, status: i32) {
     if !verbose() {
         return;
     }
-    let detail = DETAIL.with(|d| std::mem::take(&mut *d.borrow_mut()));
-    emit(Event::new(
-        id::TRACE,
-        "Trace",
-        Level::Info,
-        format!("{what} -> 0x{:08X} {detail}", status as u32),
-    ));
+    // Diagnostics must never unwind into the caller (ncrypt).
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let detail = DETAIL.with(|d| std::mem::take(&mut *d.borrow_mut()));
+        emit(Event::new(
+            id::TRACE,
+            "Trace",
+            Level::Info,
+            format!("{what} -> 0x{:08X} {detail}", status as u32),
+        ));
+    }));
+}
+
+/// Longest caller-supplied string put into an event.
+pub const MAX_CALLER_TEXT: usize = 128;
+
+/// Makes a caller-supplied string (a key name, a property name) safe to log: control
+/// characters (line breaks that could fake extra event lines, terminal escapes) are dropped
+/// and the length is capped.
+pub fn sanitize(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_CALLER_TEXT)
+        .collect();
+    if s.chars().filter(|c| !c.is_control()).count() > MAX_CALLER_TEXT {
+        out.push('…');
+    }
+    out
 }
 
 static SINKS: RwLock<Vec<Arc<dyn Sink>>> = RwLock::new(Vec::new());
@@ -175,17 +200,20 @@ fn current_sinks() -> Vec<Arc<dyn Sink>> {
 }
 
 pub fn emit(event: Event) {
-    debug_output(&event);
+    // Nothing in here may unwind into the caller: a misbehaving sink must not take the
+    // signing path down with it.
+    let _ = catch_unwind(AssertUnwindSafe(|| debug_output(&event)));
     let sinks = current_sinks();
     for sink in sinks {
-        // A misbehaving sink must not take the signing path down with it.
         let _ = catch_unwind(AssertUnwindSafe(|| sink.emit(&event)));
     }
 }
 
 /// Debugger-only line, for conditions not worth an Event Log entry (e.g. a caller's bad flag).
 pub fn debug(msg: &str) {
-    debug_output(&Event::new(0, "Debug", Level::Info, msg));
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        debug_output(&Event::new(0, "Debug", Level::Info, msg))
+    }));
 }
 
 /// Debugger channel (view with DebugView). Always on; costs nothing when nobody listens.
@@ -358,6 +386,27 @@ mod tests {
         now.fetch_add(61_000, Ordering::SeqCst);
         rl.emit(&err(200));
         assert_eq!(sink.events()[3].message, "boom");
+    }
+
+    #[test]
+    fn caller_text_is_sanitized() {
+        assert_eq!(sanitize("CA\r\nFake: line\u{1b}[31m"), "CAFake: line[31m");
+        let long = "x".repeat(500);
+        let s = sanitize(&long);
+        assert_eq!(s.chars().count(), MAX_CALLER_TEXT + 1);
+        assert!(s.ends_with('…'));
+        assert_eq!(sanitize("SECOTRON Root CA R1"), "SECOTRON Root CA R1");
+    }
+
+    #[test]
+    fn tracing_is_off_unless_verbose_and_never_panics() {
+        let a = Arc::new(Collect::default());
+        with_local_sinks(vec![a.clone()], || {
+            set_verbose(false);
+            trace("OpenKey", 0);
+            debug("only for the debugger");
+        });
+        assert!(a.events().is_empty());
     }
 
     #[test]

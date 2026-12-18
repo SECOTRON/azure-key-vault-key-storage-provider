@@ -8,8 +8,8 @@ use crate::diag::{self, id, Event, Level, RateLimited, Sink};
 use crate::error::KspError;
 use crate::eventlog::EventLogSink;
 use crate::keyvault::{build_agent, KeyVaultBackend};
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex, Once};
+use crate::secure_config::{self, ReadError};
+use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::time::Duration;
 
 type Override = Option<(Arc<dyn SignBackend>, Config)>;
@@ -70,6 +70,41 @@ pub fn backend(config: &Config) -> Arc<dyn SignBackend> {
     b
 }
 
+/// The process-wide backend if it exists already; never builds one.
+fn built_backend() -> Option<Arc<dyn SignBackend>> {
+    if let Some((b, _)) = &*lock() {
+        return Some(Arc::clone(b));
+    }
+    KEY_VAULT.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// A backend that is only built when a key is really used. Opening the provider (which every
+/// certificate enrollment does, also for standard users) then never reads credentials or
+/// reports authentication problems; opening a key does.
+struct Deferred(Config);
+
+impl SignBackend for Deferred {
+    fn public_key_spki(&self, uri: &str) -> Result<Vec<u8>, BackendError> {
+        backend(&self.0).public_key_spki(uri)
+    }
+    fn cached_public_key_spki(&self, uri: &str) -> Option<Vec<u8>> {
+        built_backend()?.cached_public_key_spki(uri)
+    }
+    fn sign_digest(
+        &self,
+        uri: &str,
+        scheme: SigScheme,
+        digest: &[u8],
+    ) -> Result<Vec<u8>, BackendError> {
+        backend(&self.0).sign_digest(uri, scheme, digest)
+    }
+}
+
+/// The backend for a provider handle: built on first use (see [`Deferred`]).
+pub fn deferred_backend(config: &Config) -> Arc<dyn SignBackend> {
+    Arc::new(Deferred(config.clone()))
+}
+
 /// Builds the sinks the config asks for. Problems come back as events to emit once the
 /// sinks are installed, so a bad telemetry setting is visible in the Event Log.
 pub fn build_sinks(d: &Diagnostics) -> (Vec<Arc<dyn Sink>>, Vec<Event>) {
@@ -107,6 +142,27 @@ pub fn build_sinks(d: &Diagnostics) -> (Vec<Arc<dyn Sink>>, Vec<Event>) {
 
 static DIAG_INIT: Once = Once::new();
 
+/// Reports a problem that keeps the provider from starting. Before the configuration is
+/// loaded there are no sinks yet, so the Event Log is written directly (rate limited, as
+/// every CNG call opens the provider again).
+pub fn report_startup_error(message: String) {
+    let ev = Event::new(id::CONFIG_ERROR, "ConfigError", Level::Error, message);
+    if DIAG_INIT.is_completed() || lock().is_some() {
+        return diag::emit(ev);
+    }
+    static FALLBACK: OnceLock<Option<Arc<dyn Sink>>> = OnceLock::new();
+    let fallback = FALLBACK.get_or_init(|| {
+        EventLogSink::open(false).map(|log| {
+            Arc::new(RateLimited::new(Arc::new(log), Duration::from_secs(60))) as Arc<dyn Sink>
+        })
+    });
+    if let Some(sink) = fallback {
+        sink.emit(&ev);
+    }
+    // Debugger output, and test sinks.
+    diag::emit(ev);
+}
+
 /// Installs diagnostics sinks from the first config seen. A test override leaves the
 /// process-wide sinks alone.
 pub fn init_diagnostics(config: &Config) {
@@ -124,32 +180,89 @@ pub fn init_diagnostics(config: &Config) {
     });
 }
 
-/// `SECOTRON_AKV_CONFIG`, else `%ProgramData%\SECOTRON\AKV-KSP\config.json`.
-pub fn config_path() -> PathBuf {
-    if let Some(p) = std::env::var_os("SECOTRON_AKV_CONFIG") {
-        return PathBuf::from(p);
-    }
-    let base = std::env::var_os("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into());
-    PathBuf::from(base)
-        .join("SECOTRON")
-        .join("AKV-KSP")
-        .join("config.json")
-}
-
+/// The configuration, read and validated once per process.
+///
+/// The first successful read is kept for the life of the process (restart the service after
+/// a change). A caller that may not read the file (a standard user enumerating providers)
+/// gets an empty configuration: the provider opens, lists nothing and refuses keys.
 pub fn config() -> Result<Config, KspError> {
     if let Some((_, c)) = &*lock() {
         return Ok(c.clone());
     }
-    let path = config_path();
-    let text = std::fs::read_to_string(&path)
-        .map_err(|e| KspError::Internal(format!("cannot read {}: {e}", path.display())))?;
-    Config::parse(&text)
-        .map_err(|e| KspError::Internal(format!("bad config {}: {e}", path.display())))
+    static LOADED: OnceLock<Config> = OnceLock::new();
+    if let Some(c) = LOADED.get() {
+        return Ok(c.clone());
+    }
+    match load()? {
+        Some(loaded) => Ok(LOADED.get_or_init(|| loaded).clone()),
+        // Not cached: the same process may read it later under another identity (a service
+        // that impersonated a client during this call, for example).
+        None => Ok(Config::default()),
+    }
+}
+
+/// The validated configuration, or `None` when the caller may not read it.
+fn load() -> Result<Option<Config>, KspError> {
+    let path = secure_config::config_path().map_err(KspError::Internal)?;
+    match secure_config::read(&path) {
+        Ok(text) => Config::load(&text)
+            .map(Some)
+            .map_err(|e| KspError::Internal(format!("bad config {}: {e}", path.display()))),
+        Err(ReadError::AccessDenied) => Ok(None),
+        Err(e) => Err(KspError::Internal(format!(
+            "cannot use {}: {e}",
+            path.display()
+        ))),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_errors_reach_the_event_stream() {
+        use crate::diag::testing::Collect;
+        let sink = Arc::new(Collect::default());
+        diag::with_local_sinks(vec![sink.clone()], || {
+            report_startup_error("cannot use C:\\x\\config.json: nope".into())
+        });
+        let ev = sink.events();
+        assert_eq!((ev[0].id, ev[0].level), (id::CONFIG_ERROR, Level::Error));
+    }
+
+    #[test]
+    fn load_reads_validates_and_reports_problems() {
+        let dir = std::env::temp_dir().join(format!("akvksp-cfg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        let run = |text: Option<&str>| {
+            match text {
+                Some(t) => std::fs::write(&path, t).unwrap(),
+                None => {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+            secure_config::with_test_path(&path, load)
+        };
+        if cfg!(not(windows)) {
+            // (On Windows the temp folder is not admin-only, so the ACL check refuses it.)
+            let c = run(Some(
+                r#"{"keys":{"CA":"https://kv.vault.azure.net/keys/ca/1"}}"#,
+            ))
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                c.key_uri("CA"),
+                Some("https://kv.vault.azure.net/keys/ca/1")
+            );
+            let e = run(Some(r#"{"keys":{"CA":"https://evil.example/keys/ca/1"}}"#)).unwrap_err();
+            assert!(e.to_string().contains("bad config"), "{e}");
+        }
+        let e = run(None).unwrap_err();
+        assert!(e.to_string().contains("cannot use"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn sinks_follow_the_config() {

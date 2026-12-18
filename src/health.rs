@@ -86,3 +86,43 @@ mod tests {
         assert!(parse_multi_sz(&[]).is_empty());
     }
 }
+
+/// The provider name `uninstall [name] [--force]` may remove. Without a name: this provider.
+/// A name is accepted when it is a SECOTRON registration (an older name of this provider);
+/// removing any other provider needs `--force`, so a typo cannot unregister someone else's.
+pub fn uninstall_target(args: &[&str], own: &str) -> Result<String, String> {
+    let force = args.contains(&"--force");
+    let names: Vec<&str> = args.iter().copied().filter(|a| *a != "--force").collect();
+    match names.as_slice() {
+        [] => Ok(own.to_string()),
+        [name] if force || name.to_ascii_uppercase().starts_with("SECOTRON ") => {
+            Ok(name.to_string())
+        }
+        [name] => Err(format!(
+            "{name:?} is not a SECOTRON provider; add --force to unregister it anyway"
+        )),
+        _ => Err("uninstall takes at most one provider name".into()),
+    }
+}
+
+#[cfg(test)]
+mod uninstall_tests {
+    use super::*;
+
+    #[test]
+    fn uninstall_only_removes_secotron_providers_unless_forced() {
+        let own = "SECOTRON Azure Key Vault Key Storage Provider";
+        assert_eq!(uninstall_target(&[], own).unwrap(), own);
+        assert_eq!(
+            uninstall_target(&["SECOTRON Old KSP"], own).unwrap(),
+            "SECOTRON Old KSP"
+        );
+        let other = "Microsoft Software Key Storage Provider";
+        assert!(uninstall_target(&[other], own)
+            .unwrap_err()
+            .contains("--force"));
+        assert_eq!(uninstall_target(&[other, "--force"], own).unwrap(), other);
+        assert_eq!(uninstall_target(&["--force", other], own).unwrap(), other);
+        assert!(uninstall_target(&["a", "b"], own).is_err());
+    }
+}

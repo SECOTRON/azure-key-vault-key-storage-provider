@@ -4,7 +4,7 @@ use thiserror::Error;
 use windows_sys::Win32::Foundation::{
     NTE_BAD_FLAGS, NTE_BAD_KEYSET, NTE_BAD_SIGNATURE, NTE_BAD_TYPE, NTE_BUFFER_TOO_SMALL,
     NTE_INTERNAL_ERROR, NTE_INVALID_HANDLE, NTE_INVALID_PARAMETER, NTE_NOT_SUPPORTED,
-    NTE_NO_MORE_ITEMS,
+    NTE_NO_MORE_ITEMS, NTE_PERM,
 };
 
 /// ERROR_SUCCESS / S_OK.
@@ -34,6 +34,8 @@ pub enum KspError {
     BadSignature,
     #[error("internal error: {0}")]
     Internal(String),
+    #[error("the caller is not allowed to use this provider's keys")]
+    AccessDenied,
 }
 
 impl KspError {
@@ -50,6 +52,7 @@ impl KspError {
             KspError::NoMoreItems => NTE_NO_MORE_ITEMS,
             KspError::BadSignature => NTE_BAD_SIGNATURE,
             KspError::Internal(_) => NTE_INTERNAL_ERROR,
+            KspError::AccessDenied => NTE_PERM,
         }
     }
 }

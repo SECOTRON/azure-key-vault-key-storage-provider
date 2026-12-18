@@ -30,6 +30,11 @@ pub enum BackendError {
 pub trait SignBackend: Send + Sync {
     /// DER SubjectPublicKeyInfo for the key.
     fn public_key_spki(&self, key_uri: &str) -> Result<Vec<u8>, BackendError>;
+    /// The public key if it is already known locally; never touches the network. Used where
+    /// a network call would be wrong, such as listing keys for a provider enumeration.
+    fn cached_public_key_spki(&self, _key_uri: &str) -> Option<Vec<u8>> {
+        None
+    }
     /// Sign a pre-computed digest.
     fn sign_digest(
         &self,
@@ -37,4 +42,42 @@ pub trait SignBackend: Send + Sync {
         scheme: SigScheme,
         digest: &[u8],
     ) -> Result<Vec<u8>, BackendError>;
+}
+
+/// How long one CNG operation may spend in total, including token fetches, retries and
+/// backoff. AD CS calls the provider synchronously, so an outage must fail a request in
+/// bounded time instead of stalling the CA service.
+pub const OPERATION_BUDGET: std::time::Duration = std::time::Duration::from_secs(45);
+
+/// The point in time by which an operation must finish.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Deadline(std::time::Instant);
+
+impl Deadline {
+    pub fn after(budget: std::time::Duration) -> Self {
+        Self(std::time::Instant::now() + budget)
+    }
+
+    /// Time left, zero once passed.
+    pub fn remaining(&self) -> std::time::Duration {
+        self.0.saturating_duration_since(std::time::Instant::now())
+    }
+
+    pub fn expired(&self) -> bool {
+        self.remaining().is_zero()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn deadlines_count_down_and_expire() {
+        let d = Deadline::after(Duration::from_secs(60));
+        assert!(!d.expired() && d.remaining() > Duration::from_secs(59));
+        let d = Deadline::after(Duration::ZERO);
+        assert!(d.expired() && d.remaining().is_zero());
+    }
 }

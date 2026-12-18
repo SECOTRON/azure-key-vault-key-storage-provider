@@ -208,13 +208,22 @@ fn signs_through_the_cng_function_table() {
         assert_eq!((t.OpenKey.unwrap())(hp, &mut hk, name.as_ptr(), 0, 0), 0);
         let mut n = 0u32;
         let sign = t.SignHash.unwrap();
-        // BCRYPT_PAD_PKCS1 = 2 for RSA; ECDSA takes no padding flag.
-        let flags = if is_ec(&uri) { 0 } else { 2 };
+        // RSA: BCRYPT_PAD_PKCS1 (2) with BCRYPT_PKCS1_PADDING_INFO naming the hash, as AD CS
+        // passes it. ECDSA takes neither.
+        let sha256 = to_wide("SHA256");
+        let pad_info = windows_sys::Win32::Security::Cryptography::BCRYPT_PKCS1_PADDING_INFO {
+            pszAlgId: sha256.as_ptr(),
+        };
+        let (flags, padding) = if is_ec(&uri) {
+            (0, std::ptr::null())
+        } else {
+            (2, &pad_info as *const _ as *const std::ffi::c_void)
+        };
         assert_eq!(
             sign(
                 hp,
                 hk,
-                std::ptr::null(),
+                padding,
                 hash.as_ptr(),
                 32,
                 std::ptr::null_mut(),
@@ -229,7 +238,7 @@ fn signs_through_the_cng_function_table() {
             sign(
                 hp,
                 hk,
-                std::ptr::null(),
+                padding,
                 hash.as_ptr(),
                 32,
                 sig.as_mut_ptr(),

@@ -2,7 +2,11 @@
 //!
 //! ```text
 //! secotron-akv-ksp install     copy secotron_akv_ksp.dll to System32 first, then run this (elevated)
-//! secotron-akv-ksp uninstall [provider-name]   (a name removes an older registration)
+//! secotron-akv-ksp uninstall [provider-name] [--force]
+//!                              a SECOTRON name removes an older registration; any other
+//!                              provider only with --force
+//! secotron-akv-ksp set-secret <client-id>     service principal secret from stdin -> LSA
+//! secotron-akv-ksp remove-secret <client-id>  (both elevated)
 //! secotron-akv-ksp version
 //! secotron-akv-ksp check-update  explicit check for a newer GitHub release (never automatic)
 //! secotron-akv-ksp status      exit 0 = healthy, 1 = not registered, 3 = registered but
@@ -16,42 +20,71 @@
 
 fn usage() -> ! {
     eprintln!(
-        "usage: secotron-akv-ksp install|uninstall [provider-name]|status|check-update|protect-secret|version"
+        "usage: secotron-akv-ksp install | uninstall [provider-name] [--force] | status | \
+         set-secret <client-id> | remove-secret <client-id> | check-update | version"
     );
     std::process::exit(2);
 }
 
-/// `protect-secret`: reads a service principal client secret from stdin (one line) and
-/// prints it DPAPI-encrypted for this machine, for `auth.client_secret_dpapi`.
-/// The secret is never accepted as an argument, so it stays out of shell history.
-fn protect_secret() -> ! {
+fn fail(msg: impl std::fmt::Display) -> ! {
+    eprintln!("error: {msg}");
+    std::process::exit(1)
+}
+
+/// `set-secret <client-id>` / `remove-secret <client-id>`: a service principal's client
+/// secret in LSA private data (readable by SYSTEM and administrators only). The secret is
+/// read from stdin, never from the command line, so it stays out of shell history and
+/// process listings; there is a prompt only when stdin is a terminal.
+fn secret(cmd: &str, client_id: Option<&str>) -> ! {
+    let Some(client_id) = client_id.filter(|c| secotron_akv_ksp::url::is_guid(c)) else {
+        fail(format!("{cmd} needs the application (client) id, a GUID"))
+    };
     #[cfg(windows)]
     {
+        use secotron_akv_ksp::lsa;
         use std::io::{BufRead, IsTerminal};
-        // Prompt only for a person; piped input (scripts) gets clean stdout/stderr.
+        if !secotron_akv_ksp::access::is_elevated() {
+            fail(format!(
+                "{cmd} needs an elevated prompt (Run as administrator)"
+            ));
+        }
+        if cmd == "remove-secret" {
+            match lsa::remove(client_id) {
+                Ok(true) => println!("removed the client secret for {client_id}"),
+                Ok(false) => println!("no client secret was stored for {client_id}"),
+                Err(e) => fail(e),
+            }
+            std::process::exit(0)
+        }
         if std::io::stdin().is_terminal() {
             eprintln!("Paste the client secret and press Enter:");
         }
         let mut line = String::new();
         if std::io::stdin().lock().read_line(&mut line).is_err() || line.trim().is_empty() {
-            eprintln!("error: no secret on stdin");
-            std::process::exit(1)
+            fail("no secret on stdin");
         }
-        match secotron_akv_ksp::entra::protect_secret(line.trim_end_matches(['\r', '\n'])) {
-            Ok(b64) => {
-                println!("{b64}");
+        let result = lsa::store(client_id, line.trim_end_matches(['\r', '\n']));
+        // Best effort: do not leave the secret in this buffer.
+        // SAFETY: overwriting with zeros keeps the String valid UTF-8.
+        unsafe { line.as_bytes_mut().fill(0) };
+        match result {
+            Ok(()) => {
+                println!(
+                    "stored the client secret for {client_id} in LSA private data ({}); \
+                     set \"client_secret\": \"lsa\" in config.json",
+                    lsa::key_name(client_id)
+                );
                 std::process::exit(0)
             }
-            Err(e) => {
-                eprintln!("error: {e}");
-                std::process::exit(1)
-            }
+            Err(e) => fail(e),
         }
     }
     #[cfg(not(windows))]
     {
-        eprintln!("error: protect-secret uses DPAPI and runs on Windows only");
-        std::process::exit(1)
+        let _ = client_id;
+        fail(format!(
+            "{cmd} uses the Windows LSA and runs on Windows only"
+        ))
     }
 }
 
@@ -90,10 +123,13 @@ fn main() {
     match args.get(1).map(String::as_str) {
         Some("version") => println!("secotron-akv-ksp {}", env!("CARGO_PKG_VERSION")),
         Some("check-update") => check_update(),
-        Some("protect-secret") => protect_secret(),
+        Some(cmd @ ("set-secret" | "remove-secret")) => {
+            secret(cmd, args.get(2).map(String::as_str))
+        }
         #[cfg(windows)]
         Some(cmd @ ("install" | "uninstall" | "status")) => {
-            windows::run(cmd, args.get(2).map(String::as_str))
+            let rest: Vec<&str> = args[2..].iter().map(String::as_str).collect();
+            windows::run(cmd, &rest)
         }
         #[cfg(not(windows))]
         Some("install" | "uninstall" | "status") => {
@@ -108,7 +144,7 @@ fn main() {
 mod windows {
     use secotron_akv_ksp::health::{assess, parse_multi_sz, ListHealth};
 
-    pub fn run(cmd: &str, arg: Option<&str>) -> ! {
+    pub fn run(cmd: &str, args: &[&str]) -> ! {
         if cmd == "status" {
             let (code, text) = status();
             println!("{text}");
@@ -117,7 +153,8 @@ mod windows {
         let result = if cmd == "install" {
             install()
         } else {
-            uninstall(arg)
+            secotron_akv_ksp::health::uninstall_target(args, PROVIDER_NAME)
+                .and_then(|name| uninstall(&name))
         };
         match result {
             Ok(msg) => {
@@ -235,9 +272,8 @@ mod windows {
         ))
     }
 
-    /// Removes the registration; `provider` overrides the name, e.g. to clean up an old one.
-    pub fn uninstall(provider: Option<&str>) -> Result<String, String> {
-        let provider = provider.unwrap_or(PROVIDER_NAME);
+    /// Removes the registration of `provider` (this provider, or an older SECOTRON name).
+    pub fn uninstall(provider: &str) -> Result<String, String> {
         let name = to_wide(provider);
         // Each step tolerates "not there" so a half-finished install can still be cleaned up.
         // The KEY_STORAGE function entry itself is shared with every other key storage
