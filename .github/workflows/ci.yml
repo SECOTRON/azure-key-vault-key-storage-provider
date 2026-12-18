@@ -115,7 +115,9 @@ jobs:
           tool: cargo-llvm-cov
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Measure
-        run: cargo llvm-cov --summary-only | tee target/coverage.txt
+        run: |
+          mkdir -p target
+          cargo llvm-cov --summary-only | tee target/coverage.txt
       - name: Summary
         if: always()
         run: |
@@ -189,7 +191,16 @@ jobs:
           persist-credentials: false
       - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
-          tool: actionlint,zizmor
+          tool: zizmor
+      - name: Install actionlint (pinned release, checksum verified)
+        env:
+          ACTIONLINT_VERSION: 1.7.12
+          ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          f="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          curl -fsSLO "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/$f"
+          echo "${ACTIONLINT_SHA256}  $f" | sha256sum -c -
+          tar -xzf "$f" actionlint && sudo install actionlint /usr/local/bin/ && rm -f "$f" actionlint
       - name: actionlint
         run: actionlint
       - name: zizmor

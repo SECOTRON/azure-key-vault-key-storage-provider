@@ -16,7 +16,7 @@ warn() { printf '  ! %s\n' "$1" >&2; }
 echo "==> repository settings"
 gh api -X PATCH "repos/$REPO" --silent \
   -F has_issues=true -F has_discussions=true -F has_projects=false -F has_wiki=false \
-  -F allow_forking=true -F allow_squash_merge=true -F allow_rebase_merge=true -F allow_merge_commit=false \
+  -F allow_squash_merge=true -F allow_rebase_merge=true -F allow_merge_commit=false \
   -F allow_auto_merge=false -F delete_branch_on_merge=true -F allow_update_branch=true \
   -f squash_merge_commit_title=PR_TITLE -f squash_merge_commit_message=PR_BODY \
   -F web_commit_signoff_required=false \
@@ -25,7 +25,7 @@ gh api -X PATCH "repos/$REPO" --silent \
 gh api -X PUT "repos/$REPO/topics" --silent \
   -f 'names[]=adcs' -f 'names[]=azure-key-vault' -f 'names[]=pki' -f 'names[]=certificate-authority' \
   -f 'names[]=cng' -f 'names[]=hsm' -f 'names[]=ksp' -f 'names[]=windows-server' -f 'names[]=rust'
-ok "issues, discussions, forks, squash + rebase only, delete merged branches, topics"
+ok "issues, discussions, squash + rebase only, delete merged branches, topics"
 
 echo "==> security features"
 public=$(gh api "repos/$REPO" --jq '.visibility == "public"')
