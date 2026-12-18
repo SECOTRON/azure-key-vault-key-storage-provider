@@ -127,6 +127,7 @@ resource "azurerm_role_assignment" "operator" {
   scope                = each.value.id
   role_definition_name = "Key Vault Crypto Officer"
   principal_id         = data.azurerm_client_config.current.object_id
+  principal_type       = var.operator_principal_type
 }
 
 # RBAC assignments take a while to propagate to the vault data plane.
@@ -186,6 +187,7 @@ resource "azurerm_role_assignment" "operator_blobs" {
   scope                = azurerm_storage_account.artifacts.id
   role_definition_name = "Storage Blob Data Contributor"
   principal_id         = data.azurerm_client_config.current.object_id
+  principal_type       = var.operator_principal_type
 }
 
 # ---- Optional telemetry: Application Insights (workspace-based) ----
@@ -308,6 +310,7 @@ resource "azurerm_role_assignment" "vm_crypto_user" {
   scope                = each.value.id
   role_definition_name = "Key Vault Crypto User"
   principal_id         = azurerm_windows_virtual_machine.test.identity[0].principal_id
+  principal_type       = "ServicePrincipal"
 }
 
 # CI: the persistent HSM keys, at key scope (removed again by destroy).
@@ -325,6 +328,7 @@ resource "azurerm_role_assignment" "vm_blobs" {
   scope                = azurerm_storage_account.artifacts.id
   role_definition_name = "Storage Blob Data Contributor"
   principal_id         = azurerm_windows_virtual_machine.test.identity[0].principal_id
+  principal_type       = "ServicePrincipal"
 }
 
 # Safety net: shut down daily even if a test run forgets to deallocate.
