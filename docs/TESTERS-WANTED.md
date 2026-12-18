@@ -19,7 +19,7 @@ Every scenario below runs on real Azure VMs in our CI ([how it is tested](TECHNI
 | Keys | RSA 2048 and 4096 (HSM RSA 4096 through the README quick start), ECDSA P-256 (software and HSM) |
 | Identity | System-assigned managed identity of an Azure VM. Service principal (certificate and LSA secret), with a manual script on an Azure VM |
 | AD CS | Standalone root CA, standalone subordinate CA (signed by a test root on the same VM), CA certificate renewal with the same key and with a new key (software keys) |
-| OS | Windows Server 2022 Datacenter Azure Edition (Desktop Experience) on every run. 2019, 2022 Core and 2025 (Desktop and Core) are in the CI matrix, but no full-matrix run has passed yet |
+| OS | Windows Server 2019, 2022 and 2025 Datacenter (Azure images), Desktop Experience and Server Core: all six pass the full VM suite (matrix run 50230553657, 2026-12-18) |
 
 ## 🙋 What we would like you to test
 
@@ -31,7 +31,7 @@ Every scenario below runs on real Azure VMs in our CI ([how it is tested](TECHNI
 | **On-premises CA with a service principal** (certificate or LSA secret) | tested on an Azure VM only | A real on-premises server, with a proxy or TLS inspection, a TPM-backed certificate, certificate rotation |
 | **User-assigned managed identity** (`auth.client_id`) | unit-tested only | A VM with one or several user-assigned identities |
 | **Private endpoints, firewalled vaults, HTTPS proxy, TLS inspection** | unit-tested only | Your network setup, DNS (private DNS zones / resolvers), proxy product |
-| **Other Windows Server versions and editions** | 2019 / 2025 / Core: in the CI matrix, not yet passed | Results on 2019, 2022 Core, 2025, Standard edition, non-Azure editions. **2016 is not supported** (and not tested) |
+| **Other Windows Server editions** | 2019 / 2022 / 2025 Datacenter (Azure images), Desktop and Core: tested | Results on Standard edition and non-Azure (on-premises, other hypervisors) installations. **2016 is not supported** (and not tested) |
 | **Clustered / failover AD CS** | never run | Both nodes configured with the same key map; failover while signing; CRL publication after failover |
 | **Enterprise CA in a production AD forest, OCSP at scale** | lab-tested quarterly in a throwaway forest | Enterprise CA with templates and auto-enrolment in a real forest; Online Responder with many requests |
 | **HSM-backed key, CA renewal with a new key** | new-key renewal is tested with software keys only | Renewal with a new `RSA-HSM` / `EC-HSM` key in a Premium vault or Managed HSM |

@@ -55,8 +55,8 @@ key **never leaves Key Vault** (Standard or Premium HSM; Managed HSM [testers wa
 | **Private endpoints**, firewalled vaults, HTTPS proxy, TLS inspection | [🧪 testers wanted](docs/TESTERS-WANTED.md) |
 | Event Log, optional Application Insights | ✅ |
 | Datadog / Azure Monitor samples | samples, not tested end to end |
-| Windows Server 2022 Datacenter Azure Edition | ✅ tested on every build ² |
-| Windows Server 2019 / 2025, Server Core | in the VM test matrix, not yet passed; [🧪 testers wanted](docs/TESTERS-WANTED.md) |
+| Windows Server 2019 / 2022 / 2025 Datacenter (Azure images), Desktop Experience and Server Core | ✅ all six tested in the VM matrix ² |
+| Standard edition, non-Azure installations | [🧪 testers wanted](docs/TESTERS-WANTED.md) |
 | Enterprise CA, OCSP responder signing | [🧪 testers wanted](docs/TESTERS-WANTED.md) (lab-tested quarterly; real-forest reports welcome) |
 | Clustered / failover AD CS, very high signing volumes | [🧪 testers wanted](docs/TESTERS-WANTED.md) |
 | Windows Server 2016 | ❌ not supported |
