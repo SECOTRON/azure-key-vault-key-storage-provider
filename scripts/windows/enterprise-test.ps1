@@ -100,6 +100,8 @@ function Step([string]$StepTitle, [scriptblock]$StepBody) {
 }
 
 function Assert($Condition, [string]$Message) { if (-not $Condition) { throw $Message } }
+# Phases are chains: a step after a failed one would only time out.
+function Assert-NoEarlierFailure { if (@($results | Where-Object { -not $_.Ok }).Count) { throw 'skipped: an earlier step failed' } }
 
 # Native command with a timeout, stdout+stderr captured (same as integration.ps1).
 function Invoke-Native([string]$File, [string[]]$Arguments, [int]$TimeoutSec = 180) {
@@ -278,6 +280,7 @@ function Invoke-DcPromote {
     }
   }
   Step "Create the forest $DomainName" {
+    Assert-NoEarlierFailure
     if ((Get-CimInstance Win32_ComputerSystem).DomainRole -ge 4) { 'already a domain controller'; return }
     Import-Module ADDSDeployment
     # DSRM is only needed to repair this DC; the forest lives for one test run.
@@ -306,11 +309,13 @@ function Invoke-DcConfigure {
     "domain $($d.DNSRoot) ($($d.NetBIOSName)), DC $env:COMPUTERNAME"
   }
   Step 'DNS forwards everything else to Azure DNS' {
+    Assert-NoEarlierFailure
     Set-DnsServerForwarder -IPAddress 168.63.129.16
     $n = Wait-Until { Resolve-DnsName "$StorageAccount.blob.core.windows.net" -Server 127.0.0.1 -DnsOnly -ErrorAction Stop } 300 'name resolution through the forwarder'
     "storage resolves to $(@($n | Where-Object IPAddress | ForEach-Object IPAddress) -join ', ')"
   }
   Step 'PKI admin account (Domain Admins, Enterprise Admins); credential to the run container' {
+    Assert-NoEarlierFailure
     $pw = New-RandomSecret
     $ss = ConvertTo-SecretString $pw
     if (Get-ADUser -Filter "SamAccountName -eq '$pkiAdmin'") {
@@ -329,14 +334,20 @@ function Invoke-DcConfigure {
 function Invoke-MemberJoin {
   Step "DNS points at the domain controller $DcIp" {
     Assert ($DcIp -match '^\d+\.\d+\.\d+\.\d+$') "DcIp '$DcIp' is not an IPv4 address"
-    $if = @(Get-NetAdapter | Where-Object Status -eq 'Up')[0]
-    Set-DnsClientServerAddress -InterfaceIndex $if.ifIndex -ServerAddresses $DcIp
+    # Every interface with DNS servers (DHCP from Azure); the adapter list can lag behind right
+    # after boot, so retry until the DNS client knows the interface.
+    $names = Wait-Until {
+      $ifs = @(Get-DnsClientServerAddress -AddressFamily IPv4 | Where-Object { $_.InterfaceAlias -notmatch 'Loopback' -and $_.ServerAddresses })
+      foreach ($i in $ifs) { Set-DnsClientServerAddress -InterfaceIndex $i.InterfaceIndex -ServerAddresses $DcIp -ErrorAction Stop }
+      if ($ifs.Count) { ($ifs | ForEach-Object InterfaceAlias) -join ', ' }
+    } 300 'a network interface to configure' 10
     Clear-DnsClientCache
     [void](Wait-Until { Resolve-DnsName "_ldap._tcp.dc._msdcs.$DomainName" -Type SRV -DnsOnly -ErrorAction Stop } 600 "the SRV records of $DomainName")
     [void](Resolve-DnsName "$StorageAccount.blob.core.windows.net" -DnsOnly -ErrorAction Stop)
-    "adapter $($if.Name) -> $DcIp; $DomainName and internet names resolve"
+    "$names -> $DcIp; $DomainName and internet names resolve"
   }
   Step "Join $DomainName" {
+    Assert-NoEarlierFailure
     if ((Get-CimInstance Win32_ComputerSystem).PartOfDomain) { 'already joined'; return }
     $cred = Get-PkiAdminCredential
     [void](Wait-Until { Add-Computer -DomainName $DomainName -Credential $cred -Force -ErrorAction Stop -WarningAction SilentlyContinue; $true } 600 'the domain join' 30)
