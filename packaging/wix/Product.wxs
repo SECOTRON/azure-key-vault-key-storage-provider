@@ -1,10 +1,14 @@
 <!--
-  MSI for SECOTRON Azure Key Vault KSP (WiX Toolset v5):
-    wix build packaging/wix/Product.wxs -arch x64 -d Version=0.1.0 -d BinDir=target/release -o dist/x.msi
+  MSI for SECOTRON Azure Key Vault KSP (WiX Toolset v5, with the Util extension):
+    wix extension add -g WixToolset.Util.wixext/5.0.2
+    wix build packaging/wix/Product.wxs -ext WixToolset.Util.wixext -arch x64 -d Version=0.1.0 -d BinDir=target/release -o dist/x.msi
   - secotron_akv_ksp.dll -> System32 (CNG loads registered providers from there)
   - secotron-akv-ksp.exe, docs, example config -> %ProgramFiles%\SECOTRON\AKV-KSP
-  - registers the provider and the Event Log source on install, unregisters on uninstall
-  - never creates or removes %ProgramData%\SECOTRON\AKV-KSP\config.json (your configuration)
+  - creates %ProgramData%\SECOTRON\AKV-KSP with a protected ACL (owner Administrators; only
+    SYSTEM and Administrators, nothing inherited) and keeps it on uninstall; never creates or
+    removes config.json in it (your configuration)
+  - registers the provider and the Event Log source on install (quietly, output in the MSI
+    log; undone if the installation rolls back), unregisters on uninstall
   The UpgradeCode must never change: it ties all versions together for upgrades.
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
@@ -30,10 +34,12 @@
 
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="SecotronDir" Name="SECOTRON">
-        <Directory Id="INSTALLDIR" Name="AKV-KSP">
+        <!-- Private (mixed-case) id: the install folder cannot be redirected from the command
+             line to a location where non-administrators could replace the CLI that runs as SYSTEM. -->
+        <Directory Id="InstallFolder" Name="AKV-KSP">
           <Component Id="Cli" Bitness="always64">
             <File Id="CliExe" Source="$(var.BinDir)\secotron-akv-ksp.exe" KeyPath="yes" />
-            <Environment Id="PathEntry" Name="PATH" Value="[INSTALLDIR]" Action="set" Part="last" System="yes" Permanent="no" />
+            <Environment Id="PathEntry" Name="PATH" Value="[InstallFolder]" Action="set" Part="last" System="yes" Permanent="no" />
           </Component>
           <Component Id="DocReadme" Bitness="always64">
             <File Id="Readme" Source="README.md" KeyPath="yes" />
@@ -54,13 +60,43 @@
       </Directory>
     </StandardDirectory>
 
-    <!-- Registration runs as LocalSystem after the files are in place. -->
-    <CustomAction Id="RegisterProvider" FileRef="CliExe" ExeCommand="install"
+    <!-- Configuration folder: protected DACL (P), no inherited entries, owner Administrators.
+         Applied through MsiLockPermissionsEx (Windows Installer 5). Kept on uninstall. -->
+    <StandardDirectory Id="CommonAppDataFolder">
+      <Directory Id="SecotronDataDir" Name="SECOTRON">
+        <Directory Id="ConfigFolder" Name="AKV-KSP">
+          <Component Id="ConfigFolderAcl" Guid="{940DB6B3-9AD9-4075-9EBC-4C17F64B3633}"
+                     Bitness="always64" KeyPath="yes" Permanent="yes">
+            <CreateFolder>
+              <PermissionEx Sddl="O:BAG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)" />
+            </CreateFolder>
+          </Component>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+
+    <!-- Registration runs as LocalSystem after the files are in place, through the Util
+         extension's quiet execution (no console window; output goes to the MSI log). The
+         property with the action's name carries the command line to the deferred action. -->
+    <SetProperty Id="RegisterProvider" Value="&quot;[#CliExe]&quot; install"
+                 Before="RegisterProvider" Sequence="execute" />
+    <SetProperty Id="RollbackRegisterProvider" Value="&quot;[#CliExe]&quot; uninstall"
+                 Before="RollbackRegisterProvider" Sequence="execute" />
+    <SetProperty Id="UnregisterProvider" Value="&quot;[#CliExe]&quot; uninstall"
+                 Before="UnregisterProvider" Sequence="execute" />
+    <CustomAction Id="RegisterProvider" BinaryRef="Wix4UtilCA_X64" DllEntry="WixQuietExec"
                   Execute="deferred" Impersonate="no" Return="check" />
-    <CustomAction Id="UnregisterProvider" FileRef="CliExe" ExeCommand="uninstall"
+    <CustomAction Id="RollbackRegisterProvider" BinaryRef="Wix4UtilCA_X64" DllEntry="WixQuietExec"
+                  Execute="rollback" Impersonate="no" Return="ignore" />
+    <CustomAction Id="UnregisterProvider" BinaryRef="Wix4UtilCA_X64" DllEntry="WixQuietExec"
                   Execute="deferred" Impersonate="no" Return="ignore" />
     <InstallExecuteSequence>
-      <Custom Action="RegisterProvider" After="InstallFiles" Condition="NOT REMOVE" />
+      <!-- The rollback action is scheduled first so a failed registration is undone too. It
+           only runs for a first install: rolling back a repair or upgrade must not remove a
+           registration the previous installation still needs. -->
+      <Custom Action="RollbackRegisterProvider" Before="RegisterProvider"
+              Condition="NOT Installed AND NOT WIX_UPGRADE_DETECTED" />
+      <Custom Action="RegisterProvider" After="InstallFiles" Condition="NOT Installed OR REINSTALL" />
       <Custom Action="UnregisterProvider" Before="RemoveFiles" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
     </InstallExecuteSequence>
 
@@ -72,6 +108,7 @@
       <ComponentRef Id="DocNotice" />
       <ComponentRef Id="DocTroubleshooting" />
       <ComponentRef Id="DocConfigExample" />
+      <ComponentRef Id="ConfigFolderAcl" />
     </Feature>
   </Package>
 </Wix>
