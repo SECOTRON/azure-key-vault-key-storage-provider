@@ -1,0 +1,50 @@
+# 🧪 Testers wanted
+
+Some features are implemented and unit-tested, but we have not yet run them on real
+infrastructure. We only call something **supported** once it has passed on real servers. Until
+then it is listed here. If you can try one of these, even in a lab, please tell us how it went.
+
+**How to report:** open a
+[**Test report**](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/issues/new?template=test_report.yml)
+issue. A short "it worked on X" helps too. Remove secrets, tokens, tenant names and internal
+host names before you paste logs.
+
+## ✅ What is tested today
+
+Every scenario below runs on real Azure VMs in our CI ([how it is tested](TECHNICAL.md#-how-it-is-tested)):
+
+| Area | Tested |
+| --- | --- |
+| Vaults | Key Vault **Standard** (software keys) and **Premium** (HSM keys) |
+| Keys | RSA 2048 and 4096 (HSM RSA 4096 through the README quick start), ECDSA P-256 (software and HSM) |
+| Identity | System-assigned managed identity of an Azure VM. Service principal (certificate and LSA secret), with a manual script on an Azure VM |
+| AD CS | Standalone root CA, standalone subordinate CA (signed by a test root on the same VM), CA certificate renewal with the same key and with a new key (software keys) |
+| OS | Windows Server 2022 Datacenter Azure Edition (Desktop Experience) on every run. 2019, 2022 Core and 2025 (Desktop and Core) are in the CI matrix, but no full-matrix run has passed yet |
+
+## 🙋 What we would like you to test
+
+| Scenario | Status | What we would like to know |
+| --- | --- | --- |
+| **Azure Arc-enabled servers** (`"source": "arc"`, on-premises or other clouds) | 🆕 implemented, unit-tested only | Does the provider get a token from the Connected Machine agent on your server, and do CA install, issuance and CRLs work? Agent version, Windows version, proxy or Arc private link in use? |
+| **Managed HSM** | same REST API, never run | CA install, issuance, CRL and restart on a Managed HSM key; RBAC (local Managed HSM roles) you used; any error codes |
+| **Sovereign clouds** (Azure US Government, Azure operated by 21Vianet) | host and sign-in allowlists only | Managed identity or service principal with `authority_host` (`login.microsoftonline.us`, `login.chinacloudapi.cn`, `login.partner.microsoftonline.cn`); vault and Managed HSM hosts |
+| **On-premises CA with a service principal** (certificate or LSA secret) | tested on an Azure VM only | A real on-premises server, with a proxy or TLS inspection, a TPM-backed certificate, certificate rotation |
+| **User-assigned managed identity** (`auth.client_id`) | unit-tested only | A VM with one or several user-assigned identities |
+| **Private endpoints, firewalled vaults, HTTPS proxy, TLS inspection** | unit-tested only | Your network setup, DNS (private DNS zones / resolvers), proxy product |
+| **Other Windows Server versions and editions** | 2019 / 2025 / Core: in the CI matrix, not yet passed | Results on 2019, 2022 Core, 2025, Standard edition, non-Azure editions. **2016 is not supported** (and not tested) |
+| **Clustered / failover AD CS** | never run | Both nodes configured with the same key map; failover while signing; CRL publication after failover |
+| **Enterprise CA in a production AD forest, OCSP at scale** | lab-tested quarterly in a throwaway forest | Enterprise CA with templates and auto-enrolment in a real forest; Online Responder with many requests |
+| **HSM-backed key, CA renewal with a new key** | new-key renewal is tested with software keys only | Renewal with a new `RSA-HSM` / `EC-HSM` key in a Premium vault or Managed HSM |
+| **Other key sizes and curves** (RSA 3072, ECDSA P-384 / P-521) | unit-tested only | CA install and issuance on such a key |
+| **Very high signing volumes, throttling** | retry logic unit-tested | Peak signatures per second, HTTP 429 (event 201) behaviour, impact on AD CS queues, RSA-4096 HSM keys under load |
+
+## 📝 What to include in a report
+
+- Provider version (`secotron-akv-ksp version`) and the output of `secotron-akv-ksp status`
+- Windows Server version and edition, CA type, vault tier, key type and size, authentication
+- What you did, what happened, and whether it matches the docs
+- Relevant events from source `SECOTRON-AKV-KSP` (see [TROUBLESHOOTING](../TROUBLESHOOTING.md)),
+  with secrets and internal names removed
+
+Thank you! Each report moves a scenario from this page into the
+[support table](../README.md#-what-is-supported).

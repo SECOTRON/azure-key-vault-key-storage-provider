@@ -13,6 +13,10 @@
 
 *Standard, Premium or Managed HSM at a glance, with a two-question decision flow.*
 
+> **Managed HSM: testers wanted.** The provider uses the same Key Vault keys API for Managed HSM,
+> but we have not validated it on a real Managed HSM yet. Standard and Premium are tested on
+> every build. See [Testers wanted](TESTERS-WANTED.md) before planning a Managed HSM deployment.
+
 | | **Standard** | **Premium** | **Managed HSM** |
 | --- | --- | --- | --- |
 | Key protection | Software, inside Key Vault | **HSM** (`RSA-HSM` / `EC-HSM` keys) | **HSM**, single-tenant pool |
@@ -106,7 +110,7 @@ the same evidence; your own key management policy completes it.
 
 ## ✅ Hardening checklist for audits
 
-- [ ] Premium vault (or Managed HSM), `RSA-HSM` / `EC-HSM` key, non-exportable, **purge protection on**, `CanNotDelete` lock
+- [ ] Premium vault (or Managed HSM, [testers wanted](TESTERS-WANTED.md)), `RSA-HSM` / `EC-HSM` key, non-exportable, **purge protection on**, `CanNotDelete` lock
 - [ ] RBAC permission model; CA identity has *CA Key Signer* (or *Key Vault Crypto User*) on **the key** only; system-assigned identity
 - [ ] No key expiry before the CA's end of life; no automatic key rotation
 - [ ] CA VM, its resource group and identity treated as Tier 0; IMDS restricted to SYSTEM; no other roles on the CA server

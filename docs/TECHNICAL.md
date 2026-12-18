@@ -23,14 +23,14 @@ The [README](../README.md) has the short version.
 
 | Area | Requirement |
 | --- | --- |
-| OS | Windows Server 2019, 2022 or 2025 (x64), Desktop Experience or Server Core |
-| Role | AD CS Certification Authority (standalone root and standalone subordinate tested; enterprise not yet) |
-| Vault | Azure Key Vault **Standard** or **Premium**, or **Managed HSM**; RBAC permission model recommended |
-| Key | RSA 2048 / 3072 / 4096 or EC P-256 / P-384 / P-521, `sign` operation enabled, created in Key Vault |
-| Identity | Managed identity of the Azure VM / scale set (recommended), or an Entra ID service principal |
+| OS | Windows Server 2022 (x64) tested; 2019 and 2025, Desktop Experience or Server Core, are in the VM test matrix but not yet validated ([testers wanted](TESTERS-WANTED.md)). 2016 is not supported |
+| Role | AD CS Certification Authority (standalone root and standalone subordinate tested; enterprise: [testers wanted](TESTERS-WANTED.md)) |
+| Vault | Azure Key Vault **Standard** or **Premium** (both tested); **Managed HSM** uses the same API but is not validated yet ([testers wanted](TESTERS-WANTED.md)); RBAC permission model recommended |
+| Key | RSA 2048 / 4096 or EC P-256 (tested); RSA 3072, EC P-384 / P-521 ([testers wanted](TESTERS-WANTED.md)). `sign` operation enabled, created in Key Vault |
+| Identity | Managed identity of the Azure VM / scale set (recommended; system-assigned tested), of an Azure Arc-enabled server ([testers wanted](TESTERS-WANTED.md)), or an Entra ID service principal |
 | Role assignment | On **the key**, never the vault: the [`CA Key Signer`](../samples/roles) custom role (`keys/read` + `keys/sign/action` only) or **Key Vault Crypto User** (also allows encrypt, decrypt, wrap, unwrap) |
-| Network | HTTPS (443) to `*.vault.azure.net` / `*.managedhsm.azure.net` (or your private endpoint), and to `login.microsoftonline.com` for a service principal; IMDS `169.254.169.254` for a managed identity. Sovereign clouds: `vault.usgovcloudapi.net`, `vault.azure.cn` and their Managed HSM and sign-in hosts; other hosts are refused |
-| Not supported yet | Azure Arc and App Service managed identities (they use a different local endpoint) |
+| Network | HTTPS (443) to `*.vault.azure.net` / `*.managedhsm.azure.net` (or your private endpoint), and to `login.microsoftonline.com` for a service principal; IMDS `169.254.169.254` for an Azure VM managed identity, the Arc agent on `localhost:40342` for an Azure Arc-enabled server. Sovereign clouds ([testers wanted](TESTERS-WANTED.md)): `vault.usgovcloudapi.net`, `vault.azure.cn` and their Managed HSM and sign-in hosts; other hosts are refused |
+| Not supported | App Service managed identities; user-assigned identities on Azure Arc |
 
 ## 🧱 Components
 
@@ -85,6 +85,7 @@ a change. Invalid content (unknown key host, malformed ids) is refused as a whol
   },
 
   // Optional. Omit for the system-assigned managed identity.
+  // "source": "auto" (default), "imds" (Azure VM) or "arc" (Azure Arc-enabled server).
   "auth": { "method": "managed_identity", "client_id": "<user-assigned identity client id>" },
 
   // Optional. Who may open the keys besides LocalSystem and (elevated) Administrators.
@@ -106,13 +107,14 @@ a change. Invalid content (unknown key host, malformed ids) is refused as a whol
 | `new_keys` | Same form as `keys`, for a key a caller is going to *create*, such as AD CS renewing the CA certificate with a new key. Such a key does not exist for CNG until the caller creates it; creating it binds the name to the Key Vault key (nothing is generated) and records that in `HKLM\SOFTWARE\SECOTRON\AKV-KSP\CreatedKeys`, so every process finds it from then on. A name cannot be in both lists. See [Renewing the CA certificate](#new-key) |
 | key URI | `https://<vault>.vault.azure.net/keys/<name>/<version>` or `https://<hsm>.managedhsm.azure.net/keys/...` (sovereign-cloud equivalents allowed). No other hosts, ports or query strings |
 | key version | **Pin it.** Without a version, the version current at first use is pinned for the life of the process (event 205 warns), so a new version in Key Vault never silently becomes the CA key; after a restart, though, the then-current version would be used. A CA renewal with a *new* key uses a new Key Vault key and a new config entry, see [Renewing the CA certificate](#-renewing-the-ca-certificate) |
-| `auth` | `managed_identity` (default) or `service_principal`, see [Authentication](#-authentication). The older top-level `managed_identity_client_id` still works |
+| `auth` | `managed_identity` (default) or `service_principal`, see [Authentication](#-authentication). A managed identity's `source` is `auto` (default: the Azure Arc agent if it is installed, else the Azure VM metadata service), `imds` or `arc`. The older top-level `managed_identity_client_id` still works |
 | `allowed_callers` | SIDs (users, groups, gMSAs) allowed to open keys in addition to LocalSystem and Administrators. Everyone else gets `NTE_PERM` and event 207. See [Security model](#-security-model) |
 | `diagnostics.*` | See [Events and telemetry](#-events-and-telemetry) |
 
-More examples in [`samples/config/`](../samples/config): user-assigned identity, Managed HSM,
-a CA renewed with a new key, service principal with certificate or secret, sovereign cloud, full
-telemetry.
+More examples in [`samples/config/`](../samples/config): user-assigned identity, Azure Arc,
+Managed HSM, a CA renewed with a new key, service principal with certificate or secret,
+sovereign cloud, full telemetry (see [samples/README](../samples/README.md) for which are
+validated on real infrastructure).
 
 **Why several keys?** One server hosts one CA, but `config.json` can list several key containers:
 
@@ -128,7 +130,7 @@ telemetry.
 The provider signs with whatever key the configuration names; how well that key is protected is
 decided in Azure. For a CA key:
 
-- **Vault**: Premium (HSM keys) or Managed HSM, **RBAC** permission model, soft delete and
+- **Vault**: Premium (HSM keys) or Managed HSM ([testers wanted](TESTERS-WANTED.md)), **RBAC** permission model, soft delete and
   **purge protection** on, **public network access disabled** (private endpoint only), and a
   `CanNotDelete` resource lock on the vault.
 - **Key**: created in Key Vault (`RSA-HSM` / `EC-HSM`), `--ops sign` only, **not exportable**
@@ -165,12 +167,51 @@ az role definition create --role-definition samples/roles/ca-key-signer.json
 
 No credential exists on the server; Azure rotates everything. The token comes from the Instance
 Metadata Service (`169.254.169.254`, never proxied), is cached and refreshed 5 minutes before
-expiry. Prefer the **system-assigned** identity: it lives and dies with the VM and cannot be
-attached anywhere else. With several user-assigned identities on the VM, set `auth.client_id`.
+expiry. Prefer the **system-assigned** identity (tested): it lives and dies with the VM and
+cannot be attached anywhere else. With several user-assigned identities on the VM, set
+`auth.client_id` (user-assigned identities: [testers wanted](TESTERS-WANTED.md)).
+
+### Azure Arc-enabled servers ([testers wanted](TESTERS-WANTED.md))
+
+For CA servers on-premises or in other clouds, onboarded to
+[Azure Arc](https://learn.microsoft.com/azure/azure-arc/servers/managed-identity-authentication):
+the server's system-assigned managed identity, so again no credential to manage. Implemented and
+unit-tested, **not yet validated on a real Arc server**: please
+[report how it goes](TESTERS-WANTED.md).
+
+```json
+{ "keys": { "SECOTRON Root CA R1": "https://kv-pki.vault.azure.net/keys/secotron-root-ca-r1/<version>" },
+  "auth": { "method": "managed_identity", "source": "arc" } }
+```
+
+With the default `"source": "auto"` the provider uses Arc whenever the Connected Machine agent
+has set the **machine** environment variable `IDENTITY_ENDPOINT`. Grant the role on the key to
+the Arc server's identity (its name is the server name). How a token is obtained, and what the
+provider checks:
+
+- The endpoint is read from `HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment`
+  (the process environment is ignored) and must be exactly `http://localhost:40342` or
+  `http://127.0.0.1:40342` with the token path; the provider always connects to `127.0.0.1`,
+  never through a proxy, never following redirects, within the 45 s operation limit.
+- The agent answers the first request with a challenge naming a key file. The provider only
+  reads a regular file (no link or junction) named `<id>.key`, at most 4 KB, directly in
+  `%ProgramData%\AzureConnectedMachineAgent\Tokens` (ProgramData from the known-folder API, the
+  resolved path checked again after opening). The file content is sent back to the agent once
+  and never logged.
+- Only SYSTEM, Administrators and members of the *Hybrid agent extension applications* group can
+  read that folder. AD CS (SYSTEM) can; another account in `allowed_callers`, such as an Online
+  Responder running as NETWORK SERVICE, cannot get a token on an Arc server.
+- Arc supports only the **system-assigned** identity: `client_id` with `"source": "arc"` is
+  refused.
+- Anyone who can run code as an administrator on the Arc server, or run extensions or commands
+  on it through Azure, can sign with the CA key: treat the Arc server and its Azure resource as
+  **Tier 0**, as for a VM.
 
 ### Service principal (discouraged)
 
-For CA servers outside Azure (on-premises, other clouds) where Azure Arc is not an option.
+For CA servers outside Azure (on-premises, other clouds) where [Azure Arc](#azure-arc-enabled-servers-testers-wanted)
+is not an option. Tested with a throwaway app registration on an Azure VM; on-premises
+servers: [testers wanted](TESTERS-WANTED.md).
 **We advise against it**: a credential that can sign with your CA key now lives on the CA
 server, and its rotation is your job. If you must:
 
@@ -207,7 +248,7 @@ secotron-akv-ksp remove-secret <app id>       # when rotating away from secrets
 ```
 
 and set `"client_secret": "lsa"` in the `auth` block. `tenant_id` is the directory GUID or a
-verified domain, `client_id` the application GUID. Sovereign clouds: set `authority_host` to
+verified domain, `client_id` the application GUID. Sovereign clouds ([testers wanted](TESTERS-WANTED.md)): set `authority_host` to
 `https://login.microsoftonline.us`, `https://login.chinacloudapi.cn` or
 `https://login.partner.microsoftonline.cn`; other hosts are refused.
 
@@ -228,14 +269,19 @@ Hardening when using a service principal:
 
 *Private endpoint, private DNS zone, optional on-premises CA and HTTPS proxy.*
 
-- **Private endpoints work.** The provider just resolves `<vault>.vault.azure.net`; with a private
+Nothing here is specific to the provider, but our VM tests use a public vault: private
+endpoints, firewalls, proxies and TLS inspection are not validated on real infrastructure yet
+([testers wanted](TESTERS-WANTED.md)).
+
+- **Private endpoints.** The provider just resolves `<vault>.vault.azure.net`; with a private
   endpoint and the `privatelink.vaultcore.azure.net` private DNS zone linked to the VNet (or a
   conditional forwarder on-premises) that resolves to the private IP. Managed HSM uses
   `privatelink.managedhsm.azure.net`.
 - Vault firewall: allow the private endpoint (and disable public access), or the server's
   public egress IP.
 - **Proxy**: set the system environment variables `HTTPS_PROXY` (and `NO_PROXY`), then restart
-  `certsvc`. WinHTTP / IE proxy settings are not used. IMDS is always reached directly.
+  `certsvc`. WinHTTP / IE proxy settings are not used. IMDS and the Azure Arc agent are always reached
+  directly.
 - **Proxy credentials** in `HTTPS_PROXY` are readable by every process and user on the server:
   prefer a proxy that authenticates the machine (or allowlists the CA's address).
 - **TLS inspection**: TLS uses SChannel and the Windows certificate store, so an inspection CA
@@ -571,7 +617,13 @@ configuration folder and file.
 
 ## 🚧 Limitations
 
-- Not yet tested: enterprise CAs, OCSP responder signing keys, multi-day soak.
-- Azure Arc / App Service managed identities: not yet supported (use a service principal).
+- Implemented but not yet validated on real infrastructure, see **[Testers wanted](TESTERS-WANTED.md)**:
+  Azure Arc-enabled servers, Managed HSM, sovereign clouds, on-premises service principals,
+  user-assigned identities, private endpoints and proxies, Windows Server versions other than
+  2022, clustered AD CS, enterprise CAs and OCSP in production forests, new HSM-backed keys at
+  renewal, RSA 3072 / P-384 / P-521, very high signing volumes.
+- Windows Server 2016: not supported.
+- App Service managed identities: not supported; user-assigned identities on Azure Arc: not
+  supported (Arc limitation).
 - One identity per process: all keys in `config.json` use the same authentication.
 - Key archival / KRA and any decryption: not supported (sign-only).

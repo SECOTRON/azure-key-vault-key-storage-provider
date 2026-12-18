@@ -34,7 +34,8 @@ secotron-akv-ksp install     # moves us back to position 1; nothing of Microsoft
 ### Event 101 — configuration error
 
 `config.json` is missing, not valid JSON or has an invalid value (a key URI on a host other than
-Key Vault / Managed HSM, a malformed tenant or client id, an unknown `authority_host`), **the file
+Key Vault / Managed HSM, a malformed tenant or client id, an unknown `authority_host`, a
+`client_id` with `"source": "arc"`), **the file
 or its folder can be changed by someone other than SYSTEM and Administrators**, or the service
 principal credential cannot be loaded (certificate not found, no usable private key, no secret
 stored with `set-secret`). The event text says which. Check:
@@ -139,6 +140,21 @@ Invoke-RestMethod -Headers @{Metadata='true'} -NoProxy `
 ```
 
 `Invoke-RestMethod -NoProxy` needs PowerShell 7; on Windows PowerShell 5.1 omit it.
+
+On an **Azure Arc-enabled server** ([testers wanted](docs/TESTERS-WANTED.md)) the token comes
+from the Connected Machine agent instead. Check the agent and its machine variable (elevated):
+
+```text
+azcmagent show                                                       # Agent status: Connected
+[Environment]::GetEnvironmentVariable('IDENTITY_ENDPOINT','Machine') # http://localhost:40342/metadata/identity/oauth2/token
+Get-Service himds                                                    # Running
+```
+
+Event 300 then says which check failed: the agent is unreachable, its challenge names a file
+outside `%ProgramData%\AzureConnectedMachineAgent\Tokens` (refused), or the file cannot be read
+(the calling account is not SYSTEM, an administrator or a member of *Hybrid agent extension
+applications*). `"source": "arc"` with a `client_id` is a configuration error (event 101):
+Arc has no user-assigned identities.
 For a **service principal**, event 300 contains the Entra ID `AADSTS…` code: `AADSTS7000215`
 wrong secret, `AADSTS700027` certificate not registered on the app, `AADSTS700016` wrong
 client id or tenant. Event 101 "No usable CNG private key" means the certificate has no private key

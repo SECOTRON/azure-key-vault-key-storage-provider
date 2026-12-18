@@ -2,9 +2,26 @@
 
 | Folder | What |
 | --- | --- |
-| [config/](config) | `config.json` examples: managed identity (system / user-assigned), Managed HSM, a CA renewed with a new key (old and new key), service principal (certificate / LSA secret), sovereign cloud, full diagnostics, extra allowed callers. All are validated by the unit tests |
+| [config/](config) | `config.json` examples (below). All are validated by the unit tests |
 | [roles/](roles) | `CA Key Signer` custom role: only `keys/read` and `keys/sign/action`, for assignment on the CA key |
 | [monitoring/](monitoring) | Datadog agent config + monitors; Azure Monitor data collection rule, KQL queries, alert rules and an Application Insights workbook |
 
 Copy one to `%ProgramData%\SECOTRON\AKV-KSP\config.json` (a folder only SYSTEM and Administrators
 can change, as the MSI creates it), replace the placeholders and restart `certsvc`. Details: [docs/TECHNICAL.md](../docs/TECHNICAL.md#-configuration-reference).
+
+## Config examples
+
+| File | Validated on real infrastructure? |
+| --- | --- |
+| [managed-identity.json](config/managed-identity.json) | ✅ Azure VM, system-assigned identity |
+| [renewed-ca.json](config/renewed-ca.json) | ✅ (new key: software keys) |
+| [service-principal-certificate.json](config/service-principal-certificate.json), [service-principal-secret.json](config/service-principal-secret.json) | ✅ on an Azure VM; on-premises: 🧪 testers wanted |
+| [full-diagnostics.json](config/full-diagnostics.json) | ✅ Event Log and Application Insights |
+| [allowed-callers.json](config/allowed-callers.json) | 🧪 testers wanted |
+| [user-assigned-identity.json](config/user-assigned-identity.json) | 🧪 testers wanted |
+| [azure-arc.json](config/azure-arc.json) | 🧪 testers wanted (new) |
+| [managed-hsm.json](config/managed-hsm.json) | 🧪 testers wanted |
+| [sovereign-cloud-us-gov.json](config/sovereign-cloud-us-gov.json) | 🧪 testers wanted |
+
+🧪 = implemented, not yet run on real infrastructure. Tried one? Please tell us:
+[Testers wanted](../docs/TESTERS-WANTED.md).
