@@ -65,7 +65,7 @@ jobs:
           winget install --manifest $dir --silent --accept-package-agreements --accept-source-agreements --disable-interactivity
           if ($LASTEXITCODE -ne 0) { throw "winget install failed ($LASTEXITCODE)" }
           $csp = certutil -csplist | Out-String
-          if ($csp -notmatch 'SECOTRON Azure Key Vault KSP') { throw 'CNG does not list the provider after install' }
+          if ($csp -notmatch 'SECOTRON Azure Key Vault Key Storage Provider') { throw 'CNG does not list the provider after install' }
           'Provider registered.'
           & "$env:ProgramFiles\SECOTRON\AKV-KSP\secotron-akv-ksp.exe" version
           $arp = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' |
@@ -76,7 +76,7 @@ jobs:
           $p = Start-Process msiexec -ArgumentList "/x $code /qn /norestart" -Wait -PassThru
           if ($p.ExitCode -notin 0, 3010) { throw "uninstall failed ($($p.ExitCode))" }
           $csp = certutil -csplist | Out-String
-          if ($csp -match 'SECOTRON Azure Key Vault KSP') { throw 'provider still registered after uninstall' }
+          if ($csp -match 'SECOTRON Azure Key Vault Key Storage Provider') { throw 'provider still registered after uninstall' }
           'Uninstalled cleanly.'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
