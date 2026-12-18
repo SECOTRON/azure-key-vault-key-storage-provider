@@ -6,7 +6,8 @@
 #   - resource group  rg-akvksp-ci                   (all CI test resources live here)
 #   - storage account (keyless) + container tfstate  (per-run OpenTofu state)
 #   - app registration "secotron-akv-ksp-ci" with ONE federated credential:
-#       GitHub environment azure-vm-tests of the repository (no client secret exists)
+#       GitHub environment azure-vm-tests of the repository (no client secret exists);
+#       the subject format is read from GitHub (needs gh logged in to the repo owner)
 #   - roles, all scoped to rg-akvksp-ci only:
 #       Contributor
 #       Role Based Access Control Administrator, restricted by an ABAC condition to granting
@@ -46,7 +47,10 @@ APP_ID=$(az ad app list --display-name "$APP_NAME" --query "[0].appId" -o tsv)
 [ -z "$APP_ID" ] && APP_ID=$(az ad app create --display-name "$APP_NAME" --sign-in-audience AzureADMyOrg --query appId -o tsv)
 SP_ID=$(az ad sp show --id "$APP_ID" --query id -o tsv 2>/dev/null || az ad sp create --id "$APP_ID" --query id -o tsv)
 
-SUBJECT="repo:${REPO}:environment:${ENVIRONMENT}"
+# GitHub's OIDC subject prefix: newer repositories use immutable ids
+# (repo:Owner@<id>/name@<id>), older ones repo:Owner/name. Ask GitHub which applies.
+PREFIX=$(gh api "repos/${REPO}/actions/oidc/customization/sub" --jq '.sub_claim_prefix // empty' 2>/dev/null || true)
+SUBJECT="${PREFIX:-repo:${REPO}}:environment:${ENVIRONMENT}"
 existing=$(az ad app federated-credential list --id "$APP_ID" --query "[?subject=='$SUBJECT'] | [0].name" -o tsv)
 if [ -z "$existing" ]; then
   az ad app federated-credential create --id "$APP_ID" --parameters "{
