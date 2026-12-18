@@ -1,0 +1,82 @@
+// SECOTRON Azure Key Vault KSP - misuse detection on the Key Vault side
+//
+// These queries read what Key Vault itself records, independent of the CA server. They need
+// the vault's diagnostic settings to send the "AuditEvent" category to the workspace
+// (off by default). Resource-specific mode fills AZKVAuditLogs; the legacy
+// "Azure diagnostics" mode fills AzureDiagnostics (alternative queries marked "legacy").
+// Activity log queries need the subscription's activity log in the same workspace.
+//
+// Replace the placeholders, then run each query on its own.
+let caKey = "secotron-root-ca-r1";                       // Key Vault key name of the CA key
+let caIdentity = "00000000-0000-0000-0000-000000000000"; // object id of the CA's identity
+let caAddresses = dynamic(["10.0.1.4"]);                  // private IP(s) of the CA server
+
+
+// (m1) KeySign by anyone other than the CA's identity, or from an unexpected address
+AZKVAuditLogs
+| where TimeGenerated > ago(1d)
+| where OperationName == "KeySign" and tostring(RequestUri) has strcat("/keys/", caKey, "/")
+| extend caller = tostring(Identity.claim.oid)
+| where caller != caIdentity or CallerIpAddress !in (caAddresses)
+| project TimeGenerated, caller, CallerIpAddress, ResultSignature, RequestUri, _ResourceId
+
+
+// (m1, legacy) the same in AzureDiagnostics
+AzureDiagnostics
+| where TimeGenerated > ago(1d)
+| where ResourceProvider == "MICROSOFT.KEYVAULT" and OperationName == "KeySign"
+| where requestUri_s has strcat("/keys/", caKey, "/")
+| where identity_claim_oid_g != caIdentity or CallerIPAddress !in (caAddresses)
+| project TimeGenerated, identity_claim_oid_g, CallerIPAddress, ResultSignature, requestUri_s
+
+
+// (m2) Unusual signing volume: hourly KeySign count far above the 14-day baseline
+let baseline = AZKVAuditLogs
+    | where TimeGenerated between (ago(14d) .. ago(1h))
+    | where OperationName == "KeySign" and tostring(RequestUri) has strcat("/keys/", caKey, "/")
+    | summarize perHour = count() by bin(TimeGenerated, 1h)
+    | summarize p99 = percentile(perHour, 99);
+AZKVAuditLogs
+| where TimeGenerated > ago(1h)
+| where OperationName == "KeySign" and tostring(RequestUri) has strcat("/keys/", caKey, "/")
+| summarize signatures = count()
+| extend threshold = toscalar(baseline) * 3 + 10
+| where signatures > threshold
+
+
+// (m3) Changes to the CA key itself: update, delete, backup, restore, import, purge, rotation policy
+AZKVAuditLogs
+| where TimeGenerated > ago(1d)
+| where OperationName in ("KeyUpdate", "KeyDelete", "KeyBackup", "KeyRestore", "KeyImport",
+                          "KeyPurge", "KeyCreate", "KeyRotate", "KeyRotationPolicyUpdate",
+                          "KeyRelease")
+| where tostring(RequestUri) has strcat("/keys/", caKey)
+| project TimeGenerated, OperationName, caller = tostring(Identity.claim.oid), CallerIpAddress, ResultSignature
+
+
+// (m4) Role assignments created or removed on the vault, its keys or above (Activity log)
+AzureActivity
+| where TimeGenerated > ago(1d)
+| where OperationNameValue in ("MICROSOFT.AUTHORIZATION/ROLEASSIGNMENTS/WRITE",
+                               "MICROSOFT.AUTHORIZATION/ROLEASSIGNMENTS/DELETE")
+| where ActivityStatusValue == "Success"
+| project TimeGenerated, Caller, OperationNameValue, _ResourceId, Properties
+
+
+// (m5) Vault configuration changes and code execution on the CA VM (Activity log)
+AzureActivity
+| where TimeGenerated > ago(1d)
+| where OperationNameValue in ("MICROSOFT.KEYVAULT/VAULTS/WRITE", "MICROSOFT.KEYVAULT/VAULTS/DELETE",
+                               "MICROSOFT.COMPUTE/VIRTUALMACHINES/RUNCOMMAND/ACTION",
+                               "MICROSOFT.COMPUTE/VIRTUALMACHINES/RUNCOMMANDS/WRITE",
+                               "MICROSOFT.COMPUTE/VIRTUALMACHINES/EXTENSIONS/WRITE",
+                               "MICROSOFT.COMPUTE/VIRTUALMACHINES/WRITE")
+| where ActivityStatusValue == "Success"
+| project TimeGenerated, Caller, OperationNameValue, _ResourceId
+
+
+// (m6) Processes refused by the provider on the CA server (Event table, event 207)
+Event
+| where TimeGenerated > ago(1d)
+| where Source == "SECOTRON-AKV-KSP" and EventID == 207
+| project TimeGenerated, Computer, RenderedDescription

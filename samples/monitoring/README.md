@@ -9,6 +9,7 @@ optionally, to **Application Insights** as `customEvents` (cloud role
 |---|---|
 | [`azure-monitor/dcr-windows-events.json`](azure-monitor/dcr-windows-events.json) | ARM template: data collection rule that ships KSP events to a Log Analytics workspace |
 | [`azure-monitor/queries.kql`](azure-monitor/queries.kql) | KQL queries: errors by event ID, latency percentiles, throttling, failures, volume |
+| [`azure-monitor/misuse-detection.kql`](azure-monitor/misuse-detection.kql) | KQL on Key Vault's audit log and the Activity log: signing by other identities or addresses, unusual volume, key, role and VM changes |
 | [`azure-monitor/workbook.json`](azure-monitor/workbook.json) | Azure Monitor workbook (dashboard) on top of Application Insights |
 | [`azure-monitor/alerts.md`](azure-monitor/alerts.md) | Log search alert rules to create from the queries |
 | [`datadog/conf.d/win32_event_log.d/conf.yaml`](datadog/conf.d/win32_event_log.d/conf.yaml) | Datadog Agent config that collects KSP events from the Event Log |
@@ -20,13 +21,15 @@ optionally, to **Application Insights** as `customEvents` (cloud role
 |---|---|---|---|
 | 101 | ConfigError | Error | **Alert** - config.json invalid, KSP cannot work |
 | 200 | KeyVaultUnavailable | Error | **Alert** - gave up after retries |
-| 202 | KeyVaultAccessDenied | Error | **Alert** - missing *Key Vault Crypto User* role |
+| 202 | KeyVaultAccessDenied | Error | **Alert** - missing signing role (*CA Key Signer* / *Key Vault Crypto User*) on the key |
 | 203 | KeyNotFound | Error | **Alert** - configured key missing in Key Vault |
 | 300 | TokenFailure | Error | **Alert** - managed identity token could not be obtained |
 | 400 | SignFailed | Error | **Alert** - a signature failed |
 | 900 | InternalError | Error | **Alert** - please report it |
 | 200 | KeyVaultUnavailable | Warning | Warn if sustained - transient 5xx, retrying |
 | 201 | KeyVaultThrottled | Warning | Warn if sustained - HTTP 429, retrying |
+| 207 | CallerNotAllowed | Warning | **Alert** - a process whose identity is not allowed tried to open a key |
+| 205 | KeyVersionNotPinned | Warning | Fix - pin the key version in config.json |
 | 204 | KeyNotConfigured | Warning | Config hygiene - an application asked for a key not in config.json |
 | 206 | KeyCreationRefused | Warning | Config hygiene - an application tried to create a key |
 | 100, 410, 500 | ProviderLoaded, SignCompleted, Trace | Info | No alert (410 only with `audit=true`, 500 only with `diagnostics.verbose=true`) |

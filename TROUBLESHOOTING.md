@@ -33,19 +33,26 @@ secotron-akv-ksp install     # moves us back to position 1; nothing of Microsoft
 
 ### Event 101 — configuration error
 
-`config.json` is missing or not valid JSON, the `auth` block is invalid, or the service principal
-credential cannot be loaded (certificate not found, no usable private key, DPAPI secret made on
-another machine). The event text says which. Validate:
+`config.json` is missing, not valid JSON or has an invalid value (a key URI on a host other than
+Key Vault / Managed HSM, a malformed tenant or client id, an unknown `authority_host`), **the file
+or its folder can be changed by someone other than SYSTEM and Administrators**, or the service
+principal credential cannot be loaded (certificate not found, no usable private key, no secret
+stored with `set-secret`). The event text says which. Check:
 
 ```powershell
 Get-Content "$env:ProgramData\SECOTRON\AKV-KSP\config.json" -Raw | ConvertFrom-Json
 [Environment]::GetEnvironmentVariable('SECOTRON_AKV_CONFIG','Machine')   # override in use?
-Restart-Service certsvc      # the config is read once per process
+icacls "$env:ProgramData\SECOTRON\AKV-KSP"; icacls "$env:ProgramData\SECOTRON\AKV-KSP\config.json"
 ```
+
+Owner and every entry that can write must be `NT AUTHORITY\SYSTEM`, `BUILTIN\Administrators` or
+`NT SERVICE\TrustedInstaller`. To repair, run the two `icacls` lines from the
+[quick start](README.md#-quick-start-5-steps) (step 3), remove any other entry that grants
+write access, then `Restart-Service certsvc` (the configuration is read once per process).
 
 ### Event 202 — access denied (403)
 
-The identity lacks **Key Vault Crypto User** on the key, or the vault uses access policies
+The identity lacks **CA Key Signer** or **Key Vault Crypto User** on the key, or the vault uses access policies
 instead of RBAC (then grant the `get` and `sign` key permissions). Role assignments can take a
 few minutes to apply.
 
@@ -66,12 +73,28 @@ az keyvault key show --id "<the URI from config.json>" --query "{kid:key.kid, en
 
 ### Event 204 — key not configured
 
-Something asked for a key name that is not in `config.json`. Names are **case-sensitive** and
-must equal the CA's key container name (normally the CA name, e.g. `SECOTRON Root CA R1`):
+Something asked for a key name that is not in `config.json` (the name is in the event only with
+`diagnostics.audit` on). Names are **case-sensitive** and must equal the CA's key container name
+(normally the CA name, e.g. `SECOTRON Root CA R1`):
 
 ```powershell
 certutil -getreg CA\CommonName
 ```
+
+### Event 205 — key version not pinned
+
+A key URI in `config.json` has no version. The provider uses the version that was current when
+the process first used the key, until it restarts. Pin it: append the version shown in the event
+to the URI.
+
+### Event 207 — caller not allowed (NTE_PERM)
+
+A process opened a key but runs as an identity that may not use the provider's keys: only
+LocalSystem (the CA service), **elevated** members of Administrators and the SIDs in
+`allowed_callers` may. The event names the caller's SID and process. A PowerShell or `certutil`
+session that is not "Run as administrator" is the usual cause. For a service account that
+legitimately signs, add its SID (or its group's) to `allowed_callers`. Anything else is worth
+investigating.
 
 ### Event 200 / 300 — Key Vault or token endpoint unreachable
 
@@ -92,9 +115,13 @@ Invoke-RestMethod -Headers @{Metadata='true'} -NoProxy `
 `Invoke-RestMethod -NoProxy` needs PowerShell 7; on Windows PowerShell 5.1 omit it.
 For a **service principal**, event 300 contains the Entra ID `AADSTS…` code: `AADSTS7000215`
 wrong secret, `AADSTS700027` certificate not registered on the app, `AADSTS700016` wrong
-client id or tenant. Event 101 "No usable CNG private key" means the certificate has no private key, it
-is a legacy CSP key, or the CA service account cannot read it
-(`certlm.msc` → certificate → *All Tasks* → *Manage Private Keys*).
+client id or tenant. Event 101 "No usable CNG private key" means the certificate has no private key
+or it is a legacy CSP key: re-import it into the *Microsoft Software Key Storage Provider* (or the
+TPM). "No client secret is stored" means `secotron-akv-ksp set-secret <client id>` has not been
+run (elevated) on this server.
+
+Each operation is given up after 45 s in total (token, retries and backoff included); AD CS then
+fails that request or retries the CRL later.
 
 ### Event 201 — throttled
 
@@ -131,7 +158,9 @@ Event 500 traces each CNG call (open, properties, sign, enumeration) with its re
 Without touching the config, [DebugView](https://learn.microsoft.com/sysinternals/downloads/debugview)
 (*Capture Global Win32*) shows every event live through `OutputDebugString`.
 
-Test signing outside AD CS (.NET, Windows PowerShell 5.1 or 7):
+Test signing outside AD CS (.NET, Windows PowerShell 5.1 or 7; elevated, since only SYSTEM and
+administrators may open the key). It is a real Key Vault signature and appears as a `KeySign`
+entry in the vault's audit log, so tell whoever watches that log:
 
 ```powershell
 $p = [Security.Cryptography.CngProvider]::new('SECOTRON Azure Key Vault Key Storage Provider')
@@ -148,7 +177,10 @@ $pub.VerifyData([byte[]](1..32), $sig, 'SHA256', [Security.Cryptography.RSASigna
 
 ## 📦 Support bundle
 
-Attach this to an issue (it contains no secrets; review before sharing):
+The bundle contains no private keys or credentials, but it does contain identifiers (server name,
+vault and key names, event texts); ids, thumbprints and the telemetry connection string are
+removed. Review it before sharing, and send it to [support@secotron.eu](mailto:support@secotron.eu)
+rather than attaching it to a public issue if any of that is sensitive.
 
 ```powershell
 $out = "$env:TEMP\secotron-akv-ksp-support"; New-Item -ItemType Directory -Force $out | Out-Null
@@ -156,11 +188,15 @@ secotron-akv-ksp version > "$out\version.txt"; secotron-akv-ksp status > "$out\s
 certutil -csplist > "$out\csplist.txt"
 Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='SECOTRON-AKV-KSP'} -MaxEvents 500 |
   Select-Object TimeCreated, Id, LevelDisplayName, Message | Export-Csv "$out\events.csv" -NoTypeInformation
-(Get-Content "$env:ProgramData\SECOTRON\AKV-KSP\config.json" -Raw) -replace '"client_secret_dpapi"\s*:\s*"[^"]*"', '"client_secret_dpapi":"<removed>"' |
-  Set-Content "$out\config.json"
+$cfg = Get-Content "$env:ProgramData\SECOTRON\AKV-KSP\config.json" -Raw
+foreach ($k in 'app_insights_connection_string', 'tenant_id', 'client_id', 'managed_identity_client_id', 'certificate_thumbprint') {
+  $cfg = $cfg -replace "(`"$k`"\s*:\s*)`"[^`"]*`"", '$1"<removed>"'
+}
+Set-Content "$out\config.json" $cfg
 Get-ComputerInfo -Property OsName, OsVersion, OsBuildNumber > "$out\os.txt"
 Compress-Archive "$out\*" "$out.zip" -Force; "Bundle: $out.zip"
 ```
 
-Then open an [issue](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/issues/new/choose).
+Then open an [issue](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/issues/new/choose)
+(or mail it, see above).
 Security problems: see [SECURITY.md](SECURITY.md), not a public issue.

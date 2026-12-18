@@ -1,9 +1,11 @@
 # Compliance: Standard vs Premium, and framework mapping
 
 > **Not legal or audit advice.** This maps the provider and Azure Key Vault to common
-> controls so you can build your own evidence. Your auditor decides. Verify current FIPS
-> certificates on Microsoft's [Key Vault compliance page](https://learn.microsoft.com/azure/key-vault/general/about-keys-secrets-certificates#compliance)
-> and [Service Trust Portal](https://servicetrust.microsoft.com/).
+> controls so you can build your own evidence. Your auditor decides. Microsoft's current Key Vault
+> documentation states **FIPS 140-3 Level 3** for HSM-protected keys (Premium and Managed HSM;
+> see [About keys](https://learn.microsoft.com/azure/key-vault/keys/about-keys)); confirm the
+> current validation and certificate with Microsoft and the
+> [Service Trust Portal](https://servicetrust.microsoft.com/) before relying on it.
 
 ## 🏷️ Which vault tier for which CA?
 
@@ -14,16 +16,19 @@
 | | **Standard** | **Premium** | **Managed HSM** |
 | --- | --- | --- | --- |
 | Key protection | Software, inside Key Vault | **HSM** (`RSA-HSM` / `EC-HSM` keys) | **HSM**, single-tenant pool |
-| FIPS 140 validation | Level 1 (software module) | **Level 3** HSM | **Level 3** HSM |
-| Key exportable via API | No (non-exportable either way) | No | No |
+| FIPS 140 validation | Level 1 (software module) | **FIPS 140-3 Level 3** HSM (per Microsoft's current Key Vault docs) | **FIPS 140-3 Level 3** HSM (per Microsoft's current docs) |
+| Key exportable via API | No, unless created exportable with a release policy (Secure Key Release) | No, unless created exportable | No, unless created exportable |
 | Who controls the HSM security domain | Microsoft | Microsoft (multi-tenant) | **You** (security domain + quorum) |
 | Typical cost per CA key / year | cents | ≈ $12–$60 | ≈ $28k per pool |
-| Fits | Lab, test, internal low-assurance CAs | **Most enterprise PKIs**: root and issuing CAs | Regulated / publicly trusted CAs, sovereignty demands |
+| Fits | Lab, test, internal low-assurance CAs | **Most enterprise PKIs**: root and issuing CAs | Regulated CAs and sovereignty demands; **may** support publicly trusted issuing CAs (confirm with your auditor) |
 
 **Rule of thumb**: production roots and issuing CAs → **Premium HSM key** at minimum. When a
 requirement says "FIPS 140 Level 3" or "certified HSM under the CA's exclusive control", read
 it carefully: Premium meets the *Level 3* part; *exclusive control* of the HSM is what Managed
-HSM adds.
+HSM adds. **Create CA keys non-exportable** (no `--exportable`, no release policy): an exportable
+key with a Secure Key Release policy can leave the HSM. **Offline roots** generally cannot depend
+on a cloud API: a root that must be air-gapped (as most CA/Browser Forum and network-security
+requirements expect for publicly trusted roots) stays on an offline HSM.
 
 ## 🗺️ Framework mapping
 
@@ -40,7 +45,7 @@ Legend: ✅ the provider + Key Vault help you meet it · 🟡 helps, your proces
 | --- | --- | --- |
 | A.8.24 Use of cryptography | Key lifecycle in Key Vault; CA key generated in HSM, non-exportable; algorithm/size policy enforced by key type | ✅ |
 | A.5.15 / A.8.2 / A.8.3 Access control, privileged access | Azure RBAC: only *Key Vault Crypto User* to the CA identity; *Crypto Officer* for key admins, separated from CA admins | ✅ |
-| A.5.17 Authentication information | Managed identity: no stored credential. Service principal: certificate in non-exportable key / DPAPI | ✅ / 🟡 |
+| A.5.17 Authentication information | Managed identity: no stored credential. Service principal: certificate with a non-exportable / TPM key (preferred), or a secret in LSA private data | ✅ / 🟡 |
 | A.8.15 Logging, A.8.16 Monitoring | Key Vault `AuditEvent` per signature (off-host), Event Log ids, App Insights / Datadog samples | ✅ |
 | A.8.13 Backup | Key Vault soft delete + purge protection; HSM key backup only within the same geography | 🟡 enable purge protection |
 | A.5.23 Cloud services | Key Vault SLA, region choice, Microsoft's ISO 27001/27017/27018 certificates | 🟡 |
@@ -53,14 +58,15 @@ Legend: ✅ the provider + Key Vault help you meet it · 🟡 helps, your proces
 | (h) Policies and procedures on cryptography and, where appropriate, encryption | HSM-protected CA keys, documented key ownership, algorithm control | ✅ |
 | (i) Access control policies and asset management | RBAC least privilege; keys are inventoried assets in Key Vault | ✅ |
 | (j) MFA / secured authentication | Managed identity (no password); Entra ID PIM + MFA for key administrators | 🟡 |
-| (b) Incident handling | Event ids + alert samples; Key Vault audit log for forensics; instant revocation of the identity's role | ✅ |
+| (b) Incident handling | Event ids + alert samples (including misuse detection); Key Vault audit log for forensics; disabling the key stops signing at once (role removal takes minutes) | ✅ |
 | (c) Business continuity | Key Vault zone/region redundancy; CA DR = rebuild server, same key | 🟡 |
 | (d) Supply chain security | SBOM, provenance attestations, pinned dependencies, open source code | ✅ |
 | (e) Security in development and maintenance | CI with CodeQL, cargo-deny, secret scanning; VM integration tests | ✅ |
 
 Member-state transpositions (e.g. Belgium's CyberFundamentals) map onto the same measures.
-**DORA** (financial entities, Art. 9 ICT security, cryptographic controls in the RTS on ICT risk
-management) is covered by the same evidence.
+**DORA** (financial entities): Art. 9 ICT security and the cryptographic controls of the RTS on
+ICT risk management (Commission Delegated Regulation (EU) 2024/1774, Art. 6-7) are **supported by**
+the same evidence; your own key management policy completes it.
 
 ### CIS
 
@@ -85,25 +91,29 @@ management) is covered by the same evidence.
 
 | Standard | Requirement | |
 | --- | --- | --- |
-| **CA/Browser Forum Baseline Requirements** §6.2.7 (publicly trusted TLS CAs) | Private keys in systems meeting **FIPS 140 Level 3** or Common Criteria EAL 4+; plus a witnessed key ceremony (§6.1.1.1) | ⚠️ Premium or Managed HSM only; ceremony is your process |
-| **ETSI EN 319 411-1/-2** (eIDAS, qualified) | Key in a device certified per EN 419 221-5 / CC | ⚠️ confirm the HSM's certification with Microsoft before relying on it |
+| **CA/Browser Forum Baseline Requirements** §6.2.7 (publicly trusted TLS CAs) | Private keys in systems meeting **FIPS 140 Level 3** or Common Criteria EAL 4+; plus a witnessed key ceremony (§6.1.1.1) and the CA/B Forum network security requirements (offline roots) | ⚠️ Managed HSM may support an issuing CA; confirm with your auditor; ceremony is your process |
+| **ETSI EN 319 411-1** (eIDAS, non-qualified certificates) | CA key in a device meeting **FIPS 140 Level 3** or **CC EAL 4+** | ⚠️ Premium or Managed HSM; confirm with your auditor |
+| **ETSI EN 319 411-2** (eIDAS, qualified certificates) | CA key in a device certified to **EN 419 221-5** (or equivalent CC protection profile) | ⚠️ confirm the HSM's certification with Microsoft before relying on it |
 | **WebTrust for CAs** | Key generation, storage, usage, audit trail | 🟡 Key Vault evidence + your ceremony |
 | **NIST SP 800-57 / SP 800-53** SC-12, SC-13 | Key establishment and management, FIPS-validated cryptography | ✅ (⚠️ Level 3 needs Premium/Managed HSM) |
-| **PCI DSS v4.0** 3.6 / 3.7 | Key management procedures, keys in secure cryptographic devices, split responsibilities | ✅ HSM tier + your procedures |
+| **PCI DSS v4.0.1** 3.6 / 3.7 (only if the CA key is in scope of the cardholder data environment) | Key management procedures, keys in secure cryptographic devices, split responsibilities | 🟡 HSM tier + your procedures |
 
 ## 🤝 Shared responsibility
 
 | You | Microsoft | This provider |
 | --- | --- | --- |
-| Vault tier, RBAC, purge protection, network isolation, key ceremony, CA policy (CP/CPS), monitoring | HSM operation, FIPS validation, availability, physical security | Never exports or caches private keys, never stores tokens on disk, signs only configured keys, logs every failure |
+| Vault tier, RBAC, purge protection, network isolation, key ceremony, CA policy (CP/CPS), monitoring, CA server and VM access (Tier 0) | HSM operation, FIPS validation, availability, physical security | Never exports or caches private keys, never stores tokens on disk, signs only configured keys for allowed callers, refuses an unprotected configuration, logs every failure |
 
 ## ✅ Hardening checklist for audits
 
-- [ ] Premium vault (or Managed HSM), `RSA-HSM` / `EC-HSM` key, **purge protection on**
-- [ ] RBAC permission model; CA identity has *Key Vault Crypto User* on **the key** only
+- [ ] Premium vault (or Managed HSM), `RSA-HSM` / `EC-HSM` key, non-exportable, **purge protection on**, `CanNotDelete` lock
+- [ ] RBAC permission model; CA identity has *CA Key Signer* (or *Key Vault Crypto User*) on **the key** only; system-assigned identity
+- [ ] No key expiry before the CA's end of life; no automatic key rotation
+- [ ] CA VM, its resource group and identity treated as Tier 0; IMDS restricted to SYSTEM; no other roles on the CA server
 - [ ] Key administrators use PIM + MFA; nobody holds standing *Crypto Officer*
 - [ ] Private endpoint; public network access disabled
-- [ ] Key Vault diagnostic logs → Log Analytics / SIEM, retention per your policy
-- [ ] Event ids 101/202/203/300/400/900 alerted ([samples](../samples/monitoring))
+- [ ] Key Vault diagnostic settings (`AuditEvent`) → Log Analytics / SIEM, retention per your policy; misuse-detection alerts
+- [ ] Event ids 101/202/203/205/207/300/400/900 alerted ([samples](../samples/monitoring))
+- [ ] `config.json` folder owned by Administrators, writable only by SYSTEM and Administrators
 - [ ] Key version pinned in `config.json`; CA naming with generations (`R1`, `X1`, …)
-- [ ] Release verified: `gh attestation verify <msi> --repo SECOTRON/azure-key-vault-key-storage-provider`
+- [ ] Release verified: SHA256SUMS and `gh attestation verify <msi> --repo SECOTRON/azure-key-vault-key-storage-provider --signer-workflow SECOTRON/azure-key-vault-key-storage-provider/.github/workflows/release.yml`
