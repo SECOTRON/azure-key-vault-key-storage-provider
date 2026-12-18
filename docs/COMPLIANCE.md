@@ -82,7 +82,7 @@ the same evidence; your own key management policy completes it.
 
 | Domain / control | Support | |
 | --- | --- | --- |
-| CEK — Cryptography, Encryption & Key Management (CEK-03 data encryption, CEK-10 key generation, CEK-11 key purpose, CEK-12 key rotation, CEK-13/14 revocation and destruction, CEK-21 key inventory) | Keys generated in HSM, one purpose (CA signing), rotation = new version / new CA generation (R1 → R2), revocation by disabling the key or removing the role, inventory in Key Vault | ✅ |
+| CEK — Cryptography, Encryption & Key Management (CEK-03 data encryption, CEK-10 key generation, CEK-11 key purpose, CEK-12 key rotation, CEK-13/14 revocation and destruction, CEK-21 key inventory) | Keys generated in HSM, one purpose (CA signing), rotation = CA renewal with a new Key Vault key, or a new CA generation (R1 → R2), revocation by disabling the key or removing the role, inventory in Key Vault | ✅ |
 | IAM — Identity & Access Management (IAM-04 separation of duties, IAM-05 least privilege, IAM-16 authorisation) | Crypto User vs Crypto Officer vs CA admin roles | ✅ |
 | LOG — Logging and Monitoring (LOG-03, LOG-08, LOG-10 encryption monitoring) | Off-host Key Vault audit trail + local events | ✅ |
 | STA — Supply chain transparency | SBOM, provenance, shared-responsibility: Microsoft runs the HSM, you own keys and access | 🟡 |

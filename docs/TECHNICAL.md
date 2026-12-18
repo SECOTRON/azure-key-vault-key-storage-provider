@@ -10,6 +10,7 @@ The [README](../README.md) has the short version.
 - [Authentication](#-authentication)
 - [Network: private endpoints, firewalls, proxies](#-network-private-endpoints-firewalls-proxies)
 - [CA naming convention](#ca-naming-convention)
+- [Renewing the CA certificate](#-renewing-the-ca-certificate)
 - [Key Vault limits, retries and queueing](#-key-vault-limits-retries-and-queueing)
 - [Events and telemetry](#-events-and-telemetry)
 - [Security model](#-security-model)
@@ -23,7 +24,7 @@ The [README](../README.md) has the short version.
 | Area | Requirement |
 | --- | --- |
 | OS | Windows Server 2019, 2022 or 2025 (x64), Desktop Experience or Server Core |
-| Role | AD CS Certification Authority (standalone root tested; enterprise / subordinate not yet) |
+| Role | AD CS Certification Authority (standalone root and standalone subordinate tested; enterprise not yet) |
 | Vault | Azure Key Vault **Standard** or **Premium**, or **Managed HSM**; RBAC permission model recommended |
 | Key | RSA 2048 / 3072 / 4096 or EC P-256 / P-384 / P-521, `sign` operation enabled, created in Key Vault |
 | Identity | Managed identity of the Azure VM / scale set (recommended), or an Entra ID service principal |
@@ -78,6 +79,11 @@ a change. Invalid content (unknown key host, malformed ids) is refused as a whol
     "SECOTRON Root CA R1": "https://kv-pki.vault.azure.net/keys/secotron-root-ca-r1/0123456789abcdef0123456789abcdef"
   },
 
+  // Optional. Keys a caller will create: AD CS renewing a CA certificate with a new key.
+  "new_keys": {
+    "SECOTRON Root CA R1(1)": "https://kv-pki.vault.azure.net/keys/secotron-root-ca-r1-k1/fedcba9876543210fedcba9876543210"
+  },
+
   // Optional. Omit for the system-assigned managed identity.
   "auth": { "method": "managed_identity", "client_id": "<user-assigned identity client id>" },
 
@@ -97,14 +103,25 @@ a change. Invalid content (unknown key host, malformed ids) is refused as a whol
 | Setting | Notes |
 | --- | --- |
 | `keys` | Names are case-sensitive, up to 255 characters, spaces allowed. Key Vault key names allow only `a-z A-Z 0-9 -`, so the two names usually differ (`SECOTRON Root CA R1` → `secotron-root-ca-r1`) |
+| `new_keys` | Same form as `keys`, for a key a caller is going to *create*, such as AD CS renewing the CA certificate with a new key. Such a key does not exist for CNG until the caller creates it; creating it binds the name to the Key Vault key (nothing is generated) and records that in `HKLM\SOFTWARE\SECOTRON\AKV-KSP\CreatedKeys`, so every process finds it from then on. A name cannot be in both lists. See [Renewing the CA certificate](#new-key) |
 | key URI | `https://<vault>.vault.azure.net/keys/<name>/<version>` or `https://<hsm>.managedhsm.azure.net/keys/...` (sovereign-cloud equivalents allowed). No other hosts, ports or query strings |
-| key version | **Pin it.** Without a version, the version current at first use is pinned for the life of the process (event 205 warns), so a new version in Key Vault never silently becomes the CA key; after a restart, though, the then-current version would be used. AD CS renewal with a *new* key = new Key Vault version + new config entry |
+| key version | **Pin it.** Without a version, the version current at first use is pinned for the life of the process (event 205 warns), so a new version in Key Vault never silently becomes the CA key; after a restart, though, the then-current version would be used. A CA renewal with a *new* key uses a new Key Vault key and a new config entry, see [Renewing the CA certificate](#-renewing-the-ca-certificate) |
 | `auth` | `managed_identity` (default) or `service_principal`, see [Authentication](#-authentication). The older top-level `managed_identity_client_id` still works |
 | `allowed_callers` | SIDs (users, groups, gMSAs) allowed to open keys in addition to LocalSystem and Administrators. Everyone else gets `NTE_PERM` and event 207. See [Security model](#-security-model) |
 | `diagnostics.*` | See [Events and telemetry](#-events-and-telemetry) |
 
 More examples in [`samples/config/`](../samples/config): user-assigned identity, Managed HSM,
-several CAs, service principal with certificate or secret, sovereign cloud, full telemetry.
+a CA renewed with a new key, service principal with certificate or secret, sovereign cloud, full
+telemetry.
+
+**Why several keys?** One server hosts one CA, but `config.json` can list several key containers:
+
+- **A CA renewed with a new key** has one key per key index: `SECOTRON Root CA R1` and
+  `SECOTRON Root CA R1(1)`. AD CS keeps signing CRLs with the old key for the certificates issued
+  under it, so both stay configured (and signable) until the old CA certificate has expired.
+- Other software on the same server that signs with its own Key Vault key, such as an Online
+  Responder (OCSP) signing key.
+- Migration and testing: a second CA built on the server temporarily, a key under evaluation.
 
 ## 🏛️ Vault setup for a CA key
 
@@ -117,7 +134,8 @@ decided in Azure. For a CA key:
 - **Key**: created in Key Vault (`RSA-HSM` / `EC-HSM`), `--ops sign` only, **not exportable**
   (no release policy). Set no expiry (`exp`) shorter than the CA's life: Key Vault refuses to
   sign after `exp`, and every certificate and CRL fails from that moment. Do **not** enable
-  automatic key rotation: a CA key changes only with a CA renewal (new key, new generation).
+  automatic key rotation: a CA key changes only with a CA renewal with a new key (a new Key
+  Vault key, see [Renewing the CA certificate](#-renewing-the-ca-certificate)).
 - **Role**: on the key scope, never the vault or resource group. `Key Vault Crypto User` also
   allows encrypt, decrypt, wrap and unwrap; the [`CA Key Signer`](../samples/roles) custom role
   allows only `keys/read` and `keys/sign/action`.
@@ -248,9 +266,104 @@ registry, the database and the CRL file names. We recommend the widely used sche
 
 The letter-plus-number suffix is the convention public CAs use to tell **instances and types**
 apart (for example Let's Encrypt's `R10`/`E5`, ISRG `Root X1`, GlobalSign `R3`/`R6`): the letter
-names the type or key family, the number the generation. A new key means a new number, never a
-reused name, so certificates, CRLs and chains stay unambiguous. Key Vault key names use the
-lower-case dashed form: `secotron-root-ca-r1`, `secotron-im-ssl-ca-x1`.
+names the type or key family, the number the generation. A **new generation** (`R1` → `R2`) is a
+new CA: a new name, its own certificate chain and CRLs, distributed as a new trust anchor. Key
+Vault key names use the lower-case dashed form: `secotron-root-ca-r1`, `secotron-im-ssl-ca-x1`.
+
+**Renewing** a CA with a new key is not a new generation: the CA keeps its name
+(`SECOTRON Root CA R1`) and AD CS appends an index to its internal names only: the key
+container `SECOTRON Root CA R1(1)` and the CRL file `SECOTRON Root CA R1(1).crl`. Name the Key
+Vault key after it: `secotron-root-ca-r1-k1`.
+
+## 🔁 Renewing the CA certificate
+
+Every CA certificate expires; AD CS renews it in place, with the same key or with a new one.
+
+### Same key (works out of the box)
+
+The CA keeps signing with the same Key Vault key; only a new certificate is issued (self-signed for
+a root, by the parent for a subordinate). Nothing changes in Key Vault or `config.json`.
+
+```text
+certutil -renewCert ReuseKeys
+Restart-Service certsvc
+```
+
+In the Certification Authority console: *All Tasks → Renew CA Certificate*, and answer **No** to
+"generate a new public and private key pair". A subordinate CA writes a request
+file for its parent CA instead of signing itself; install the parent's answer with
+`certutil -installcert <file>`.
+
+### New key
+
+AD CS asks the provider to *create* a key named `<CA name>(<n>)`, where `n` is the index of the
+CA certificate the renewal creates, i.e. the number of CA certificates the CA has so far
+(`certutil -cainfo certcount`): `(1)` for a CA that was never renewed, `(2)` for one renewed once
+with the same key, and so on.
+
+This provider never generates keys: you create the key in Key Vault first and list it in
+`config.json` under `new_keys` with exactly that name. AD CS first checks that the key does not
+exist yet (it offers to delete it otherwise), so a `new_keys` entry stays invisible until AD CS
+creates it. The provider then **adopts** it: the create request is bound to the configured Key
+Vault key, nothing is generated, overwritten or deleted, and it only succeeds when the algorithm
+and size AD CS asks for match the key (otherwise event 206 names both). The adoption is recorded
+in `HKLM\SOFTWARE\SECOTRON\AKV-KSP\CreatedKeys` (value: key name, data: key URI), so the CA
+service finds the key from then on.
+
+Use a **new key**, not a new version of the existing key: the old key must keep signing CRLs for
+the certificates issued under the old CA certificate, so both keys stay configured until that
+certificate has expired.
+
+1. Create the key, same type and size as the CA asks for (by default those of the current key):
+
+   ```text
+   az keyvault key create --vault-name kv-pki --name secotron-root-ca-r1-k1 --kty RSA-HSM --size 4096 --ops sign
+   ```
+
+2. Give the CA identity the signing role on **the new key** (as for the first key):
+
+   ```text
+   az role assignment create --assignee-object-id <CA identity object id> --assignee-principal-type ServicePrincipal \
+     --role "Key Vault Crypto User" --scope "$(az keyvault show -n kv-pki --query id -o tsv)/keys/secotron-root-ca-r1-k1"
+   ```
+
+3. Add it to `config.json` under `new_keys`, named after the CA plus the index, with the version,
+   and keep the old entry under `keys`:
+
+   ```json
+   { "keys":     { "SECOTRON Root CA R1":    "https://kv-pki.vault.azure.net/keys/secotron-root-ca-r1/<version>" },
+     "new_keys": { "SECOTRON Root CA R1(1)": "https://kv-pki.vault.azure.net/keys/secotron-root-ca-r1-k1/<version>" } }
+   ```
+
+   The index is the CA certificate count before the renewal: `certutil -cainfo certcount`
+   (`1` for a CA that was never renewed).
+
+4. Restart the CA service so it reads the new configuration, then renew without `ReuseKeys` (in the
+   console: answer **Yes** to a new key pair):
+
+   ```text
+   Restart-Service certsvc
+   certutil -renewCert
+   Restart-Service certsvc
+   ```
+
+   Event 208 (*KeyAdopted*) records that the create request was bound to the Key Vault key. The
+   entry can stay under `new_keys` (or move to `keys` at a later restart: same effect).
+
+5. Verify:
+
+   ```text
+   certutil -ca.cert new-ca.cer        # the newest CA certificate: its public key is the new Key Vault key
+   certutil -verifykeys                # every CA certificate matches its key
+   certutil -CRL                       # one CRL per key: "SECOTRON Root CA R1.crl" and "SECOTRON Root CA R1(1).crl"
+   ```
+
+   Compare `az keyvault key show --id <new key URI> --query key.n` with the certificate's public
+   key, and publish the new CA certificate and CRL locations as you did for the first ones.
+
+The VM tests run exactly this sequence on every build (Standard vault software keys; HSM keys
+take the same path in the provider, only Key Vault differs), and check that each CRL is signed by
+its own key and that new certificates are signed by the new key.
 
 ## 📈 Key Vault limits, retries and queueing
 
@@ -296,7 +409,7 @@ the public key is cached for 5 minutes, so **one certificate or CRL = one Key Va
 
 Application log, source **`SECOTRON-AKV-KSP`**. Warnings and errors are limited to one per id per
 minute. Events never contain key material, digests or signatures; key names appear only with
-`audit` (204, 205, 206, 207, 410) or `verbose` (500). Names supplied by callers are stripped of
+`audit` (204, 205, 206, 207, 208, 410) or `verbose` (500). Names supplied by callers are stripped of
 control characters and cut at 128 characters.
 
 | Id | Level | Meaning | Alert? |
@@ -309,8 +422,9 @@ control characters and cut at 128 characters.
 | 203 | Error | Configured key not found in Key Vault | ✅ |
 | 204 | Warning | A key was requested that is not in `config.json` | |
 | 205 | Warning | A key URI has no version; the current one is pinned until restart | ✅ |
-| 206 | Warning | Key creation requested; create keys in Key Vault instead | |
+| 206 | Warning | Key creation refused: the name is not in `config.json` (create the key in Key Vault and add it), or the request does not match the configured key | |
 | 207 | Warning | A process whose identity is not allowed tried to open a key (caller SID, process) | ✅ |
+| 208 | Info | A key creation request was bound to the configured Key Vault key (CA renewal with a new key) | |
 | 300 | Error | Could not get a token (managed identity / service principal) | ✅ |
 | 400 | Error | A signing operation failed | ✅ |
 | 410 | Info | Signature created (`audit` only) | |
@@ -334,7 +448,12 @@ trail the CA server cannot tamper with.
 
 - **Sign-only.** No create, import, export, decrypt or delete of Key Vault keys. Unnamed
   `CreatePersistedKey` returns a template object (CertEnroll probes with it) that can never be
-  finalised; named creation is refused (event 206).
+  finalised. A named `CreatePersistedKey` for a name listed in `config.json` (`keys` or
+  `new_keys`) *adopts* that existing Key Vault key: same caller check as opening it; finalising
+  only succeeds when the requested algorithm and length match; it is idempotent and
+  `NCRYPT_OVERWRITE_KEY_FLAG` changes nothing, as nothing is ever generated or replaced; a
+  `new_keys` adoption is recorded in HKLM (writable by SYSTEM and administrators only). Any
+  other name is refused (event 206), and `DeleteKey` never deletes anything.
 - **Who may open a key.** `OpenKey` checks the caller's token (the thread's impersonation token,
   else the process token): LocalSystem, **elevated** members of Administrators and the SIDs in
   `allowed_callers` are allowed; everyone else gets `NTE_PERM` and event 207. Listing the provider
@@ -417,8 +536,11 @@ of the difference — an invoice is available on request via [support@secotron.e
 - **VM tests** (weekly, on demand, `run-vm-tests` PR label) run the CI-built binaries: OpenTofu creates per-run Standard and
   Premium vaults with RSA / EC / HSM keys and a Windows Server VM per image (2019, 2022, 2025;
   Desktop and Core). The suite registers the provider, signs via .NET, installs a standalone root
-  CA on each key, issues a certificate, publishes a CRL, restarts the service, renews the CA
-  certificate and checks every certificate against Key Vault's public key; then destroys all.
+  CA on each key (software and HSM, RSA and ECDSA), issues a certificate, publishes a CRL,
+  restarts the service, renews the CA certificate with the same key and (software keys) with a
+  new key, and checks every certificate and CRL against Key Vault's public key. One run also
+  replaces the root by a standalone subordinate CA on a Key Vault key, signed by a throwaway
+  local test root. Then everything is destroyed.
   A scheduled cleanup removes leftovers of crashed runs every 6 hours.
 
 ![Release pipeline](diagrams/release-pipeline.png)
@@ -440,8 +562,7 @@ configuration folder and file.
 
 ## 🚧 Limitations
 
-- Not yet tested: enterprise and subordinate CAs, OCSP responder signing keys, HSM-backed ECDSA
-  CA keys, multi-day soak.
+- Not yet tested: enterprise CAs, OCSP responder signing keys, multi-day soak.
 - Azure Arc / App Service managed identities: not yet supported (use a service principal).
 - One identity per process: all keys in `config.json` use the same authentication.
 - Key archival / KRA and any decryption: not supported (sign-only).

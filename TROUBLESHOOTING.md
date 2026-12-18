@@ -88,6 +88,31 @@ A key URI in `config.json` has no version. The provider uses the version that wa
 the process first used the key, until it restarts. Pin it: append the version shown in the event
 to the URI.
 
+### Event 206 — key creation refused (CA renewal with a new key)
+
+The provider never generates keys. When AD CS renews the CA certificate with a **new key** it
+asks for a key named after the CA plus the index of the new CA certificate (the current
+`certutil -cainfo certcount`), for example `SECOTRON Root CA R1(1)`, and that name must be in
+`config.json` under `new_keys`, pointing at a key you created in Key Vault. With
+`diagnostics.audit` on, the event names the exact key to add. Follow
+[Renewing the CA certificate](docs/TECHNICAL.md#new-key): create the Key Vault key, grant the
+CA identity the signing role on it, add it to `config.json` (keep the old entry), restart
+`certsvc`, renew again. A refused create can leave `certutil -renewCert` waiting on an error dialog in a
+non-interactive session: end it and renew again once `config.json` is fixed.
+
+If AD CS says the private key *already exists* and offers to delete it, the name is listed under
+`keys` instead of `new_keys`, or a renewal that failed half-way already created it: move it to
+`new_keys`, or remove the stale record (`HKLM\SOFTWARE\SECOTRON\AKV-KSP\CreatedKeys`, the value
+named after the key) and renew again. The provider never deletes keys.
+
+If the event says the request *does not match* the configured key, AD CS asked for another
+algorithm or size than the Key Vault key has: create a key of the requested type and size, or
+renew with the same key instead.
+
+```text
+certutil -renewCert ReuseKeys       # renew with the same key: nothing to configure
+```
+
 ### Event 207 — caller not allowed (NTE_PERM)
 
 A process opened a key but runs as an identity that may not use the provider's keys: only
@@ -139,7 +164,8 @@ algorithm AD CS asked for and the key type (for example an RSA CA configured on 
 
 The CA certificate must match the Key Vault key. After rotating the key in Key Vault without
 renewing the CA, the CA signs with a key its certificate does not contain. Pin the key version
-in `config.json` and renew the CA certificate when you move to a new version.
+in `config.json`; to change the CA key, [renew the CA certificate with a new
+key](docs/TECHNICAL.md#new-key) instead of pointing the existing entry at another key or version.
 
 ```powershell
 certutil -verify -urlfetch <issued.cer>

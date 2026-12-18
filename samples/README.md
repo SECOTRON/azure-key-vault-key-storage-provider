@@ -2,7 +2,7 @@
 
 | Folder | What |
 | --- | --- |
-| [config/](config) | `config.json` examples: managed identity (system / user-assigned), Managed HSM, several CAs, service principal (certificate / LSA secret), sovereign cloud, full diagnostics, extra allowed callers. All are validated by the unit tests |
+| [config/](config) | `config.json` examples: managed identity (system / user-assigned), Managed HSM, a CA renewed with a new key (old and new key), service principal (certificate / LSA secret), sovereign cloud, full diagnostics, extra allowed callers. All are validated by the unit tests |
 | [roles/](roles) | `CA Key Signer` custom role: only `keys/read` and `keys/sign/action`, for assignment on the CA key |
 | [monitoring/](monitoring) | Datadog agent config + monitors; Azure Monitor data collection rule, KQL queries, alert rules and an Application Insights workbook |
 
