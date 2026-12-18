@@ -95,6 +95,10 @@ gh attestation verify secotron-akv-ksp-<version>-x64.msi --repo SECOTRON/azure-k
   --signer-workflow SECOTRON/azure-key-vault-key-storage-provider/.github/workflows/release.yml
 ```
 
+From v0.1.1 on the MSI is also Authenticode-signed by SECOTRON:
+`(Get-AuthenticodeSignature .\secotron-akv-ksp-<version>-x64.msi).Status` is `Valid`, signer
+`CN=SECOTRON`.
+
 The MSI creates the configuration folder so that only SYSTEM and Administrators can change it; the
 provider refuses a `config.json` anyone else could have written. Writing the folder yourself (or
 unsure)? Lock it (elevated):

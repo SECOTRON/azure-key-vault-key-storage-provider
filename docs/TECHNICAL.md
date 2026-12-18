@@ -516,12 +516,16 @@ trail the CA server cannot tamper with.
 - Supply chain: SHA-pinned GitHub Actions, `cargo-deny` (licences, advisories), CodeQL, gitleaks,
   SBOM (SPDX) and build-provenance attestations on every release (`gh attestation verify`),
   immutable releases, statically linked C runtime.
-- **Application control (App Control for Business / WDAC, AppLocker).** Releases are not
-  Authenticode-signed yet. Allow the two files by **file hash** (`secotron_akv_ksp.dll` in
-  `System32`, `secotron-akv-ksp.exe` in `%ProgramFiles%\SECOTRON\AKV-KSP`); a hash rule changes
-  with every release. Once releases are signed, a publisher rule is easier, but keep the hash rule
-  as a fallback: if the signing certificate is ever revoked, a publisher-only policy stops
-  `certsvc` from loading the provider and the CA stops signing. See Microsoft's
+- **Code signing.** From v0.1.1 on, the DLL, the EXE and the MSI are Authenticode-signed by
+  **SECOTRON** (`CN=SECOTRON, O=SECOTRON, C=BE`, issued by Microsoft ID Verified CS EOC CA,
+  RFC 3161 timestamp) through Azure Artifact Signing, from the release workflow with GitHub
+  OIDC; no signing key exists outside Microsoft's HSMs. v0.1.0 is not signed.
+- **Application control (App Control for Business / WDAC, AppLocker).** A **publisher** rule on
+  `CN=SECOTRON` covers every signed release. Keep a **file hash** rule as a fallback
+  (`secotron_akv_ksp.dll` in `System32`, `secotron-akv-ksp.exe` in
+  `%ProgramFiles%\SECOTRON\AKV-KSP`; it changes with every release): if the signing certificate
+  were ever revoked, a publisher-only policy stops `certsvc` from loading the provider and the CA
+  stops signing. See Microsoft's
   [file rule levels](https://learn.microsoft.com/windows/security/application-security/application-control/app-control-for-business/design/select-types-of-rules-to-create).
 
 **What it does not protect against**
