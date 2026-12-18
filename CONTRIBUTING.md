@@ -68,6 +68,26 @@ own state, never destroyed by a run). A run only grants its VM identity *Key Vau
 on those keys, and removes that again. Local `make vm-up` still creates its own Premium vault
 unless you set `existing_premium_vault`.
 
+#### Enterprise CA and soak tests (quarterly)
+
+Two more workflows use the same build / OIDC / environment split and only software keys in
+the run's Standard vault (no HSM key fees). They alternate months, so at most one runs a month:
+
+| Workflow | When | What | Cost per run |
+| --- | --- | --- | --- |
+| *VM tests (Enterprise CA)* | 2 Jan / Apr / Jul / Oct, on demand | A domain controller VM and a CA VM (Windows Server 2022, one VNet). The DC creates a throwaway forest; the CA VM joins it, installs an **Enterprise root CA** on a Key Vault key, enrolls a certificate from the *Machine* template, and runs an **Online Responder** whose OCSP signing key is a second Key Vault key (`certreq` with `UseExistingKeySet`). OCSP *good* and, after revocation, *revoked* answers are checked against Key Vault's public key. About 45 minutes. | 2 VMs × ~1 h ≈ 0.6 USD |
+| *VM soak test* | starts 2 Feb / May / Aug / Nov, on demand (`mode=start`, `hours`) | One VM with a standalone root CA on `StdRsa`: a single long-lived process signs through .NET every 5 minutes, the CA publishes a CRL every 10 minutes, the CA service restarts once after an hour, for 26 hours. Crosses the ~24 h managed identity token lifetime and the provider's 5-minute public key cache many times; any failure or provider error event fails it. The start job exits after setup; a *collect* run every 6 hours evaluates and destroys finished soaks. | ~27 VM hours ≈ 7 USD |
+
+Soak environments carry the tag `ttl_hours` (and the same metadata on their state blob), which
+the cleanup workflow honours instead of its default 4 hours; their daily auto-shutdown is off.
+Locally, with your own environment (`tofu apply -var run_id=<name>` creates `rg-akvksp-<name>`):
+
+```bash
+tofu -chdir=infra apply -var run_id=ent1 -var enable_domain_controller=true
+scripts/ci/enterprise-test.sh                 # PREBUILT_PKG=<dir with CI-built MSI> to install via MSI
+SOAK_HOURS=1 scripts/ci/soak.sh start && sleep 3700 && scripts/ci/soak.sh collect
+```
+
 ## Pull requests
 
 - Branch from `main`; keep PRs focused.
