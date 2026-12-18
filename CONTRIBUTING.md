@@ -108,3 +108,10 @@ immutable. Nobody may move or delete `v*` tags (ruleset *release tags*), and the
 build stops unless the tag points at the commit release-please released. The build job is
 read-only; a separate job attests and publishes. Verify a download with
 `gh attestation verify <file> --repo SECOTRON/azure-key-vault-key-storage-provider --signer-workflow SECOTRON/azure-key-vault-key-storage-provider/.github/workflows/release.yml`.
+
+### Azure quota
+
+The test subscription allows 10 vCPUs in the region. The VM matrix (3 VMs at a time) and the
+enterprise test share one concurrency group (`azure-vm-quota`) so they queue rather than fail
+at Provision; a running soak test (1 VM) fits next to either. If you raise `max-parallel` or add
+images in parallel, request a higher Total Regional vCPU quota first.
