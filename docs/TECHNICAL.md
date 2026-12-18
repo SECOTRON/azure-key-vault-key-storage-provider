@@ -542,6 +542,15 @@ of the difference — an invoice is available on request via [support@secotron.e
   replaces the root by a standalone subordinate CA on a Key Vault key, signed by a throwaway
   local test root. Then everything is destroyed.
   A scheduled cleanup removes leftovers of crashed runs every 6 hours.
+- **Enterprise CA test** (quarterly, on demand): a throwaway Active Directory forest (domain
+  controller VM + CA VM). Enterprise root CA on a Key Vault key, a certificate from the
+  *Machine* template, and an Online Responder signing OCSP responses with a second Key Vault
+  key; *good* and *revoked* answers are verified against Key Vault's public key. The Online
+  Responder runs as NETWORK SERVICE, so the test grants it read access to the configuration
+  folder and lists `S-1-5-20` in `allowed_callers`.
+- **Soak test** (quarterly, on demand): 26 hours of .NET signatures from one long-lived process
+  (every 5 minutes) and CRLs from the CA service (every 10 minutes, one service restart),
+  across the ~24 h managed identity token lifetime; zero failures and no provider error events.
 
 ![Release pipeline](diagrams/release-pipeline.png)
 
