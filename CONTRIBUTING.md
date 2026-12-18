@@ -111,7 +111,8 @@ read-only; a separate job attests and publishes. Verify a download with
 
 ### Azure quota
 
-The test subscription allows 10 vCPUs in the region. The VM matrix (3 VMs at a time) and the
+The test subscription allows 20 vCPUs in the region (Total Regional and the Dsv7 family). The VM
+matrix (3 VMs at a time) and the
 enterprise test share one concurrency group (`azure-vm-quota`) so they queue rather than fail
 at Provision; a running soak test (1 VM) fits next to either. If you raise `max-parallel` or add
 images in parallel, request a higher Total Regional vCPU quota first.

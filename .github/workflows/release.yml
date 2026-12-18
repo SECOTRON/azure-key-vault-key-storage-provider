@@ -97,6 +97,7 @@ jobs:
           New-Item -ItemType Directory -Force dist | Out-Null
           wix build packaging/wix/Product.wxs -arch x64 -ext WixToolset.Util.wixext -d "Version=$env:VERSION" -d BinDir=target/release -o "dist/secotron-akv-ksp-$env:VERSION-x64.msi"
           if ($LASTEXITCODE -ne 0) { throw 'wix build failed' }
+          Remove-Item dist/*.wixpdb -ErrorAction SilentlyContinue  # debug symbols, not a release asset
       - name: Zip
         shell: pwsh
         run: |
