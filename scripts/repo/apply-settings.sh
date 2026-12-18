@@ -57,8 +57,10 @@ fi
 try "Dependabot alerts" gh api -X PUT "repos/$REPO/vulnerability-alerts" --silent
 try "Dependabot security updates" gh api -X PUT "repos/$REPO/automated-security-fixes" --silent
 try "immutable releases" gh api -X PUT "repos/$REPO/immutable-releases" --silent
-try "GITHUB_TOKEN read-only by default, cannot approve PRs" gh api -X PUT "repos/$REPO/actions/permissions/workflow" --silent \
-  -f default_workflow_permissions=read -F can_approve_pull_request_reviews=false
+# The flag also lets workflows open PRs, which release-please needs for its release PR. The
+# main ruleset requires 0 approvals, so a workflow approval grants no bypass.
+try "GITHUB_TOKEN read-only by default, may open PRs (release-please)" gh api -X PUT "repos/$REPO/actions/permissions/workflow" --silent \
+  -f default_workflow_permissions=read -F can_approve_pull_request_reviews=true
 try "actions must be SHA-pinned" gh api -X PUT "repos/$REPO/actions/permissions" --silent -F enabled=true -f allowed_actions=all \
   -F sha_pinning_required=true
 try "workflows of all outside contributors need approval" \
