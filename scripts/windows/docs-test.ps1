@@ -109,7 +109,14 @@ Step 'README step 3: config.json exactly as documented' {
   $json = ($readmeJson | Select-Object -First 1).Code
   $json = (($json -split "`n") | Where-Object { $_ -notmatch '^\s*//' }) -join "`n"
   $cfgDir = "$env:ProgramData\SECOTRON\AKV-KSP"
-  New-Item -ItemType Directory -Force $cfgDir | Out-Null
+  # The README locks the folder down before writing the config; run that block as written.
+  $lock = $readme | Where-Object { $_.Code -match 'icacls' } | Select-Object -First 1
+  if ($lock) {
+    $r = Invoke-Doc $lock.Code
+    if ($r.ExitCode -ne 0) { throw "README folder lock block exit $($r.ExitCode)" }
+  } else {
+    Protect-KspConfigFolder $cfgDir
+  }
   Set-Content -Path "$cfgDir\config.json" -Value (Expand $json) -Encoding UTF8
   $c = Get-Content "$cfgDir\config.json" -Raw | ConvertFrom-Json
   if (-not $c.keys.$CaName) { throw "config has no key named '$CaName'" }
