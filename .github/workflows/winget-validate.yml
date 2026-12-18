@@ -1,0 +1,85 @@
+name: winget validate
+
+# Builds the winget manifests for a published release with the current generator, then on a
+# clean Windows runner: winget validate, winget install --manifest (the MSI from the release),
+# checks that CNG lists the provider, and uninstalls. Uploads the validated manifests, which
+# are what gets submitted to microsoft/winget-pkgs.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Released version, without v (e.g. 0.1.1)
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validate and install (Windows)
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      VERSION: ${{ inputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Release MSI
+        shell: pwsh
+        run: |
+          if ($env:VERSION -notmatch '^\d+\.\d+\.\d+$') { throw "bad version '$env:VERSION'" }
+          gh release download "v$env:VERSION" --repo $env:GITHUB_REPOSITORY --pattern '*.msi' --dir msi
+          if ($LASTEXITCODE -ne 0) { throw 'download failed' }
+          $sig = Get-AuthenticodeSignature (Get-ChildItem msi/*.msi).FullName
+          "MSI signature: $($sig.Status) $($sig.SignerCertificate.Subject)"
+          if ($sig.Status -ne 'Valid') { throw 'MSI is not validly signed' }
+      - name: Manifests
+        shell: pwsh
+        run: |
+          $msi = (Get-ChildItem msi/*.msi).FullName
+          $url = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/v$env:VERSION/secotron-akv-ksp-$env:VERSION-x64.msi"
+          ./packaging/winget/New-WingetManifests.ps1 -Version $env:VERSION -Msi $msi -InstallerUrl $url -OutDir winget
+      - name: winget
+        shell: pwsh
+        run: |
+          if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
+            Install-PackageProvider -Name NuGet -Force | Out-Null
+            Install-Module Microsoft.WinGet.Client -Force -Repository PSGallery
+            Repair-WinGetPackageManager -AllUsers -Latest -Force
+          }
+          winget --version
+          winget settings --enable LocalManifestFiles
+      - name: Validate
+        shell: pwsh
+        run: |
+          $dir = "winget/manifests/s/SECOTRON/AzureKeyVaultKSP/$env:VERSION"
+          winget validate --manifest $dir --disable-interactivity
+          if ($LASTEXITCODE -ne 0) { throw "winget validate failed ($LASTEXITCODE)" }
+      - name: Install, check, uninstall
+        shell: pwsh
+        run: |
+          $dir = "winget/manifests/s/SECOTRON/AzureKeyVaultKSP/$env:VERSION"
+          winget install --manifest $dir --silent --accept-package-agreements --accept-source-agreements --disable-interactivity
+          if ($LASTEXITCODE -ne 0) { throw "winget install failed ($LASTEXITCODE)" }
+          $csp = certutil -csplist | Out-String
+          if ($csp -notmatch 'SECOTRON Azure Key Vault KSP') { throw 'CNG does not list the provider after install' }
+          'Provider registered.'
+          & "$env:ProgramFiles\SECOTRON\AKV-KSP\secotron-akv-ksp.exe" version
+          $arp = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' |
+            Where-Object DisplayName -like '*SECOTRON*' | Select-Object DisplayName, DisplayVersion, Publisher
+          $arp | Format-List
+          if (-not $arp) { throw 'no Apps & features entry' }
+          $code = (Select-String -Path "$dir/*.installer.yaml" -Pattern "ProductCode: '(.+)'").Matches[0].Groups[1].Value
+          $p = Start-Process msiexec -ArgumentList "/x $code /qn /norestart" -Wait -PassThru
+          if ($p.ExitCode -notin 0, 3010) { throw "uninstall failed ($($p.ExitCode))" }
+          $csp = certutil -csplist | Out-String
+          if ($csp -match 'SECOTRON Azure Key Vault KSP') { throw 'provider still registered after uninstall' }
+          'Uninstalled cleanly.'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: winget-manifests-${{ inputs.version }}
+          path: winget
+          if-no-files-found: error

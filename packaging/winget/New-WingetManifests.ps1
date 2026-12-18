@@ -68,7 +68,7 @@ PackageUrl: https://github.com/secotron/azure-key-vault-key-storage-provider
 License: FSL-1.1-ALv2
 LicenseUrl: https://github.com/secotron/azure-key-vault-key-storage-provider/blob/main/LICENSE
 ShortDescription: Key Storage Provider that keeps Active Directory Certificate Services private keys in Azure Key Vault.
-Description: A Windows CNG Key Storage Provider for AD CS. Every signature is an Azure Key Vault sign call; the private key never leaves Key Vault (Standard, Premium or Managed HSM). Authenticates with the server's managed identity.
+Description: A Windows CNG Key Storage Provider for AD CS. Every signature is an Azure Key Vault sign call; the private key never leaves Key Vault (Standard, or Premium with an HSM-backed key). Authenticates with the server's managed identity.
 Moniker: secotron-akv-ksp
 Tags:
   - adcs
