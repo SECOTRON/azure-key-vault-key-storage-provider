@@ -1013,7 +1013,8 @@ mod tests {
         );
         Env {
             _guard: guard,
-            t: unsafe { &*p },
+            // SAFETY: GetKeyStorageInterface returned success and set `p`.
+            t: unsafe { p.as_ref() }.expect("function table"),
             backend,
         }
     }
@@ -1376,8 +1377,9 @@ mod tests {
                     break;
                 }
                 assert_eq!(s, 0);
-                let name = from_pcwstr((*kn).pszName).unwrap();
-                let alg = from_pcwstr((*kn).pszAlgid).unwrap();
+                let k = kn.as_ref().expect("EnumKeys returned a key name");
+                let name = from_pcwstr(k.pszName).unwrap();
+                let alg = from_pcwstr(k.pszAlgid).unwrap();
                 seen.push((name, alg));
                 assert_eq!((e.t.FreeBuffer.unwrap())(kn as *mut c_void), 0);
             }
@@ -1408,9 +1410,11 @@ mod tests {
                 0
             );
             assert_eq!(n, 4);
-            assert_eq!(from_pcwstr((*list).pszName).unwrap(), "RSA");
-            assert_eq!((*list).dwClass, NCRYPT_ASYMMETRIC_ENCRYPTION_INTERFACE);
-            assert_eq!((*list.add(1)).dwClass, NCRYPT_SIGNATURE_INTERFACE);
+            assert!(!list.is_null());
+            let algs = std::slice::from_raw_parts(list, n as usize);
+            assert_eq!(from_pcwstr(algs[0].pszName).unwrap(), "RSA");
+            assert_eq!(algs[0].dwClass, NCRYPT_ASYMMETRIC_ENCRYPTION_INTERFACE);
+            assert_eq!(algs[1].dwClass, NCRYPT_SIGNATURE_INTERFACE);
             assert_eq!((e.t.FreeBuffer.unwrap())(list as *mut c_void), 0);
             // Encryption-only request: nothing to offer.
             assert_eq!(

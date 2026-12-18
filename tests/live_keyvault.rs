@@ -198,7 +198,8 @@ fn signs_through_the_cng_function_table() {
         unsafe { GetKeyStorageInterface(std::ptr::null(), &mut table, 0) },
         0
     );
-    let t = unsafe { &*table };
+    // SAFETY: GetKeyStorageInterface returned success and set `table`.
+    let t = unsafe { table.as_ref() }.expect("function table");
     let (mut hp, mut hk) = (0, 0);
     let prov = to_wide(PROVIDER_NAME);
     let name = to_wide("LiveKey");

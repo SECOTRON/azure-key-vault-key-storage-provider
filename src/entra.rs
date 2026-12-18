@@ -169,7 +169,7 @@ pub fn client_assertion(
     let header = serde_json::json!({
         "alg": "RS256",
         "typ": "JWT",
-        "x5t": URL_SAFE_NO_PAD.encode(sha1::Sha1::digest(cert)),
+        // SHA-256 thumbprint only: Entra ID accepts x5t#S256 on its own, so no SHA-1.
         "x5t#S256": URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(cert)),
     });
     let iat = now
@@ -433,9 +433,10 @@ mod tests {
         let h = part(&jwt, 0);
         assert_eq!(h["alg"], "RS256");
         assert_eq!(
-            h["x5t"],
-            URL_SAFE_NO_PAD.encode(sha1::Sha1::digest(b"not-really-a-certificate"))
+            h["x5t#S256"],
+            URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(b"not-really-a-certificate"))
         );
+        assert!(h.get("x5t").is_none(), "no SHA-1 thumbprint");
         let c = part(&jwt, 1);
         assert_eq!(c["iss"], "app");
         assert_eq!(c["sub"], "app");
