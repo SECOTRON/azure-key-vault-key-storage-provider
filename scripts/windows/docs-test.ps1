@@ -59,7 +59,7 @@ $subst = [ordered]@{
   'kv-pki'                         = $VaultName
   '<vault>'                        = $VaultName
   '<version>'                      = $KeyVersion
-  '<issued.cer>'                   = 'C:\akvksp\docs-ca.cer'
+  '<issued.cer>'                   = "$env:ProgramData\akvksp\docs-ca.cer"
 }
 function Expand([string]$Code) { foreach ($k in $subst.Keys) { $Code = $Code.Replace($k, $subst[$k]) }; $Code }
 
@@ -80,14 +80,28 @@ $readmeJson = Get-DocBlocks "$Root\README.md" 'json'
 $trouble = Get-DocBlocks "$Root\TROUBLESHOOTING.md" 'powershell'
 Say "README: $($readme.Count) PowerShell blocks, TROUBLESHOOTING: $($trouble.Count)"
 
-Step 'Clean start: remove any test CA, install the binaries like the MSI does' {
+. "$Root\msi.ps1"
+Step 'Clean start: remove any test CA, install the provider (MSI when the package has one)' {
   try { Uninstall-AdcsCertificationAuthority -Force -ErrorAction Stop | Out-Null } catch { }
-  $dir = "$env:ProgramFiles\SECOTRON\AKV-KSP"
-  New-Item -ItemType Directory -Force $dir | Out-Null
-  Copy-Item "$Root\secotron_akv_ksp.dll" "$env:windir\System32\" -Force
-  Copy-Item "$Root\secotron-akv-ksp.exe" $dir -Force
-  & "$dir\secotron-akv-ksp.exe" install | Out-Null
-  if ($LASTEXITCODE -ne 0) { throw "install exit $LASTEXITCODE" }
+  Get-Service CertSvc -ErrorAction SilentlyContinue | Where-Object Status -eq 'Running' | Stop-Service -Force
+  $dir = $script:KspInstallDir
+  $msi = @(Get-KspMsi $Root) | Select-Object -Last 1
+  $logDir = Join-Path (Split-Path $Root -Parent) 'logs'
+  New-Item -ItemType Directory -Force $logDir | Out-Null
+  if ($msi) {
+    Uninstall-KspMsi $logDir
+    try { & "$Root\secotron-akv-ksp.exe" uninstall 2>$null | Out-Null } catch { }   # a copied install from an earlier run
+    Remove-Item "$env:windir\System32\secotron_akv_ksp.dll" -Force -ErrorAction SilentlyContinue
+    $rc = Install-KspMsi $msi.FullName $logDir
+    Say "    installed $($msi.Name) (msiexec $rc)"
+    if (-not (Test-Path "$dir\secotron-akv-ksp.exe")) { throw 'the MSI did not install the CLI' }
+  } else {
+    New-Item -ItemType Directory -Force $dir | Out-Null
+    Copy-Item "$Root\secotron_akv_ksp.dll" "$env:windir\System32\" -Force
+    Copy-Item "$Root\secotron-akv-ksp.exe" $dir -Force
+    & "$dir\secotron-akv-ksp.exe" install | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "install exit $LASTEXITCODE" }
+  }
   if ($env:Path -notlike "*$dir*") { $env:Path += ";$dir" }
 }
 
@@ -116,13 +130,13 @@ Step 'README step 5: Install-AdcsCertificationAuthority as documented' {
   if ((Get-Service certsvc).Status -ne 'Running') { Start-Service certsvc; Start-Sleep 5 }
   $cn = (certutil -getreg CA\CommonName | Select-String 'CommonName REG_SZ = (.*)').Matches.Groups[1].Value
   if ($cn -ne $CaName) { throw "CA common name is '$cn'" }
-  Remove-Item C:\akvksp\docs-ca.cer -ErrorAction SilentlyContinue
+  Remove-Item "$env:ProgramData\akvksp\docs-ca.cer" -ErrorAction SilentlyContinue
   # Setup puts the CA certificate in LocalMachine\My; export the newest one for this CA.
   $caCert = Get-ChildItem Cert:\LocalMachine\My | Where-Object Subject -eq "CN=$CaName" |
     Sort-Object NotBefore | Select-Object -Last 1
   if (-not $caCert) { throw "no certificate CN=$CaName in LocalMachine\My" }
-  Export-Certificate -Cert $caCert -FilePath C:\akvksp\docs-ca.cer -Type CERT | Out-Null
-  $cert = New-Object Security.Cryptography.X509Certificates.X509Certificate2 'C:\akvksp\docs-ca.cer'
+  Export-Certificate -Cert $caCert -FilePath "$env:ProgramData\akvksp\docs-ca.cer" -Type CERT | Out-Null
+  $cert = New-Object Security.Cryptography.X509Certificates.X509Certificate2 "$env:ProgramData\akvksp\docs-ca.cer"
   Say "    CA certificate: $($cert.Subject), $($cert.PublicKey.Key.KeySize)-bit, valid to $($cert.NotAfter.ToString('yyyy-MM-dd'))"
   if ($cert.Subject -ne "CN=$CaName") { throw "subject $($cert.Subject)" }
 }

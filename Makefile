@@ -5,11 +5,11 @@ export ARM_SUBSCRIPTION_ID ?= $(shell az account show --query id -o tsv 2>/dev/n
 TOFU ?= tofu -chdir=infra
 
 test:
-	cargo test
+	cargo test --locked
 
 lint:
 	cargo fmt --check
-	cargo clippy --all-targets -- -D warnings
+	cargo clippy --locked --all-targets -- -D warnings
 
 check: lint test
 
@@ -19,7 +19,7 @@ deny:
 
 # Cross-compile the KSP DLL from macOS/Linux
 build-windows:
-	cargo build --release --target x86_64-pc-windows-gnu
+	cargo build --release --locked --target x86_64-pc-windows-gnu
 
 infra-fmt:
 	$(TOFU) fmt -check -recursive
@@ -45,7 +45,7 @@ vm-down:
 # Long-lived CI resources (persistent Premium vault with the HSM test keys), never destroyed by
 # test runs. Remote state in the CI state account; a maintainer applies it with az login.
 SHARED ?= tofu -chdir=infra/shared
-STATE_ACCOUNT ?= $(shell az storage account list --query "[?tags.purpose=='akv-ksp-ci-state'].name | [0]" -o tsv 2>/dev/null)
+STATE_ACCOUNT ?= $(shell az storage account list -g rg-akvksp-ci-state --query "[?tags.purpose=='akv-ksp-ci-state'].name | [0]" -o tsv 2>/dev/null)
 export TF_VAR_ci_principal_id ?= $(shell az ad sp list --display-name secotron-akv-ksp-ci --query "[0].id" -o tsv 2>/dev/null)
 export TF_VAR_operator_principal_ids ?= ["$(shell az ad signed-in-user show --query id -o tsv 2>/dev/null)"]
 

@@ -1,7 +1,10 @@
 /target
 .env
+.env.*
 *.pfx
 *.key
+*.pem
+azure-vars*.env
 
 # OpenTofu: state holds the VM admin password; keep it out of git
 infra/.terraform/
@@ -9,6 +12,7 @@ infra/shared/.terraform/
 *.tfstate
 *.tfstate.*
 *.tfplan
+*.tfvars
 crash.log
 
 # build output, CI-only files

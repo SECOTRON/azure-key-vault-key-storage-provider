@@ -2,14 +2,18 @@
   On-VM integration tests for the Azure Key Vault key storage provider.
   Runs as SYSTEM (az vm run-command), Windows PowerShell 5.1 / .NET Framework 4.8.
 
-  Stages: install + register the provider -> enumerate keys -> sign through CNG with RSA and
-  EC keys and verify against Key Vault's public key -> stand up a throwaway standalone root
-  CA whose private key lives in Key Vault -> issue a certificate and a CRL from it.
+  Stages: MSI lifecycle (install, upgrade, uninstall keep config.json) -> install + register
+  the provider -> enumerate keys -> sign through CNG with RSA and EC keys and verify against
+  Key Vault's public key -> stand up a throwaway standalone root CA whose private key lives in
+  Key Vault -> issue a certificate and a CRL from it.
+
+  With MSIs in the package (CI), the provider is installed through the MSI, as users do;
+  without (local mingw builds), the binaries are copied and registered with the CLI.
 
   Prints PASS/FAIL per step and a final "AKVKSP-RESULT: PASS|FAIL" line.
 #>
 param(
-  [Parameter(Mandatory)][string]$Root,      # extracted package: secotron_akv_ksp.dll, secotron-akv-ksp.exe, keys.json
+  [Parameter(Mandatory)][string]$Root,      # extracted package: binaries (and MSIs), keys.json, msi.ps1
   [string]$CaKey = 'StdRsa',                # key (from keys.json) the test CA is built on
   [switch]$SkipCa,
   [switch]$ResetCa                          # remove an existing test CA first
@@ -241,13 +245,70 @@ function Show-CaEvents {
 $keys = Get-Content (Join-Path $Root 'keys.json') -Raw | ConvertFrom-Json
 $keyUris = @{}
 foreach ($p in $keys.PSObject.Properties) { $keyUris[$p.Name] = $p.Value }
-$register = Join-Path $Root 'secotron-akv-ksp.exe'
+. (Join-Path $Root 'msi.ps1')
+$msis = Get-KspMsi $Root
+$useMsi = $msis.Count -gt 0
+$rawCli = Join-Path $Root 'secotron-akv-ksp.exe'
+$register = if ($useMsi) { Join-Path $script:KspInstallDir 'secotron-akv-ksp.exe' } else { $rawCli }
+$logDir = Join-Path (Split-Path $Root -Parent) 'logs'
+New-Item -ItemType Directory -Force $logDir | Out-Null
+$cfgDir = Join-Path $env:ProgramData 'SECOTRON\AKV-KSP'
+$cfgFile = Join-Path $cfgDir 'config.json'
+$providerKey = "HKLM:\SYSTEM\CurrentControlSet\Control\Cryptography\Providers\$ProviderName"
+$dllPath = Join-Path $env:windir 'System32\secotron_akv_ksp.dll'
+Say ("install method: {0}" -f $(if ($useMsi) { "MSI ($(($msis | ForEach-Object Name) -join ', '))" } else { 'copy + CLI (no MSI in the package)' }))
+
+# Clean slate: CertSvc must not hold the DLL, earlier installs (MSI or copied) are removed.
+# This runs before anything in this process loads the provider, so the MSI can replace and
+# remove the DLL without a pending reboot.
+Get-Service CertSvc -ErrorAction SilentlyContinue | Where-Object Status -eq 'Running' | Stop-Service -Force
+if ($useMsi) { try { Uninstall-KspMsi $logDir } catch { Say "clean slate: $($_.Exception.Message)" } }
+[void](Invoke-Native $rawCli @('uninstall'))   # a copied install from an earlier run; fine if none
+[void](Invoke-Native $rawCli @('uninstall', 'Azure Key Vault Key Storage Provider'))   # registration from before the rename
+# A DLL copied by an earlier non-MSI run: the MSI would keep a same-version file in place.
+if ($useMsi) { Remove-Item $dllPath -Force -ErrorAction SilentlyContinue }
+
+if ($useMsi -and $msis.Count -ge 2) {
+  Step 'MSI: install, upgrade and uninstall leave config.json untouched' {
+    $old = $msis[0]; $new = $msis[-1]
+    New-Item -ItemType Directory -Force $cfgDir | Out-Null
+    if (-not (Test-Path $cfgFile)) { '{ "keys": {} }' | Set-Content -Encoding ASCII $cfgFile }
+    $hash = (Get-FileHash $cfgFile).Hash
+
+    $rc = Install-KspMsi $old.FullName $logDir
+    Assert ($rc -eq 0) "install of $($old.Name) needs a reboot ($rc): a file was in use"
+    $p = @(Get-InstalledKsp)
+    Assert ($p.Count -eq 1) "expected one installed product, found $($p.Count)"
+    Assert ((Test-Path $dllPath) -and (Test-Path $register)) 'DLL or CLI missing after install'
+    Assert (Test-Path $providerKey) 'provider not registered after install'
+
+    $rc = Install-KspMsi $new.FullName $logDir
+    Assert ($rc -eq 0) "upgrade to $($new.Name) needs a reboot ($rc): a file was in use"
+    $p = @(Get-InstalledKsp)
+    Assert ($p.Count -eq 1) "expected one installed product after the upgrade, found $($p.Count): $(($p | ForEach-Object Version) -join ', ')"
+    Assert ([version]$p[0].Version -gt [version]((Split-Path $old.Name -Leaf) -replace '^secotron-akv-ksp-|-x64\.msi$', '')) "version after upgrade is $($p[0].Version)"
+    Assert (Test-Path $providerKey) 'provider not registered after the upgrade (the old version unregistered it?)'
+    Assert ((Get-FileHash $cfgFile).Hash -eq $hash) 'config.json changed during install/upgrade'
+
+    $rc = Invoke-Msiexec @('/x', $p[0].ProductCode) (Join-Path $logDir 'msi-uninstall-lifecycle.log')
+    Assert ($rc -eq 0) "uninstall needs a reboot ($rc): a file was in use"
+    Assert (@(Get-InstalledKsp).Count -eq 0) 'product still installed after uninstall'
+    Assert (-not (Test-Path $dllPath)) 'DLL still in System32 after uninstall'
+    Assert (-not (Test-Path $register)) 'CLI still installed after uninstall'
+    Assert (-not (Test-Path $providerKey)) 'provider still registered after uninstall'
+    Assert (Test-Path $cfgFile) 'uninstall removed config.json'
+    Assert ((Get-FileHash $cfgFile).Hash -eq $hash) 'uninstall changed config.json'
+  }
+}
 
 Step 'Install and register the provider' {
-  Get-Service CertSvc -ErrorAction SilentlyContinue | Where-Object Status -eq 'Running' | Stop-Service -Force
-  [void](Invoke-Native $register @('uninstall'))   # clean slate; fine if nothing was registered
-  [void](Invoke-Native $register @('uninstall', 'Azure Key Vault Key Storage Provider'))   # registration from before the rename
-  Copy-Item (Join-Path $Root 'secotron_akv_ksp.dll') (Join-Path $env:windir 'System32\secotron_akv_ksp.dll') -Force
+  if ($useMsi) {
+    $rc = Install-KspMsi $msis[-1].FullName $logDir
+    Assert ($rc -eq 0) "MSI install needs a reboot ($rc)"
+    Assert (Test-Path $dllPath) 'the MSI did not install the DLL into System32'
+  } else {
+    Copy-Item (Join-Path $Root 'secotron_akv_ksp.dll') $dllPath -Force
+  }
 
   # A key whose URI points at a Key Vault key that does not exist: used to prove that the
   # failure is reported (event 203) rather than swallowed.
@@ -257,12 +318,14 @@ Step 'Install and register the provider' {
   $diag = @{ event_log = $true; audit = $true; verbose = $true }
   if ($script:Telemetry) { $diag['app_insights_connection_string'] = (Get-Content $tfile -Raw | ConvertFrom-Json).connection_string }
   $cfg = @{ keys = $cfgKeys; diagnostics = $diag }
-  New-Item -ItemType Directory -Force 'C:\ProgramData\SECOTRON\AKV-KSP' | Out-Null
+  New-Item -ItemType Directory -Force $cfgDir | Out-Null
   # Set-Content -Encoding ASCII writes no BOM.
-  $cfg | ConvertTo-Json -Depth 4 | Set-Content -Encoding ASCII 'C:\ProgramData\SECOTRON\AKV-KSP\config.json'
+  $cfg | ConvertTo-Json -Depth 4 | Set-Content -Encoding ASCII $cfgFile
 
-  $r = Invoke-Native $register @('install')
-  Assert ($r.Code -eq 0) "secotron-akv-ksp install failed: $($r.Output)"
+  if (-not $useMsi) {
+    $r = Invoke-Native $register @('install')
+    Assert ($r.Code -eq 0) "secotron-akv-ksp install failed: $($r.Output)"
+  }
   $r = Invoke-Native $register @('status')
   Assert ($r.Code -eq 0) "status is not healthy (exit $($r.Code)): $($r.Output)"
   $order = @((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Cryptography\Configuration\Local\Default\00010001\KEY_STORAGE').Providers)

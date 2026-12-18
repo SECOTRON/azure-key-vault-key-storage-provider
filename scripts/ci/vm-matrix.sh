@@ -10,6 +10,11 @@ set -uo pipefail
 cd "$(dirname "$0")/../.." || exit 1
 # shellcheck source=scripts/ci/summary.sh
 . scripts/ci/summary.sh
+# CI state is encrypted; the test scripts read tofu outputs, so they need the same config.
+if [ -n "${TF_STATE_PASSPHRASE:-}" ]; then
+  # shellcheck source=scripts/ci/tofu-encryption.sh
+  . scripts/ci/tofu-encryption.sh || exit 1
+fi
 
 keys="${CA_KEYS:-StdRsa PremRsa StdEc}"
 image="${IMAGE:-$(tofu -chdir=infra output -raw vm_image_sku 2>/dev/null || echo unknown)}"

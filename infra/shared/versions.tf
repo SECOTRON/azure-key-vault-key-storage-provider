@@ -1,5 +1,6 @@
 # Long-lived resources shared by all VM test runs: never destroyed by a run.
-# Own root and own state (key shared/hsm-keys.tfstate in the CI state account). Applied by a
+# Own root and own state (container tfstate-shared of the CI state account, which the CI
+# identity cannot access; key shared/hsm-keys.tfstate). Applied by a
 # maintainer with their own az login: `make shared-plan` / `make shared-apply`.
 terraform {
   required_version = ">= 1.6"
@@ -13,7 +14,7 @@ terraform {
 
   # storage_account_name comes from `tofu init -backend-config=...` (see the Makefile).
   backend "azurerm" {
-    container_name   = "tfstate"
+    container_name   = "tfstate-shared"
     key              = "shared/hsm-keys.tfstate"
     use_azuread_auth = true
   }

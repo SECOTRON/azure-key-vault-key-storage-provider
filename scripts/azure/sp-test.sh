@@ -15,9 +15,16 @@ TENANT="$(az account show --query tenantId -o tsv)"
 RUN_ID="sp-$(date -u +%Y%m%d-%H%M%S)"; export RUN_ID
 TMP="$(mktemp -d)"; chmod 700 "$TMP"
 APP_ID=""
+ASSIGNMENT_ID=""
 
 cleanup() {
-  [ -n "$APP_ID" ] && az ad app delete --id "$APP_ID" -o none 2>/dev/null && echo "==> deleted app registration $APP_ID"
+  # The role assignment first: once the app is gone it would linger as "Identity not found".
+  if [ -n "$ASSIGNMENT_ID" ]; then
+    az role assignment delete --ids "$ASSIGNMENT_ID" -o none && echo "==> deleted role assignment"
+  fi
+  if [ -n "$APP_ID" ]; then
+    az ad app delete --id "$APP_ID" -o none && echo "==> deleted app registration $APP_ID"
+  fi
   az storage blob delete --auth-mode login --account-name "$ACCOUNT" -c "$CONTAINER" -n "pkg-$RUN_ID.zip" -o none 2>/dev/null || true
   rm -rf "$TMP"
 }
@@ -36,9 +43,9 @@ az ad app credential reset --id "$APP_ID" --cert "@$TMP/sp.pem" --append -o none
 az ad app credential reset --id "$APP_ID" --append --display-name sptest --end-date "$(date -u -v+2d +%Y-%m-%d 2>/dev/null || date -u -d '+2 days' +%Y-%m-%d)" \
   --query password -o tsv > "$TMP/sp-secret.txt"
 
-az role assignment create --role "Key Vault Crypto User" --assignee-object-id "$SP_ID" \
+ASSIGNMENT_ID="$(az role assignment create --role "Key Vault Crypto User" --assignee-object-id "$SP_ID" \
   --assignee-principal-type ServicePrincipal \
-  --scope "$(az keyvault show -n "$VAULT" --query id -o tsv)/keys/$KEY" -o none
+  --scope "$(az keyvault show -n "$VAULT" --query id -o tsv)/keys/$KEY" --query id -o tsv)"
 echo "==> waiting 90 s for Entra ID and RBAC propagation"
 sleep 90
 
