@@ -17,6 +17,8 @@ name: Release
 #   package         read-only: MSI and zip from the signed binaries
 #   finalize        read-only: winget manifests from the signed MSI
 #   publish         Linux, no compilation: checksums, attestations, upload, publish
+#   winget          winget-validate.yml: validate + test-install the manifests, then open the
+#                   microsoft/winget-pkgs PR (environment winget, token of the fork owner)
 
 on:
   push:
@@ -303,3 +305,14 @@ jobs:
             done
             printf '\nVerify: `gh attestation verify <file> --repo %s --signer-workflow %s/.github/workflows/release.yml`\n' "$GITHUB_REPOSITORY" "$GITHUB_REPOSITORY"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  winget:
+    name: winget
+    needs: [release-please, publish]
+    if: github.ref == 'refs/heads/main' && needs.release-please.outputs.release_created == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/winget-validate.yml # zizmor: ignore[self-repository] same-commit call, intended
+    with:
+      version: ${{ needs.release-please.outputs.version }}
+      submit: true

@@ -109,6 +109,14 @@ build stops unless the tag points at the commit release-please released. The bui
 read-only; a separate job attests and publishes. Verify a download with
 `gh attestation verify <file> --repo SECOTRON/azure-key-vault-key-storage-provider --signer-workflow SECOTRON/azure-key-vault-key-storage-provider/.github/workflows/release.yml`.
 
+The binaries and the MSI are Authenticode-signed through SECOTRON's Azure Artifact Signing
+(reusable workflow in [SECOTRON/.github](https://github.com/SECOTRON/.github), environment
+`release-signing`). After publishing, the *winget* job validates and test-installs the winget
+manifests on a clean Windows runner (winget client pinned by SHA-256) and opens the
+`microsoft/winget-pkgs` pull request. It needs the `winget` environment: secret `WINGET_TOKEN`
+(classic token of the fork owner, `public_repo` only) and optionally the variable
+`WINGET_FORK_OWNER`. Run *winget validate* by hand to check or resubmit a version.
+
 ### Azure quota
 
 The test subscription allows 20 vCPUs in the region (Total Regional and the Dsv7 family). The VM
