@@ -307,9 +307,15 @@ resource "azurerm_windows_virtual_machine" "test" {
   size                = var.vm_size
   admin_username      = "akvadmin"
   admin_password      = random_password.vm_admin.result
-  # Azure Edition images are hotpatch-enabled (2025, 2022 Core); Azure requires platform
-  # orchestrated patching for them. Other images keep OS-managed updates.
-  patch_mode = can(regex("azure-edition", var.vm_image_sku)) ? "AutomaticByPlatform" : "AutomaticByOS"
+  # Throwaway test VMs are never patched: an update reboot in the middle of a run breaks it
+  # (it cut the 26 h soak of December 2026 at 15.5 h). Azure Edition images need platform
+  # orchestrated patching; with the safety-check bypass and no maintenance schedule attached,
+  # Azure installs nothing (platform mode requires Automatic Updates on). Other images:
+  # manual mode with Windows Update off.
+  patch_mode                                             = can(regex("azure-edition", var.vm_image_sku)) ? "AutomaticByPlatform" : "Manual"
+  bypass_platform_safety_checks_on_user_schedule_enabled = can(regex("azure-edition", var.vm_image_sku))
+  reboot_setting                                         = can(regex("azure-edition", var.vm_image_sku)) ? "Never" : null
+  automatic_updates_enabled                              = can(regex("azure-edition", var.vm_image_sku))
 
   network_interface_ids = [azurerm_network_interface.test.id]
 
