@@ -2,8 +2,13 @@ name: winget validate
 
 # Builds the winget manifests for a published release with the current generator, then on a
 # clean Windows runner: winget validate, winget install --manifest (the MSI from the release),
-# checks that CNG lists the provider, and uninstalls. Uploads the validated manifests, which
-# are what gets submitted to microsoft/winget-pkgs.
+# checks that CNG lists the provider, and uninstalls. Uploads the validated manifests and, when
+# asked, opens the microsoft/winget-pkgs pull request with exactly those files.
+# The release workflow calls this after every release with submit: true.
+#
+# Submitting needs the `winget` environment (main only) with:
+#   secret   WINGET_TOKEN       classic PAT of the fork owner, scope public_repo only
+#   variable WINGET_FORK_OWNER  account owning the winget-pkgs fork (default thomasgeens)
 
 on:
   workflow_dispatch:
@@ -11,6 +16,18 @@ on:
       version:
         description: Released version, without v (e.g. 0.1.1)
         required: true
+      submit:
+        description: Open the microsoft/winget-pkgs pull request after validation
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        required: true
+      submit:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -102,3 +119,27 @@ jobs:
           name: winget-manifests-${{ inputs.version }}
           path: winget
           if-no-files-found: error
+
+  submit:
+    name: Submit to microsoft/winget-pkgs
+    needs: validate
+    if: inputs.submit
+    runs-on: ubuntu-latest
+    environment: winget
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: winget-manifests-${{ inputs.version }}
+          path: winget
+      - name: Open the pull request
+        env:
+          GH_TOKEN: ${{ secrets.WINGET_TOKEN }}
+          FORK_OWNER: ${{ vars.WINGET_FORK_OWNER || 'thomasgeens' }}
+          VERSION: ${{ inputs.version }}
+          MANIFEST_DIR: winget
+        run: scripts/ci/winget-submit.sh
