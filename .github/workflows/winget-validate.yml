@@ -42,15 +42,33 @@ jobs:
           $msi = (Get-ChildItem msi/*.msi).FullName
           $url = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/v$env:VERSION/secotron-akv-ksp-$env:VERSION-x64.msi"
           ./packaging/winget/New-WingetManifests.ps1 -Version $env:VERSION -Msi $msi -InstallerUrl $url -OutDir winget
-      - name: winget
+      # winget client pinned to a release and checked by SHA-256, not whatever the runner image
+      # ships: manifests must validate with the client that supports their schema version.
+      - name: winget (pinned)
         shell: pwsh
+        env:
+          WINGET_TAG: v1.30.320
+          BUNDLE_SHA256: b2e5161a4e767b18965712a709ddb1b9c01e277a315deb0e125637fa2e627a3c
+          DEPS_SHA256: 30201a7a84d2204ec2f22729794f86f726cde5c6f33437d1e54a2bc113b500a0
         run: |
-          if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
-            Install-PackageProvider -Name NuGet -Force | Out-Null
-            Install-Module Microsoft.WinGet.Client -Force -Repository PSGallery
-            Repair-WinGetPackageManager -AllUsers -Latest -Force
+          $base = "https://github.com/microsoft/winget-cli/releases/download/$env:WINGET_TAG"
+          New-Item -ItemType Directory -Force wingetcli | Out-Null
+          foreach ($f in @(
+              @{ Name = 'Microsoft.DesktopAppInstaller_8wekyb3d8bbwe.msixbundle'; Sha = $env:BUNDLE_SHA256 },
+              @{ Name = 'DesktopAppInstaller_Dependencies.zip'; Sha = $env:DEPS_SHA256 })) {
+            $out = "wingetcli/$($f.Name)"
+            Invoke-WebRequest "$base/$($f.Name)" -OutFile $out
+            $h = (Get-FileHash $out -Algorithm SHA256).Hash
+            if ($h -ne $f.Sha) { throw "$($f.Name): SHA-256 $h, expected $($f.Sha)" }
           }
-          winget --version
+          Expand-Archive wingetcli/DesktopAppInstaller_Dependencies.zip wingetcli/deps
+          foreach ($d in Get-ChildItem wingetcli/deps/x64 -Filter *.appx) {
+            try { Add-AppxPackage -Path $d.FullName -ErrorAction Stop } catch { "dependency $($d.Name): $($_.Exception.Message)" }
+          }
+          Add-AppxPackage -Path wingetcli/Microsoft.DesktopAppInstaller_8wekyb3d8bbwe.msixbundle -ForceApplicationShutdown
+          $v = (winget --version).Trim()
+          "winget $v"
+          if ($v -ne $env:WINGET_TAG) { throw "winget is $v, expected $env:WINGET_TAG" }
           winget settings --enable LocalManifestFiles
       - name: Validate
         shell: pwsh
