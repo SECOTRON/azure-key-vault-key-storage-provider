@@ -1,5 +1,5 @@
 <#
-  Generates winget manifests (schema 1.9) for a release MSI.
+  Generates winget manifests (schema 1.28) for a release MSI.
   Submit them to https://github.com/microsoft/winget-pkgs (manually or with wingetcreate).
     ./New-WingetManifests.ps1 -Version 0.2.0 -Msi dist/secotron-akv-ksp-0.2.0-x64.msi `
         -InstallerUrl https://github.com/secotron/azure-key-vault-key-storage-provider/releases/download/v0.2.0/secotron-akv-ksp-0.2.0-x64.msi `
@@ -25,7 +25,7 @@ $productCode = $record.GetType().InvokeMember('StringData', 'GetProperty', $null
 
 $dir = Join-Path $OutDir "manifests/s/SECOTRON/AzureKeyVaultKSP/$Version"
 New-Item -ItemType Directory -Force $dir | Out-Null
-$header = '# yaml-language-server: $schema=https://aka.ms/winget-manifest.{0}.1.9.0.schema.json'
+$header = '# yaml-language-server: $schema=https://aka.ms/winget-manifest.{0}.1.28.0.schema.json'
 
 @"
 $($header -f 'version')
@@ -33,7 +33,7 @@ PackageIdentifier: $id
 PackageVersion: $Version
 DefaultLocale: en-US
 ManifestType: version
-ManifestVersion: 1.9.0
+ManifestVersion: 1.28.0
 "@ | Set-Content -Encoding utf8 (Join-Path $dir "$id.yaml")
 
 @"
@@ -51,7 +51,7 @@ Installers:
     InstallerSha256: $sha
     ProductCode: '$productCode'
 ManifestType: installer
-ManifestVersion: 1.9.0
+ManifestVersion: 1.28.0
 "@ | Set-Content -Encoding utf8 (Join-Path $dir "$id.installer.yaml")
 
 @"
@@ -80,7 +80,7 @@ Tags:
   - pki
 ReleaseNotesUrl: https://github.com/secotron/azure-key-vault-key-storage-provider/releases/tag/v$Version
 ManifestType: defaultLocale
-ManifestVersion: 1.9.0
+ManifestVersion: 1.28.0
 "@ | Set-Content -Encoding utf8 (Join-Path $dir "$id.locale.en-US.yaml")
 
 Write-Output "winget manifests: $dir (ProductCode $productCode, SHA256 $sha)"
