@@ -59,6 +59,7 @@ key **never leaves Key Vault** (Standard or Premium HSM; Managed HSM [testers wa
 | Windows Server 2019 / 2022 / 2025 Datacenter (Azure images), Desktop Experience and Server Core | ✅ all six tested in the VM matrix ² |
 | Standard edition, non-Azure installations | [🧪 testers wanted](docs/TESTERS-WANTED.md) |
 | Enterprise CA, OCSP responder signing | [🧪 testers wanted](docs/TESTERS-WANTED.md) (lab-tested quarterly; real-forest reports welcome) |
+| **AD FS token signing**, **DNSSEC key signing key** ([how](docs/TECHNICAL.md#-other-signers-online-responder-ad-fs-dnssec)) | [🧪 testers wanted](docs/TESTERS-WANTED.md) (new: experimental lab test) |
 | Clustered / failover AD CS, very high signing volumes | [🧪 testers wanted](docs/TESTERS-WANTED.md) |
 | Windows Server 2016 | ❌ not supported |
 | Creating, importing or exporting private keys | ❌ by design: create keys in Key Vault (a create request for a configured name [adopts that key](docs/TECHNICAL.md#new-key)) |
