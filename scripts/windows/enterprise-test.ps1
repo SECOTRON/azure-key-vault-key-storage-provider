@@ -128,6 +128,33 @@ function Invoke-Native([string]$File, [string[]]$Arguments, [int]$TimeoutSec = 1
   } finally { Remove-Item $out, $err -ErrorAction SilentlyContinue }
 }
 
+# Native command as another account (e.g. the PKI admin, for what needs Enterprise Admins), through
+# a one-shot scheduled task: run-command runs as SYSTEM, and a batch logon with the password gives
+# the command a full token that reaches Active Directory (no second hop, unlike a remote session).
+function Invoke-NativeAs([pscredential]$Credential, [string]$File, [string[]]$Arguments, [int]$TimeoutSec = 180) {
+  $name = "akvksp-as-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
+  $out = Join-Path $work "$name.out"
+  $argLine = ($Arguments | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } }) -join ' '
+  try {
+    $action = New-ScheduledTaskAction -Execute "$env:windir\System32\cmd.exe" -Argument "/d /c `"$File $argLine > `"$out`" 2>&1`""
+    $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::FromSeconds($TimeoutSec + 60))
+    [void](Register-ScheduledTask -TaskName $name -Action $action -Settings $settings -RunLevel Highest `
+        -User $Credential.UserName -Password $Credential.GetNetworkCredential().Password -Force)
+    Start-ScheduledTask -TaskName $name
+    $deadline = (Get-Date).AddSeconds($TimeoutSec); $note = ''
+    # 0x41301 running, 0x41303 not run yet (the task may still read Ready right after the start).
+    do {
+      Start-Sleep -Seconds 2
+      $state = (Get-ScheduledTask -TaskName $name).State; $code = [int](Get-ScheduledTaskInfo -TaskName $name).LastTaskResult
+    } while (($state -eq 'Running' -or $code -in 0x41301, 0x41303) -and (Get-Date) -lt $deadline)
+    if ($state -eq 'Running' -or $code -in 0x41301, 0x41303) { Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue; $code = -1; $note = "`n[did not finish within ${TimeoutSec}s]" }
+    [pscustomobject]@{ Code = $code; Output = ("$(Get-Content $out -Raw -ErrorAction SilentlyContinue)$note").Trim() }
+  } finally {
+    Unregister-ScheduledTask -TaskName $name -Confirm:$false -ErrorAction SilentlyContinue
+    Remove-Item $out -Force -ErrorAction SilentlyContinue
+  }
+}
+
 # Waits until $Probe returns something truthy without throwing.
 function Wait-Until([scriptblock]$Probe, [int]$TimeoutSec, [string]$What, [int]$EverySec = 15) {
   $deadline = (Get-Date).AddSeconds($TimeoutSec); $last = ''
@@ -453,10 +480,20 @@ function Invoke-Ca {
       "templates offered: $((@($es.Properties['certificateTemplates']) | Sort-Object) -join ', ')"
     }
 
-    Step 'The CA exchange key stays on the Microsoft Software KSP (EncryptionCSP), signed by the CA key' {
+    Step 'The CA exchange key goes to the Microsoft Software KSP (EncryptionCSP), signed by the CA key' {
       Assert $script:Ca 'skipped: no CA'
       # AD CS creates the exchange key (key archival, CA exchange certificate) with the provider
-      # under EncryptionCSP, not with the CA signing provider: a sign-only KSP is never asked.
+      # under EncryptionCSP. Setup copies the signing provider there (seen on Windows Server
+      # 2022), and this sign-only provider refuses to create keys: move it to the Microsoft
+      # software provider, as docs/TECHNICAL.md (Enterprise CA notes) tells operators to.
+      $r = Invoke-Native 'certutil' @('-getreg', 'ca\EncryptionCSP\Provider')
+      Say "  after setup: EncryptionCSP\Provider = $(if ($r.Output -match 'Provider\s+REG_SZ\s+=\s+(.+)') { $Matches[1].Trim() } else { '?' })"
+      if ($r.Output -notmatch 'Microsoft Software Key Storage Provider') {
+        $r = Invoke-Native 'certutil' @('-setreg', 'ca\EncryptionCSP\Provider', 'Microsoft Software Key Storage Provider')
+        Assert ($r.Code -eq 0) "certutil -setreg ca\EncryptionCSP\Provider failed: $($r.Output)"
+        Restart-Service CertSvc -Force
+        [void](Wait-Until { (Invoke-Native 'certutil' @('-config', $caConfig, '-ping')).Code -eq 0 } 180 'the CA to answer after the EncryptionCSP change' 5)
+      }
       $r = Invoke-Native 'certutil' @('-getreg', 'ca\EncryptionCSP\Provider')
       Assert ($r.Output -match 'Microsoft Software Key Storage Provider') "unexpected EncryptionCSP provider:`n$($r.Output)"
       $xf = Join-Path $pkg 'xchg.cer'
@@ -607,8 +644,10 @@ CertificateTemplate = OCSPResponseSigning
     Step 'Renew the Enterprise CA certificate with the same key; a template enrollment chains to the renewed certificate' {
       Assert $script:Ca 'skipped: no CA'
       $before = @((Get-ItemProperty $caRegKey).CACertHash)
-      $r = Invoke-Native 'certutil' @('-f', '-renewCert', 'ReuseKeys') 240
-      Assert ($r.Code -eq 0) "certutil -renewCert ReuseKeys failed: $($r.Output)"
+      # An Enterprise CA renewal publishes to Active Directory (AIA, NTAuth, enrollment service):
+      # Enterprise Admins only. As SYSTEM (the CA computer account) it ends in ERROR_ACCESS_DENIED.
+      $r = Invoke-NativeAs $cred 'certutil' @('-f', '-renewCert', 'ReuseKeys') 240
+      Assert ($r.Code -eq 0) "certutil -renewCert ReuseKeys (as $($cred.UserName)) failed: $($r.Output)"
       Restart-Service CertSvc -Force
       [void](Wait-Until { (Invoke-Native 'certutil' @('-config', $caConfig, '-ping')).Code -eq 0 } 180 'the CA to answer after the renewal' 5)
       $after = @((Get-ItemProperty $caRegKey).CACertHash)
