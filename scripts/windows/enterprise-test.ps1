@@ -12,16 +12,26 @@
                   instance view, so the credential never travels that way.
     member-join   CA VM: DNS -> the DC, join the domain, reboot
     ca            CA VM: provider (MSI) and config, Enterprise root CA on a Key Vault key, AD
-                  checks, Machine certificate from a template, OCSP signing certificate bound to
-                  a second Key Vault key (existing key, certreq UseExistingKeySet), Online
-                  Responder that signs with it, OCSP good / revoked answers verified against
-                  Key Vault's public key.
+                  checks, CA exchange key on the Microsoft software KSP, Machine certificate
+                  from a template, OCSP signing certificate bound to a second Key Vault key
+                  (existing key, certreq UseExistingKeySet), Online Responder that signs with
+                  it, OCSP good / revoked answers verified against Key Vault's public key, CA
+                  certificate renewal with the same key and enrollment under the renewed CA.
+
+  Experimental (scripts/ci/enterprise-test.sh only warns when they fail):
+
+    dc-dnssec     DC: provider on the DNS server, a DNSSEC key signing key (KSK) on Key Vault
+                  through new_keys (the DNS server creates the key, the provider adopts it), a
+                  software zone signing key, a signed test zone.
+    adfs          CA VM: AD FS farm (WID, gMSA), token-signing certificate on a third Key Vault
+                  key (manual rollover), federation metadata signature verified against Key
+                  Vault's public key. Deletes the PKI admin credential at its end.
 
   Every phase prints PASS/FAIL per step and "AKVKSP-RESULT: PASS|FAIL"; the full log goes to
   results/enterprise-<RunId>-<Phase>.log in the run's container (run-command keeps ~4 KB).
 #>
 param(
-  [Parameter(Mandatory)][ValidateSet('dc-promote', 'member-prep', 'dc-configure', 'member-join', 'ca')][string]$Phase,
+  [Parameter(Mandatory)][ValidateSet('dc-promote', 'member-prep', 'dc-configure', 'member-join', 'ca', 'dc-dnssec', 'adfs')][string]$Phase,
   [Parameter(Mandatory)][string]$StorageAccount,
   [Parameter(Mandatory)][string]$Container,
   [Parameter(Mandatory)][ValidatePattern('^[A-Za-z0-9-]{1,40}$')][string]$RunId,
@@ -329,6 +339,11 @@ function Invoke-DcConfigure {
     Send-Blob $secretBlob ([Text.Encoding]::UTF8.GetBytes($json))
     "credential stored as $secretBlob"
   }
+  Step 'KDS root key for group managed service accounts (adfs phase; backdated, single-DC lab)' {
+    Assert-NoEarlierFailure
+    if (-not (Get-KdsRootKey)) { [void](Add-KdsRootKey -EffectiveTime ((Get-Date).AddHours(-10))) }
+    "$(@(Get-KdsRootKey).Count) KDS root key(s)"
+  }
 }
 
 function Invoke-MemberJoin {
@@ -436,6 +451,22 @@ function Invoke-Ca {
       $nt = [adsi]"LDAP://CN=NTAuthCertificates,$pks"
       Assert (@($nt.Properties['cACertificate'] | Where-Object { Same-Bytes ([byte[]]$_) $script:Ca.RawData }).Count -eq 1) 'CA certificate is not in NTAuthCertificates'
       "templates offered: $((@($es.Properties['certificateTemplates']) | Sort-Object) -join ', ')"
+    }
+
+    Step 'The CA exchange key stays on the Microsoft Software KSP (EncryptionCSP), signed by the CA key' {
+      Assert $script:Ca 'skipped: no CA'
+      # AD CS creates the exchange key (key archival, CA exchange certificate) with the provider
+      # under EncryptionCSP, not with the CA signing provider: a sign-only KSP is never asked.
+      $r = Invoke-Native 'certutil' @('-getreg', 'ca\EncryptionCSP\Provider')
+      Assert ($r.Output -match 'Microsoft Software Key Storage Provider') "unexpected EncryptionCSP provider:`n$($r.Output)"
+      $xf = Join-Path $pkg 'xchg.cer'
+      Remove-Item $xf -ErrorAction SilentlyContinue
+      $r = Invoke-Native 'certutil' @('-config', $caConfig, '-ca.xchg', $xf) 180
+      Assert ($r.Code -eq 0 -and (Test-Path $xf)) "certutil -ca.xchg failed: $($r.Output)"
+      $xc = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 -ArgumentList $xf
+      Assert ($xc.Issuer -eq $script:Ca.Subject) "exchange certificate issuer $($xc.Issuer)"
+      Assert-ChainSignatures $xc $script:Ca 2
+      "CA exchange certificate $($xc.Thumbprint), valid to $($xc.NotAfter)"
     }
 
     Step "Issued certificates point at the Online Responder ($ocspUrl)" {
@@ -573,6 +604,32 @@ CertificateTemplate = OCSPResponseSigning
       'status revoked'
     }
 
+    Step 'Renew the Enterprise CA certificate with the same key; a template enrollment chains to the renewed certificate' {
+      Assert $script:Ca 'skipped: no CA'
+      $before = @((Get-ItemProperty $caRegKey).CACertHash)
+      $r = Invoke-Native 'certutil' @('-f', '-renewCert', 'ReuseKeys') 240
+      Assert ($r.Code -eq 0) "certutil -renewCert ReuseKeys failed: $($r.Output)"
+      Restart-Service CertSvc -Force
+      [void](Wait-Until { (Invoke-Native 'certutil' @('-config', $caConfig, '-ping')).Code -eq 0 } 180 'the CA to answer after the renewal' 5)
+      $after = @((Get-ItemProperty $caRegKey).CACertHash)
+      Assert ($after.Count -eq $before.Count + 1) "expected one more CA certificate, had $($before.Count), now $($after.Count)"
+      $new = Get-Item ("Cert:\LocalMachine\My\" + ($after[-1] -replace '\s', '').ToUpper())
+      Assert-CertKeyIsVaultKey $new $keyUris[$caName]
+      Assert-ChainSignatures $new $new 1
+      $r = Invoke-Native 'certutil' @('-CRL')
+      Assert ($r.Code -eq 0) "certutil -CRL after the renewal failed: $($r.Output)"
+      $pks = "CN=Public Key Services,CN=Services,$(([adsi]'LDAP://RootDSE').configurationNamingContext)"
+      $es = [adsi]"LDAP://CN=$caName,CN=Enrollment Services,$pks"
+      $published = Same-Bytes ([byte[]]$es.Properties['cACertificate'].Value) $new.RawData
+      Say "  renewed certificate on the enrollment service object: $published"
+      $e = Wait-Until {
+        $x = Get-Certificate -Template Machine -CertStoreLocation Cert:\LocalMachine\My -ErrorAction Stop
+        if ($x.Status -eq 'Issued') { $x }
+      } 300 'Machine enrollment after the renewal' 20
+      Assert-ChainSignatures $e.Certificate $new 2
+      "renewed CA certificate $($new.Thumbprint); issued $($e.Certificate.SerialNumber) under it"
+    }
+
     Step 'The audit log names both Key Vault keys (CA and OCSP signing)' {
       $ev = @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'SECOTRON-AKV-KSP'; Id = 410 } -MaxEvents 500 -ErrorAction SilentlyContinue)
       foreach ($n in $caName, $ocspName) {
@@ -581,7 +638,8 @@ CertificateTemplate = OCSPResponseSigning
       "$($ev.Count) audit events"
     }
   } finally {
-    Remove-Blob $secretBlob
+    # The credential stays for the adfs phase, which deletes it (enterprise-test.sh deletes it
+    # too, whatever ran).
     if ($results | Where-Object { -not $_.Ok }) {
       Say '--- recent SECOTRON-AKV-KSP / CA / OCSP events ---'
       foreach ($src in 'SECOTRON-AKV-KSP', 'Microsoft-Windows-CertificationAuthority', 'Microsoft-Windows-OnlineRevocationServices') {
@@ -590,6 +648,309 @@ CertificateTemplate = OCSPResponseSigning
             ForEach-Object { $m = ($_.Message -replace '\s+', ' '); if ($m.Length -gt 300) { $m = $m.Substring(0, 300) + '...' }; Say "[$($_.TimeCreated.ToString('HH:mm:ss'))] $src $($_.Id): $m" }
         } catch { }
       }
+    }
+  }
+}
+
+# Test package of the run, expanded under $work\<Name> (the ca phase leaves its copy in place).
+function Get-TestPackage([string]$Name) {
+  $dir = Join-Path $work $Name
+  if (-not (Test-Path (Join-Path $dir 'enterprise.json'))) {
+    Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
+    $zip = Join-Path $work "$Name.zip"
+    try { Receive-Blob $Package $zip; Expand-Archive $zip $dir -Force } finally { Remove-Item $zip -Force -ErrorAction SilentlyContinue }
+  }
+  $dir
+}
+
+function Show-RecentEvent([string[]]$Sources, [string[]]$Logs = @()) {
+  foreach ($src in $Sources) {
+    try {
+      Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = $src; Level = 1, 2, 3 } -MaxEvents 8 -ErrorAction Stop |
+        ForEach-Object { $m = ($_.Message -replace '\s+', ' '); if ($m.Length -gt 300) { $m = $m.Substring(0, 300) + '...' }; Say "[$($_.TimeCreated.ToString('HH:mm:ss'))] $src $($_.Id): $m" }
+    } catch { }
+  }
+  foreach ($log in $Logs) {
+    try {
+      Get-WinEvent -FilterHashtable @{ LogName = $log; Level = 1, 2, 3 } -MaxEvents 8 -ErrorAction Stop |
+        ForEach-Object { $m = ($_.Message -replace '\s+', ' '); if ($m.Length -gt 300) { $m = $m.Substring(0, 300) + '...' }; Say "[$($_.TimeCreated.ToString('HH:mm:ss'))] $log $($_.Id): $m" }
+    } catch { }
+  }
+}
+
+# The name the provider refused to create since $Since, from event 206 ("add '<name>' to config.json").
+function Get-RefusedKeyName([datetime]$Since) {
+  Start-Sleep -Seconds 2
+  $ev = @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'SECOTRON-AKV-KSP'; Id = 206; StartTime = $Since } -MaxEvents 5 -ErrorAction SilentlyContinue)
+  foreach ($e in $ev) { if ($e.Message -match "add '([^']+)' to config\.json") { return $Matches[1] } }
+  $null
+}
+
+# ---- dc-dnssec (experimental) ------------------------------------------------------------
+# The DNS server generates its signing keys itself (Add-DnsServerSigningKey -KeyStorageProvider)
+# and picks the key name. This provider never generates keys: it adopts a key listed under
+# new_keys with exactly the name the caller creates. The phase finds out which name the DNS
+# server asks for, lists it, and signs a file-backed test zone with the KSK on Key Vault and a
+# software ZSK (the ZSK signs every record set: too many signatures for a remote key).
+function Invoke-DcDnssec {
+  $pkg = Get-TestPackage 'dnssec-pkg'
+  $ent = Get-Content (Join-Path $pkg 'enterprise.json') -Raw | ConvertFrom-Json
+  $kskUri = $ent.dnssec_key
+  . (Join-Path $pkg 'msi.ps1')
+  $msis = Get-KspMsi $pkg
+  $logDir = Join-Path $work 'logs'; New-Item -ItemType Directory -Force $logDir | Out-Null
+  $cfgDir = Join-Path $env:ProgramData 'SECOTRON\AKV-KSP'
+  $cfgFile = Join-Path $cfgDir 'config.json'
+  $cli = if ($msis.Count) { Join-Path $script:KspInstallDir 'secotron-akv-ksp.exe' } else { Join-Path $pkg 'secotron-akv-ksp.exe' }
+  $zone = "dnssec-test.$DomainName"
+  $script:KskName = $null
+  Say "KSK key $kskUri, zone $zone"
+
+  function Write-DnssecConfig([hashtable]$NewKeys) {
+    $cfg = @{ keys = @{}; new_keys = $NewKeys; diagnostics = @{ event_log = $true; audit = $true } }
+    $cfg | ConvertTo-Json -Depth 4 | Set-Content -Encoding ASCII $cfgFile
+    # The DNS server reads the provider config once per process.
+    Restart-Service DNS -Force
+    [void](Wait-Until { (Get-Service DNS).Status -eq 'Running' } 120 'the DNS server' 5)
+  }
+  function Add-Ksk {
+    Add-DnsServerSigningKey -ZoneName $zone -Type KeySigningKey -CryptoAlgorithm RsaSha256 -KeyLength 2048 `
+      -KeyStorageProvider $ProviderName -PassThru -ErrorAction Stop
+  }
+
+  try {
+    Step 'Install the provider on the domain controller (DNS server runs as LocalSystem)' {
+      if ($msis.Count) {
+        try { Uninstall-KspMsi $logDir } catch { "clean slate: $($_.Exception.Message)" }
+        $rc = Install-KspMsi $msis[-1].FullName $logDir
+        Assert ($rc -eq 0) "MSI install needs a reboot ($rc)"
+      } else {
+        Copy-Item (Join-Path $pkg 'secotron_akv_ksp.dll') (Join-Path $env:windir 'System32\secotron_akv_ksp.dll') -Force
+        $r = Invoke-Native $cli @('install'); Assert ($r.Code -eq 0) "install failed: $($r.Output)"
+      }
+      Protect-KspConfigFolder $cfgDir
+      Write-DnssecConfig @{}
+      $r = Invoke-Native $cli @('status')
+      "status exit $($r.Code)"
+    }
+
+    Step "File-backed test zone $zone" {
+      Assert-NoEarlierFailure
+      if (-not (Get-DnsServerZone -Name $zone -ErrorAction SilentlyContinue)) {
+        Add-DnsServerPrimaryZone -Name $zone -ZoneFile "$zone.dns"
+      }
+      foreach ($n in 'www', 'mail') {
+        if (-not (Get-DnsServerResourceRecord -ZoneName $zone -Name $n -RRType A -ErrorAction SilentlyContinue)) {
+          Add-DnsServerResourceRecordA -ZoneName $zone -Name $n -IPv4Address '192.0.2.10'
+        }
+      }
+      "zone $zone with test records"
+    }
+
+    Step 'Which key name does the DNS server create? (refused while new_keys does not list it)' {
+      Assert-NoEarlierFailure
+      $t0 = (Get-Date).AddSeconds(-1)
+      $threw = $false
+      try { [void](Add-Ksk) } catch { $threw = $true; Say "  refused as expected: $($_.Exception.Message)" }
+      Assert $threw 'the DNS server created a KSK on the provider although new_keys is empty'
+      $name = Get-RefusedKeyName $t0
+      Assert $name 'no event 206 naming the key the DNS server tried to create'
+      $script:KskName = $name
+      "the DNS server asked for '$name'"
+    }
+
+    Step 'KSK on Key Vault: list that name under new_keys, the provider adopts the key' {
+      Assert $script:KskName 'skipped: unknown key name'
+      Write-DnssecConfig @{ $script:KskName = $kskUri }
+      $t0 = (Get-Date).AddSeconds(-1)
+      try { $k = Add-Ksk } catch {
+        $again = Get-RefusedKeyName $t0
+        if ($again -and $again -ne $script:KskName) {
+          throw "the DNS server asks for a new name on every attempt ('$($script:KskName)', then '$again'): adopting needs a name pattern, not a fixed new_keys entry"
+        }
+        throw
+      }
+      $ev = @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'SECOTRON-AKV-KSP'; Id = 208; StartTime = $t0 } -MaxEvents 5 -ErrorAction SilentlyContinue)
+      Assert ($ev.Count -gt 0) 'no KeyAdopted event (208) for the KSK'
+      "KSK $($k.KeyId) adopted: $($script:KskName) -> $kskUri"
+    }
+
+    Step 'Software ZSK; sign the zone' {
+      Assert-NoEarlierFailure
+      [void](Add-DnsServerSigningKey -ZoneName $zone -Type ZoneSigningKey -CryptoAlgorithm RsaSha256 -KeyLength 1024 -ErrorAction Stop)
+      Invoke-DnsServerZoneSign -ZoneName $zone -Force -ErrorAction Stop
+      $z = Wait-Until { $x = Get-DnsServerZone -Name $zone; if ($x.IsSigned) { $x } } 300 'the zone to be signed' 10
+      "zone signed: $($z.IsSigned)"
+    }
+
+    Step 'The DNSKEY set is signed through Key Vault (audit event 410 for the KSK)' {
+      Assert-NoEarlierFailure
+      $keys = @(Get-DnsServerResourceRecord -ZoneName $zone -RRType DnsKey)
+      Assert ($keys.Count -ge 2) "expected a KSK and a ZSK DNSKEY, found $($keys.Count)"
+      $sigs = @(Get-DnsServerResourceRecord -ZoneName $zone -RRType RRSig | Where-Object { "$($_.RecordData.TypeCovered)" -match 'DnsKey' })
+      Assert ($sigs.Count -ge 1) 'no RRSIG over the DNSKEY set'
+      $ev = @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'SECOTRON-AKV-KSP'; Id = 410 } -MaxEvents 200 -ErrorAction SilentlyContinue |
+          Where-Object { $_.Message -match [regex]::Escape($script:KskName) })
+      Assert ($ev.Count -gt 0) "no audit event (410) for the KSK '$($script:KskName)'"
+      $r = Resolve-DnsName $zone -Type DNSKEY -Server 127.0.0.1 -DnssecOk -DnsOnly -ErrorAction Stop
+      "$($keys.Count) DNSKEY, $($sigs.Count) RRSIG over DNSKEY, $($ev.Count) KSK signatures through Key Vault; resolver returned $(@($r).Count) records"
+    }
+  } finally {
+    if ($results | Where-Object { -not $_.Ok }) {
+      Say '--- recent SECOTRON-AKV-KSP / DNS events ---'
+      Show-RecentEvent @('SECOTRON-AKV-KSP') @('DNS Server')
+    }
+  }
+}
+
+# ---- adfs (experimental) -------------------------------------------------------------------
+# AD FS farm on the CA VM; the token-signing certificate is self-signed on an existing Key Vault
+# key (as an HSM vendor's AD FS guide does), AutoCertificateRollover off. The federation
+# metadata is signed with the token-signing key: its signature must verify with Key Vault's
+# public key. The token-decrypting certificate stays in software (decryption, sign-only provider).
+function Invoke-Adfs {
+  $pkg = Get-TestPackage 'enterprise-pkg'
+  $ent = Get-Content (Join-Path $pkg 'enterprise.json') -Raw | ConvertFrom-Json
+  $adfsName = $ent.adfs_name
+  $keyUris = @{}; foreach ($p in $ent.keys.PSObject.Properties) { $keyUris[$p.Name] = $p.Value }
+  $cfgFile = Join-Path $env:ProgramData 'SECOTRON\AKV-KSP\config.json'
+  $fsName = "adfs.$DomainName".ToLowerInvariant()
+  $gmsa = 'akvksp-adfs'
+  $script:TokenCert = $null; $script:FarmReady = $false
+  Say "federation service $fsName, token-signing key '$adfsName'"
+
+  try {
+    $cred = Get-PkiAdminCredential
+
+    Step 'AD FS role and the AD PowerShell module' {
+      foreach ($n in 'ADFS-Federation', 'RSAT-AD-PowerShell') {
+        if (-not (Get-WindowsFeature $n).Installed) { Assert (Install-WindowsFeature $n -IncludeManagementTools).Success "install $n failed" }
+      }
+      Import-Module ActiveDirectory
+      'installed'
+    }
+
+    Step "Group managed service account $gmsa (this computer may retrieve its password)" {
+      Assert-NoEarlierFailure
+      $dc = "$((Get-ADDomainController -DomainName $DomainName -Discover).HostName)"
+      if (-not (Get-ADServiceAccount -Filter "Name -eq '$gmsa'" -Server $dc -Credential $cred)) {
+        New-ADServiceAccount -Name $gmsa -DNSHostName $fsName -ServicePrincipalNames "http/$fsName" `
+          -PrincipalsAllowedToRetrieveManagedPassword "$env:COMPUTERNAME`$" -Server $dc -Credential $cred
+      }
+      [void](Wait-Until { Test-ADServiceAccount $gmsa } 600 'the gMSA password to be retrievable' 20)
+      $script:GmsaSid = (Get-ADServiceAccount $gmsa -Server $dc -Credential $cred).SID.Value
+      "gMSA $gmsa ($($script:GmsaSid))"
+    }
+
+    Step "TLS certificate for $fsName (self-signed, lab only) and a hosts entry" {
+      Assert-NoEarlierFailure
+      $ssl = @(Get-ChildItem Cert:\LocalMachine\My | Where-Object { $_.Subject -eq "CN=$fsName" -and $_.NotAfter -gt (Get-Date).AddDays(7) })[0]
+      if (-not $ssl) {
+        $ssl = New-SelfSignedCertificate -DnsName $fsName -CertStoreLocation Cert:\LocalMachine\My -KeyExportPolicy NonExportable `
+          -Provider 'Microsoft Software Key Storage Provider' -NotAfter (Get-Date).AddDays(30)
+      }
+      $root = New-Object System.Security.Cryptography.X509Certificates.X509Store -ArgumentList 'Root', 'LocalMachine'
+      $root.Open('ReadWrite'); $root.Add($ssl); $root.Close()
+      $hosts = Join-Path $env:windir 'System32\drivers\etc\hosts'
+      if (-not (Select-String -Path $hosts -Pattern ([regex]::Escape($fsName)) -Quiet)) { Add-Content -Path $hosts -Value "127.0.0.1 $fsName" -Encoding ASCII }
+      $script:SslThumb = $ssl.Thumbprint
+      "TLS certificate $($ssl.Thumbprint)"
+    }
+
+    Step "AD FS farm $fsName (Windows Internal Database)" {
+      Assert-NoEarlierFailure
+      $configured = $false
+      try { [void](Get-AdfsProperties -ErrorAction Stop); $configured = $true } catch { }
+      if (-not $configured) {
+        $r = Install-AdfsFarm -CertificateThumbprint $script:SslThumb -FederationServiceName $fsName `
+          -GroupServiceAccountIdentifier "$NetbiosName\$gmsa`$" -Credential $cred -OverwriteConfiguration -ErrorAction Stop -WarningAction SilentlyContinue
+        Assert ("$($r.Status)" -eq 'Success') "Install-AdfsFarm: $($r.Status) $($r.Message)"
+      }
+      if ((Get-Service adfssrv).Status -ne 'Running') { Start-Service adfssrv }
+      $p = Wait-Until { Get-AdfsProperties -ErrorAction Stop } 300 'the AD FS service' 15
+      $script:FarmReady = $true
+      "farm $($p.HostName), identifier $($p.Identifier)"
+    }
+
+    Step "Token-signing certificate on the existing Key Vault key '$adfsName'; the gMSA may use it" {
+      Assert $script:FarmReady 'skipped: no AD FS farm'
+      $cfg = Get-Content $cfgFile -Raw | ConvertFrom-Json
+      $callers = @($cfg.allowed_callers) + $script:GmsaSid | Select-Object -Unique
+      $cfg | Add-Member -NotePropertyName allowed_callers -NotePropertyValue ([string[]]$callers) -Force
+      $cfg | ConvertTo-Json -Depth 4 | Set-Content -Encoding ASCII $cfgFile
+      $inf = Join-Path $pkg 'adfs.inf'; $cer = Join-Path $pkg 'adfs.cer'
+      Remove-Item $cer -ErrorAction SilentlyContinue
+      @"
+[Version]
+Signature = "`$Windows NT`$"
+[NewRequest]
+Subject = "CN=ADFS Signing - $fsName"
+ProviderName = "$ProviderName"
+KeyContainer = "$adfsName"
+UseExistingKeySet = TRUE
+MachineKeySet = TRUE
+RequestType = Cert
+HashAlgorithm = SHA256
+KeyUsage = 0x80
+ValidityPeriod = Years
+ValidityPeriodUnits = 1
+"@ | Set-Content -Encoding ASCII $inf
+      $r = Invoke-Native 'certreq' @('-new', '-q', '-f', '-machine', $inf, $cer)
+      Assert ($r.Code -eq 0 -and (Test-Path $cer)) "certreq -new (self-signed) failed: $($r.Output)"
+      $made = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 -ArgumentList $cer
+      $c = Get-Item "Cert:\LocalMachine\My\$($made.Thumbprint)"
+      Assert-CertKeyIsVaultKey $c $keyUris[$adfsName]
+      Assert-ChainSignatures $c $c 1
+      $script:TokenCert = $c
+      "token-signing certificate $($c.Thumbprint), valid to $($c.NotAfter)"
+    }
+
+    Step 'AD FS uses it as the primary token-signing certificate (AutoCertificateRollover off)' {
+      Assert $script:TokenCert 'skipped: no token-signing certificate'
+      $t = $script:TokenCert.Thumbprint
+      Set-AdfsProperties -AutoCertificateRollover $false
+      if (-not (Get-AdfsCertificate -CertificateType Token-Signing | Where-Object Thumbprint -eq $t)) {
+        Add-AdfsCertificate -CertificateType Token-Signing -Thumbprint $t
+      }
+      Set-AdfsCertificate -CertificateType Token-Signing -Thumbprint $t -IsPrimary
+      Get-AdfsCertificate -CertificateType Token-Signing | Where-Object Thumbprint -ne $t |
+        ForEach-Object { Remove-AdfsCertificate -CertificateType Token-Signing -Thumbprint $_.Thumbprint }
+      Restart-Service adfssrv -Force
+      [void](Wait-Until { Get-AdfsProperties -ErrorAction Stop } 300 'the AD FS service after the change' 15)
+      $primary = @(Get-AdfsCertificate -CertificateType Token-Signing | Where-Object IsPrimary)
+      Assert ($primary.Count -eq 1 -and $primary[0].Thumbprint -eq $t) "primary token-signing certificate: $($primary.Thumbprint -join ', ')"
+      "primary token-signing certificate $t"
+    }
+
+    Step 'The federation metadata is signed by the Key Vault key' {
+      Assert $script:TokenCert 'skipped: AD FS does not use the Key Vault key'
+      [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+      $url = "https://$fsName/FederationMetadata/2007-06/FederationMetadata.xml"
+      $body = Wait-Until { (Invoke-WebRequest -UseBasicParsing -Uri $url -TimeoutSec 60 -ErrorAction Stop).Content } 300 'the federation metadata' 15
+      Add-Type -AssemblyName System.Security
+      $xml = New-Object System.Xml.XmlDocument
+      $xml.PreserveWhitespace = $true
+      $xml.LoadXml($body)
+      $dsig = 'http://www.w3.org/2000/09/xmldsig#'
+      $sigEl = $xml.GetElementsByTagName('Signature', $dsig)[0]
+      Assert $sigEl 'the metadata is not signed'
+      $sx = New-Object System.Security.Cryptography.Xml.SignedXml -ArgumentList $xml
+      $sx.LoadXml($sigEl)
+      Assert ($sx.CheckSignature((Get-VaultRsa $keyUris[$adfsName]))) 'the metadata signature does not verify with the Key Vault key'
+      $x509 = $sigEl.GetElementsByTagName('X509Certificate', $dsig)[0]
+      if ($x509) {
+        $kc = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 -ArgumentList (, [Convert]::FromBase64String($x509.InnerText.Trim()))
+        Assert ($kc.Thumbprint -eq $script:TokenCert.Thumbprint) "metadata signed with certificate $($kc.Thumbprint)"
+      }
+      $ev = @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'SECOTRON-AKV-KSP'; Id = 410 } -MaxEvents 200 -ErrorAction SilentlyContinue |
+          Where-Object { $_.Message -match [regex]::Escape($adfsName) })
+      "metadata signature verified ($($sx.SignatureMethod)); $($ev.Count) audit events for '$adfsName'"
+    }
+  } finally {
+    Remove-Blob $secretBlob
+    if ($results | Where-Object { -not $_.Ok }) {
+      Say '--- recent SECOTRON-AKV-KSP / AD FS events ---'
+      Show-RecentEvent @('SECOTRON-AKV-KSP') @('AD FS/Admin')
     }
   }
 }
@@ -604,6 +965,8 @@ try {
     'dc-configure' { Invoke-DcConfigure }
     'member-join' { Invoke-MemberJoin }
     'ca' { Invoke-Ca }
+    'dc-dnssec' { Invoke-DcDnssec }
+    'adfs' { Invoke-Adfs }
   }
 } catch {
   $results.Add([pscustomobject]@{ Name = "phase $Phase"; Ok = $false })

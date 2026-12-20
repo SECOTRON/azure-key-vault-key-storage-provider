@@ -3,6 +3,8 @@
 # static private IP. scripts/ci/enterprise-test.sh promotes it to the first DC of a new forest,
 # points the CA VM's DNS at it, joins the CA VM, and builds an Enterprise root CA plus an
 # Online Responder on two software keys in the run's Standard vault (no HSM key fees).
+# Two experimental phases use two more software keys: AD FS token signing on the CA VM, and a
+# DNSSEC key signing key (KSK) on the domain controller.
 
 variable "enable_domain_controller" {
   description = "Add a domain controller VM and the Enterprise CA / OCSP test keys (vm-tests-enterprise.yml)"
@@ -34,8 +36,10 @@ locals {
   dc_private_ip = cidrhost(azurerm_subnet.test.address_prefixes[0], 10)
   # Names follow the CA naming convention (docs/TECHNICAL.md): the key container is the CA name.
   enterprise_names = {
-    ca   = "SECOTRON Test Enterprise CA R1"
-    ocsp = "SECOTRON Test OCSP Signer O1"
+    ca     = "SECOTRON Test Enterprise CA R1"
+    ocsp   = "SECOTRON Test OCSP Signer O1"
+    adfs   = "SECOTRON Test ADFS Token Signing T1"
+    dnssec = "SECOTRON Test DNSSEC KSK D1"
   }
 }
 
@@ -50,11 +54,14 @@ resource "random_password" "dc_admin" {
   min_special      = 2
 }
 
-# Software keys (Standard vault): the Enterprise CA key and the OCSP response signing key.
+# Software keys (Standard vault): the Enterprise CA key, the OCSP response signing key, the
+# AD FS token signing key and the DNSSEC KSK.
 resource "azurerm_key_vault_key" "enterprise" {
   for_each = var.enable_domain_controller ? {
-    ca   = "secotron-test-enterprise-ca-r1"
-    ocsp = "secotron-test-ocsp-signer-o1"
+    ca     = "secotron-test-enterprise-ca-r1"
+    ocsp   = "secotron-test-ocsp-signer-o1"
+    adfs   = "secotron-test-adfs-token-signing-t1"
+    dnssec = "secotron-test-dnssec-ksk-d1"
   } : {}
 
   name         = each.value
@@ -144,6 +151,15 @@ resource "azurerm_role_assignment" "dc_blobs" {
   principal_type       = "ServicePrincipal"
 }
 
+# The DNS server on the DC signs with the DNSSEC KSK only (key scope, not the vault).
+resource "azurerm_role_assignment" "dc_dnssec_key" {
+  count                = local.dc_count
+  scope                = "${azurerm_key_vault.v["std"].id}/keys/${azurerm_key_vault_key.enterprise["dnssec"].name}"
+  role_definition_name = "Key Vault Crypto User"
+  principal_id         = azurerm_windows_virtual_machine.dc[0].identity[0].principal_id
+  principal_type       = "ServicePrincipal"
+}
+
 resource "azurerm_dev_test_global_vm_shutdown_schedule" "dc" {
   count                 = local.dc_count
   virtual_machine_id    = azurerm_windows_virtual_machine.dc[0].id
@@ -166,8 +182,13 @@ output "enterprise" {
     keys = {
       (local.enterprise_names.ca)   = azurerm_key_vault_key.enterprise["ca"].id
       (local.enterprise_names.ocsp) = azurerm_key_vault_key.enterprise["ocsp"].id
+      (local.enterprise_names.adfs) = azurerm_key_vault_key.enterprise["adfs"].id
     }
-    ca_name   = local.enterprise_names.ca
-    ocsp_name = local.enterprise_names.ocsp
+    # Not under keys: the DNS server creates its signing key, the provider adopts this one.
+    dnssec_key  = azurerm_key_vault_key.enterprise["dnssec"].id
+    ca_name     = local.enterprise_names.ca
+    ocsp_name   = local.enterprise_names.ocsp
+    adfs_name   = local.enterprise_names.adfs
+    dnssec_name = local.enterprise_names.dnssec
   } : null
 }
