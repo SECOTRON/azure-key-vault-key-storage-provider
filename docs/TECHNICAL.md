@@ -453,10 +453,21 @@ rather than RSA 4096 (250), keep the OCSP key in its own vault, or use Managed H
 201 (throttled).
 
 **Enterprise CA notes.** The CA exchange key (key archival, CA exchange certificate) is created
-by the provider under `EncryptionCSP` (`certutil -getreg ca\EncryptionCSP\Provider`), by default
-the Microsoft Software Key Storage Provider, never by this provider: leave it that way, this
-provider cannot decrypt. Renewing the CA certificate with the same key works as on a standalone
-CA; with a new key, see [New key](#new-key).
+by the provider under `EncryptionCSP`. CA setup puts the CA signing provider there too, so with
+this provider AD CS would ask it to create the exchange key, which it refuses (event 206; it
+cannot decrypt either). Right after setup, move the exchange key to the Microsoft software
+provider:
+
+```powershell
+certutil -setreg ca\EncryptionCSP\Provider "Microsoft Software Key Storage Provider"
+Restart-Service certsvc
+certutil -ca.xchg exchange.cer     # the CA exchange certificate, signed by the Key Vault CA key
+```
+
+Renewing an Enterprise CA certificate publishes the new certificate in Active Directory, so run
+it as an **Enterprise Admin** (as SYSTEM or a local administrator it fails with
+`0x80070005 ERROR_ACCESS_DENIED`). With the same key it works as on a standalone CA; with a new
+key, see [New key](#new-key).
 
 ### AD FS token signing
 
@@ -718,8 +729,8 @@ of the difference — an invoice is available on request via [support@secotron.e
   *Machine* template, and an Online Responder signing OCSP responses with a second Key Vault
   key; *good* and *revoked* answers are verified against Key Vault's public key. The Online
   Responder runs as NETWORK SERVICE, so the test grants it read access to the configuration
-  folder and lists `S-1-5-20` in `allowed_callers`. It also checks that the CA exchange key stays
-  on the Microsoft software provider, renews the CA certificate with the same key and enrolls
+  folder and lists `S-1-5-20` in `allowed_callers`. It also moves the CA exchange key to the
+  Microsoft software provider (`EncryptionCSP`), renews the CA certificate with the same key and enrolls
   under the renewed certificate. Two **experimental** phases follow, reported but not yet
   blocking: a DNSSEC KSK on a third Key Vault key on the domain controller's DNS server, and an
   AD FS farm whose token-signing certificate is on a fourth key, with the federation metadata
