@@ -235,11 +235,14 @@ if ($Phase -eq 'prepare') {
   Step "Existing CA: standalone root '$CaName' on a Microsoft Software KSP key (RSA 2048)" {
     $r = Install-AdcsCertificationAuthority -CAType StandaloneRootCA -CACommonName $CaName `
       -CryptoProviderName "RSA#$MsKsp" -KeyLength 2048 -HashAlgorithmName SHA256 `
-      -ValidityPeriod Years -ValidityPeriodUnits 2 -OverwriteExistingKey -Force
+      -ValidityPeriod Years -ValidityPeriodUnits 2 -OverwriteExistingKey -OverwriteExistingDatabase -Force
     Assert ($r.ErrorId -eq 0) "Install-AdcsCertificationAuthority: $($r.ErrorId) $($r.ErrorString)"
     Start-Ca
     Assert ((Get-CaProvider) -eq $MsKsp) "CA provider is '$(Get-CaProvider)'"
     Assert (Test-LocalKeyExists) "no local key '$CaName' in the $MsKsp"
+    # A reused CertLog database from an earlier CA with this name brings its certificates back.
+    $n = @(Get-ChildItem Cert:\LocalMachine\My | Where-Object Subject -eq "CN=$CaName").Count
+    Assert ($n -eq 1) "$n CN=$CaName certificates in LocalMachine\My after setup, expected 1"
   }
 
   Step 'Existing CA: issues a certificate and a CRL with the local key' {
