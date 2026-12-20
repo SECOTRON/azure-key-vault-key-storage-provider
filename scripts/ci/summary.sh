@@ -31,3 +31,16 @@ details() {
     printf '~~~\n\n</details>\n'
   } | summary
 }
+
+# check_row <check> <outcome>: one `| check | result |` table row (pipe it to summary)
+check_row() {
+  printf '| %s | %s |\n' "$1" "$(result_label "$2")"
+}
+
+# failed_details <outcome> <title> <file> [lines]: the log tail, only when the step failed
+# and left a log behind
+failed_details() {
+  if [ "$1" = failure ] && [ -s "$3" ]; then
+    details "$2" "$3" "${4:-60}"
+  fi
+}

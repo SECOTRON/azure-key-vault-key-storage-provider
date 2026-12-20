@@ -73,12 +73,18 @@ jobs:
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Clippy (Windows code paths)
-        run: cargo clippy --locked --all-targets -- -D warnings
+        id: clippy
+        run: |
+          mkdir -p target
+          cargo clippy --locked --all-targets -- -D warnings 2>&1 | tee target/clippy.log
       - name: Unit tests on Windows
-        run: cargo test --locked
+        id: test
+        run: cargo test --locked 2>&1 | tee target/test.log
       - name: Release build (MSVC)
-        run: cargo build --release --locked
+        id: build
+        run: cargo build --release --locked 2>&1 | tee target/build.log
       - name: MSI (same definition as releases)
+        id: msi
         shell: pwsh
         run: |
           dotnet tool install --global wix --version 5.0.2
@@ -87,13 +93,43 @@ jobs:
           wix build packaging/wix/Product.wxs -arch x64 -ext WixToolset.Util.wixext -d Version=0.0.0 -d BinDir=target/release -o dist/ci-check.msi
           if (-not (Test-Path dist/ci-check.msi)) { throw 'MSI was not produced' }
       - name: Check the DLL export
+        id: export
         shell: pwsh
         run: |
           $dumpbin = Get-ChildItem "${env:ProgramFiles}\Microsoft Visual Studio" -Recurse -Filter dumpbin.exe -ErrorAction SilentlyContinue | Where-Object FullName -match 'Hostx64\\x64' | Select-Object -First 1
           $exports = & $dumpbin.FullName /exports target\release\secotron_akv_ksp.dll | Out-String
           if ($exports -notmatch 'GetKeyStorageInterface') { throw 'GetKeyStorageInterface is not exported' }
-          "| Artifact | Size |`n| --- | --- |" | Out-File -Append $env:GITHUB_STEP_SUMMARY
-          Get-Item target\release\secotron_akv_ksp.dll, target\release\secotron-akv-ksp.exe | ForEach-Object { "| `$($_.Name)` | {0:N0} KB |" -f ($_.Length / 1KB) } | Out-File -Append $env:GITHUB_STEP_SUMMARY
+      - name: Summary
+        if: always()
+        env:
+          CLIPPY: ${{ steps.clippy.outcome }}
+          TEST: ${{ steps.test.outcome }}
+          BUILD: ${{ steps.build.outcome }}
+          MSI: ${{ steps.msi.outcome }}
+          EXPORT: ${{ steps.export.outcome }}
+        run: |
+          . scripts/ci/summary.sh
+          # shellcheck disable=SC2016 # backticks are Markdown code spans
+          {
+            printf '## Rust on Windows\n\n| Check | Result |\n| --- | --- |\n'
+            check_row 'cargo clippy (-D warnings)' "$CLIPPY"
+            check_row 'cargo test' "$TEST"
+            check_row 'release build (MSVC)' "$BUILD"
+            check_row 'MSI (WiX, same definition as releases)' "$MSI"
+            check_row 'DLL exports `GetKeyStorageInterface`' "$EXPORT"
+            if [ -f target/test.log ]; then
+              printf '\n%s\n' "$(grep -E '^test result:' target/test.log | head -3 | sed 's/^/    /')"
+            fi
+            if [ "$BUILD" = success ]; then
+              printf '\n| Artifact | Size |\n| --- | --- |\n'
+              for f in target/release/secotron_akv_ksp.dll target/release/secotron-akv-ksp.exe dist/ci-check.msi; do
+                if [ -f "$f" ]; then printf '| `%s` | %s KB |\n' "${f##*/}" "$(( $(wc -c < "$f") / 1024 ))"; fi
+              done
+            fi
+          } | summary
+          failed_details "$CLIPPY" 'cargo clippy output' target/clippy.log
+          failed_details "$TEST" 'cargo test output' target/test.log
+          failed_details "$BUILD" 'cargo build output' target/build.log
 
   cross:
     name: Cross-build (MinGW)
@@ -103,14 +139,37 @@ jobs:
         with:
           persist-credentials: false
       - name: Toolchain
+        id: toolchain
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64
           rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build
-        run: cargo build --release --locked --target x86_64-pc-windows-gnu
+        id: build
+        run: |
+          mkdir -p target
+          cargo build --release --locked --target x86_64-pc-windows-gnu 2>&1 | tee target/build.log
       - name: Check the DLL export
+        id: export
         run: grep -q GetKeyStorageInterface <<<"$(x86_64-w64-mingw32-objdump -p target/x86_64-pc-windows-gnu/release/secotron_akv_ksp.dll)"
+      - name: Summary
+        if: always()
+        env:
+          TOOLCHAIN: ${{ steps.toolchain.outcome }}
+          BUILD: ${{ steps.build.outcome }}
+          EXPORT: ${{ steps.export.outcome }}
+        run: |
+          . scripts/ci/summary.sh
+          dll=target/x86_64-pc-windows-gnu/release/secotron_akv_ksp.dll
+          # shellcheck disable=SC2016 # backticks are Markdown code spans
+          {
+            printf '## Cross-build (x86_64-pc-windows-gnu)\n\n| Check | Result |\n| --- | --- |\n'
+            check_row 'MinGW toolchain' "$TOOLCHAIN"
+            check_row 'cargo build --release' "$BUILD"
+            check_row 'DLL exports `GetKeyStorageInterface`' "$EXPORT"
+            if [ -f "$dll" ]; then printf '\n`%s`: %s KB\n' "${dll##*/}" "$(( $(stat -c %s "$dll") / 1024 ))"; fi
+          } | summary
+          failed_details "$BUILD" 'cargo build output' target/build.log
 
   coverage:
     name: Coverage
@@ -126,19 +185,29 @@ jobs:
           tool: cargo-llvm-cov
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Measure
+        id: measure
         run: |
           mkdir -p target
-          cargo llvm-cov --locked --summary-only | tee target/coverage.txt
+          cargo llvm-cov --locked --summary-only 2>&1 | tee target/coverage.log
       - name: Summary
         if: always()
+        env:
+          MEASURE: ${{ steps.measure.outcome }}
         run: |
           . scripts/ci/summary.sh
+          touch target/coverage.log
+          sed -E 's/\x1B\[[0-9;]*[A-Za-z]//g' target/coverage.log | sed -n '/^Filename/,$p' > target/coverage.txt
           total=$(grep -E '^TOTAL' target/coverage.txt || true)
           {
-            printf '## Coverage (unit tests)\n\n| Region | Function | Line |\n| --- | --- | --- |\n'
-            echo "$total" | awk '{ printf "| %s | %s | %s |\n", $4, $7, $10 }'
+            printf '## Coverage (unit tests)\n\n| Check | Result |\n| --- | --- |\n'
+            check_row 'cargo llvm-cov (tests pass under instrumentation)' "$MEASURE"
+            if [ -n "$total" ]; then
+              printf '\n| Region | Function | Line |\n| --- | --- | --- |\n'
+              echo "$total" | awk '{ printf "| %s | %s | %s |\n", $4, $7, $10 }'
+            fi
           } | summary
-          details 'Per-file coverage' target/coverage.txt 40
+          if [ -s target/coverage.txt ]; then details 'Per-file coverage' target/coverage.txt 40; fi
+          failed_details "$MEASURE" 'cargo llvm-cov output' target/coverage.log
 
   deny:
     name: Dependency policy
@@ -151,12 +220,32 @@ jobs:
         with:
           tool: cargo-deny
       - name: cargo deny
+        id: deny
         run: cargo deny check 2>&1 | tee deny.log
       - name: Summary
         if: always()
+        env:
+          DENY: ${{ steps.deny.outcome }}
         run: |
           . scripts/ci/summary.sh
-          { printf '## Dependency policy (cargo-deny)\n\n'; grep -E '(advisories|bans|licenses|sources) (ok|FAILED)' deny.log | sed 's/^/    /'; } | summary
+          touch deny.log
+          # cargo-deny ends with one line such as "advisories ok, bans FAILED, licenses ok, sources ok".
+          verdicts=$(sed -E 's/\x1B\[[0-9;]*[A-Za-z]//g' deny.log | grep -oE '\b(advisories|bans|licenses|sources) (ok|FAILED)' || true)
+          {
+            printf '## Dependency policy (cargo-deny)\n\n| Check | Result |\n| --- | --- |\n'
+            for check in advisories bans licenses sources; do
+              case "$(grep -E "^$check " <<<"$verdicts" | awk '{ print $2 }')" in
+                ok) check_row "$check" success ;;
+                FAILED) check_row "$check" failure ;;
+                *) check_row "$check" "${DENY/success/not reported}" ;;
+              esac
+            done
+          } | summary
+          if [ "$DENY" = success ]; then
+            details 'cargo deny output' deny.log 40
+          else
+            failed_details failure 'cargo deny output' deny.log 120
+          fi
 
   powershell:
     name: PowerShell
@@ -165,25 +254,68 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Parse, analyse and test
+      - name: Parse all scripts
+        id: parse
         shell: pwsh
         run: |
-          $errors = 0
-          foreach ($f in Get-ChildItem -Recurse -Filter *.ps1 -Path scripts, tests -ErrorAction SilentlyContinue) {
+          New-Item -ItemType Directory -Force target | Out-Null
+          $errors = foreach ($f in Get-ChildItem -Recurse -Filter *.ps1 -Path scripts, tests -ErrorAction SilentlyContinue) {
             $e = $null; [void][System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$null, [ref]$e)
-            foreach ($x in $e) { Write-Output "::error file=$($f.FullName),line=$($x.Extent.StartLineNumber)::$($x.Message)"; $errors++ }
+            foreach ($x in $e) {
+              Write-Output "::error file=$($f.FullName),line=$($x.Extent.StartLineNumber)::$($x.Message)" | Out-Host
+              "$(Resolve-Path -Relative $f.FullName):$($x.Extent.StartLineNumber) $($x.Message)"
+            }
           }
+          @($errors) | Set-Content target/ps-parse.txt
+          if ($errors) { exit 1 }
+      - name: Install PSScriptAnalyzer and Pester
+        id: modules
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
           Install-Module PSScriptAnalyzer -RequiredVersion 1.25.0 -Scope CurrentUser -Force
           Install-Module Pester -RequiredVersion 5.9.2 -Scope CurrentUser -Force -SkipPublisherCheck
-          Import-Module Pester -RequiredVersion 5.9.2
+      - name: PSScriptAnalyzer (errors)
+        id: analyze
+        if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
+        shell: pwsh
+        run: |
           $findings = Invoke-ScriptAnalyzer -Path scripts -Recurse -Severity Error
           $findings | ForEach-Object { Write-Output "::error file=$($_.ScriptPath),line=$($_.Line)::$($_.RuleName): $($_.Message)" }
+          @($findings | ForEach-Object { "$(Resolve-Path -Relative $_.ScriptPath):$($_.Line) $($_.RuleName): $($_.Message)" }) | Set-Content target/psscriptanalyzer.txt
+          if ($findings) { exit 1 }
+      - name: Pester
+        id: pester
+        if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          Import-Module Pester -RequiredVersion 5.9.2
           $pester = Invoke-Pester -Path tests/powershell -PassThru -Output Detailed
-          "## PowerShell`n`n| Check | Result |`n| --- | --- |" | Out-File -Append $env:GITHUB_STEP_SUMMARY
-          "| Parse all scripts | $(if ($errors) { '❌ ' + $errors + ' errors' } else { '✅ Passed' }) |" | Out-File -Append $env:GITHUB_STEP_SUMMARY
-          "| PSScriptAnalyzer (errors) | $(if ($findings) { '❌ ' + @($findings).Count } else { '✅ Passed' }) |" | Out-File -Append $env:GITHUB_STEP_SUMMARY
-          "| Pester | $(if ($pester.FailedCount) { '❌ ' + $pester.FailedCount + ' failed' } else { '✅ ' + $pester.PassedCount + ' passed' }) |" | Out-File -Append $env:GITHUB_STEP_SUMMARY
-          if ($errors -or $findings -or $pester.FailedCount) { exit 1 }
+          "$($pester.PassedCount) $($pester.FailedCount) $($pester.SkippedCount)" | Set-Content target/pester-counts.txt
+          @($pester.Failed | ForEach-Object { "$($_.ExpandedPath): $(($_.ErrorRecord | Select-Object -First 1).Exception.Message -replace '\r?\n', ' ')" }) |
+            Set-Content target/pester-failed.txt
+          if ($pester.Result -ne 'Passed') { exit 1 }
+      - name: Summary
+        if: always()
+        env:
+          PARSE: ${{ steps.parse.outcome }}
+          MODULES: ${{ steps.modules.outcome }}
+          ANALYZE: ${{ steps.analyze.outcome }}
+          PESTER: ${{ steps.pester.outcome }}
+        run: |
+          . scripts/ci/summary.sh
+          count() { if [ -s "$1" ]; then grep -c . "$1"; else echo 0; fi; }
+          read -r passed failed skipped 2>/dev/null < target/pester-counts.txt || true
+          {
+            printf '## PowerShell\n\n| Check | Result |\n| --- | --- |\n'
+            printf '| Parse all scripts | %s |\n' "$(result_label "$PARSE")$([ "$PARSE" = failure ] && printf ': %s errors' "$(count target/ps-parse.txt)")"
+            check_row 'Install PSScriptAnalyzer 1.25.0, Pester 5.9.2' "$MODULES"
+            printf '| PSScriptAnalyzer (errors) | %s |\n' "$(result_label "$ANALYZE")$([ "$ANALYZE" = failure ] && printf ': %s findings' "$(count target/psscriptanalyzer.txt)")"
+            printf '| Pester | %s |\n' "$(result_label "$PESTER")${passed:+: $passed passed, $failed failed, $skipped skipped}"
+          } | summary
+          failed_details "$PARSE" 'Parse errors' target/ps-parse.txt
+          failed_details "$ANALYZE" 'PSScriptAnalyzer findings' target/psscriptanalyzer.txt
+          failed_details "$PESTER" 'Failed Pester tests' target/pester-failed.txt
 
   shell:
     name: Shell scripts
@@ -193,7 +325,20 @@ jobs:
         with:
           persist-credentials: false
       - name: shellcheck
-        run: shellcheck -x scripts/*/*.sh
+        id: shellcheck
+        run: shellcheck -x scripts/*/*.sh 2>&1 | tee shellcheck.log
+      - name: Summary
+        if: always()
+        env:
+          SHELLCHECK: ${{ steps.shellcheck.outcome }}
+        run: |
+          . scripts/ci/summary.sh
+          scripts=(scripts/*/*.sh)
+          {
+            printf '## Shell scripts\n\n| Check | Result |\n| --- | --- |\n'
+            check_row "shellcheck $(shellcheck --version | sed -n 's/^version: //p') (${#scripts[@]} scripts)" "$SHELLCHECK"
+          } | summary
+          failed_details "$SHELLCHECK" 'shellcheck findings' shellcheck.log 120
 
   workflows:
     name: Workflow security
@@ -203,9 +348,11 @@ jobs:
         with:
           persist-credentials: false
       - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        id: install-zizmor
         with:
           tool: zizmor
       - name: Install actionlint (pinned release, checksum verified)
+        id: install-actionlint
         env:
           ACTIONLINT_VERSION: 1.7.12
           ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
@@ -215,9 +362,34 @@ jobs:
           echo "${ACTIONLINT_SHA256}  $f" | sha256sum -c -
           tar -xzf "$f" actionlint && sudo install actionlint /usr/local/bin/ && rm -f "$f" actionlint
       - name: actionlint
-        run: actionlint
+        id: actionlint
+        if: ${{ !cancelled() && steps.install-actionlint.outcome == 'success' }}
+        run: actionlint 2>&1 | tee actionlint.log
       - name: zizmor
-        run: zizmor --offline --format plain .github/workflows
+        id: zizmor
+        if: ${{ !cancelled() && steps.install-zizmor.outcome == 'success' }}
+        run: zizmor --offline --format plain .github/workflows 2>&1 | tee zizmor.log
+      - name: Summary
+        if: always()
+        env:
+          INSTALL_ACTIONLINT: ${{ steps.install-actionlint.outcome }}
+          INSTALL_ZIZMOR: ${{ steps.install-zizmor.outcome }}
+          ACTIONLINT: ${{ steps.actionlint.outcome }}
+          ZIZMOR: ${{ steps.zizmor.outcome }}
+        run: |
+          . scripts/ci/summary.sh
+          {
+            printf '## Workflow security\n\n| Check | Result |\n| --- | --- |\n'
+            check_row 'install actionlint (checksum verified)' "$INSTALL_ACTIONLINT"
+            check_row 'install zizmor' "$INSTALL_ZIZMOR"
+            check_row 'actionlint' "$ACTIONLINT"
+            check_row 'zizmor (offline audits)' "$ZIZMOR"
+            if [ -f zizmor.log ]; then
+              printf '\n%s\n' "$(sed -E 's/\x1B\[[0-9;]*[A-Za-z]//g' zizmor.log | grep -E '^(No findings|[0-9]+ findings)' | sed 's/^/    /')"
+            fi
+          } | summary
+          failed_details "$ACTIONLINT" 'actionlint findings' actionlint.log 120
+          failed_details "$ZIZMOR" 'zizmor findings' zizmor.log 120
 
   infra:
     name: Test infrastructure (OpenTofu)
@@ -230,13 +402,39 @@ jobs:
         with:
           tofu_version: 1.13.12
           tofu_wrapper: false
-      - name: fmt and validate
+      - name: fmt
+        id: fmt
+        run: tofu -chdir=infra fmt -check -recursive -diff 2>&1 | tee fmt.log
+      - name: validate infra
+        id: validate
+        if: ${{ !cancelled() }}
         run: |
-          tofu -chdir=infra fmt -check -recursive
-          tofu -chdir=infra init -backend=false -input=false
-          tofu -chdir=infra validate
-          tofu -chdir=infra/shared init -backend=false -input=false
-          tofu -chdir=infra/shared validate
+          { tofu -chdir=infra init -backend=false -input=false -no-color
+            tofu -chdir=infra validate -no-color; } 2>&1 | tee validate.log
+      - name: validate infra/shared
+        id: validate-shared
+        if: ${{ !cancelled() }}
+        run: |
+          { tofu -chdir=infra/shared init -backend=false -input=false -no-color
+            tofu -chdir=infra/shared validate -no-color; } 2>&1 | tee validate-shared.log
+      - name: Summary
+        if: always()
+        env:
+          FMT: ${{ steps.fmt.outcome }}
+          VALIDATE: ${{ steps.validate.outcome }}
+          VALIDATE_SHARED: ${{ steps.validate-shared.outcome }}
+        run: |
+          . scripts/ci/summary.sh
+          # shellcheck disable=SC2016 # backticks are Markdown code spans
+          {
+            printf '## Test infrastructure (OpenTofu %s)\n\n| Check | Result |\n| --- | --- |\n' "$(tofu version -json | jq -r .terraform_version)"
+            check_row '`tofu fmt -check -recursive`' "$FMT"
+            check_row '`infra`: init (no backend) + validate' "$VALIDATE"
+            check_row '`infra/shared`: init (no backend) + validate' "$VALIDATE_SHARED"
+          } | summary
+          failed_details "$FMT" 'tofu fmt diff' fmt.log 120
+          failed_details "$VALIDATE" 'infra validate output' validate.log
+          failed_details "$VALIDATE_SHARED" 'infra/shared validate output' validate-shared.log
 
   secrets:
     name: Secret scan
@@ -246,7 +444,8 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: gitleaks (full history)
+      - name: Install gitleaks (pinned release, checksum verified)
+        id: install
         env:
           VERSION: 8.30.1
         run: |
@@ -254,7 +453,28 @@ jobs:
           curl -fsSLO "https://github.com/gitleaks/gitleaks/releases/download/v${VERSION}/gitleaks_${VERSION}_checksums.txt"
           grep "linux_x64.tar.gz" "gitleaks_${VERSION}_checksums.txt" | sha256sum -c -
           tar -xzf "gitleaks_${VERSION}_linux_x64.tar.gz" gitleaks
-          ./gitleaks git --redact --no-banner .
+      - name: gitleaks (full history)
+        id: scan
+        run: ./gitleaks git --redact --no-banner --report-format json --report-path gitleaks.json . 2>&1 | tee gitleaks.log
+      - name: Summary
+        if: always()
+        env:
+          INSTALL: ${{ steps.install.outcome }}
+          SCAN: ${{ steps.scan.outcome }}
+        run: |
+          . scripts/ci/summary.sh
+          # shellcheck disable=SC2016 # backticks are Markdown code spans
+          {
+            printf '## Secret scan (gitleaks, full history)\n\n| Check | Result |\n| --- | --- |\n'
+            check_row 'install gitleaks (checksum verified)' "$INSTALL"
+            check_row "scan $(git rev-list --count HEAD) commits" "$SCAN"
+            # Secrets are redacted in the report; list where, never what.
+            if [ -s gitleaks.json ] && [ "$(jq length gitleaks.json)" -gt 0 ]; then
+              printf '\n| Rule | File | Line | Commit |\n| --- | --- | --- | --- |\n'
+              jq -r '.[:50][] | "| \(.RuleID) | `\(.File)` | \(.StartLine) | `\(.Commit[0:12])` |"' gitleaks.json
+            fi
+          } | summary
+          failed_details "$SCAN" 'gitleaks output (redacted)' gitleaks.log 40
 
   pr-title:
     name: PR title (Conventional Commits)
@@ -285,6 +505,9 @@ jobs:
     if: always()
     needs: [rust-linux, rust-windows, cross, coverage, deny, powershell, shell, workflows, infra, secrets, pr-title, dependency-review]
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read # list this run's jobs, to link the failed ones
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -292,6 +515,7 @@ jobs:
       - name: Summarise and decide
         env:
           RESULTS: ${{ toJSON(needs) }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           . scripts/ci/summary.sh
           { printf '## CI gate\n\n| Job | Result |\n| --- | --- |\n'
@@ -300,6 +524,14 @@ jobs:
             done; } | summary
           # Skipped is fine (PR-only jobs on pushes); anything else that is not success fails the gate.
           if echo "$RESULTS" | jq -e 'to_entries | map(.value.result) | any(. != "success" and . != "skipped")' >/dev/null; then
+            # Link each failed job of this attempt (its summary and log); the run page if the API says no.
+            run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            if links=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs" \
+                         --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled" or .conclusion == "timed_out") | "- [\(.name)](\(.html_url)): \(.conclusion)"'); then
+              printf '\n### Failed jobs\n\n%s\n' "${links:-none reported yet, see [the run]($run_url)}" | summary
+            else
+              printf '\nFailed jobs: see [the run](%s).\n' "$run_url" | summary
+            fi
             echo "::error::one or more required jobs failed"
             exit 1
           fi
