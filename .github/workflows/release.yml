@@ -153,7 +153,9 @@ jobs:
             printf '## Build `%s` (Windows, MSVC)\n\n| Check | Result |\n| --- | --- |\n' "${TAG:-$REF}"
             check_row 'tag points at the release commit' "$TAG_CHECK"
             check_row 'toolchain (rust-toolchain.toml)' "$TOOLCHAIN"
-            check_row '`cargo build --release --locked`, no cache' "$BUILD"
+            # No Markdown backticks around the command: CodeQL reads them as a command
+            # substitution that runs cargo (actions/cache-poisoning/poisonable-step).
+            check_row 'cargo build --release --locked, no cache' "$BUILD"
             check_row 'unsigned binaries uploaded for signing' "$UPLOAD"
             for f in target/release/secotron_akv_ksp.dll target/release/secotron-akv-ksp.exe; do
               if [ -f "$f" ]; then printf '\n`%s`: %s KB, SHA-256 `%s`\n' "${f##*/}" "$(( $(wc -c < "$f") / 1024 ))" "$(sha256sum "$f" | cut -c1-16)"; fi
