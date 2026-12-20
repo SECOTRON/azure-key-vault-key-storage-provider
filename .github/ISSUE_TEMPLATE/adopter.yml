@@ -1,0 +1,55 @@
+name: We use it
+description: Tell us you run the provider (anonymous is fine). It tells us what to test and build next.
+title: "adopter: "
+labels: [adopter]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you! Everything here is public. Rather not say it in public? Mail [support@secotron.eu](mailto:support@secotron.eu) instead.
+        **Never paste secrets, tokens, tenant ids or internal host names.**
+  - type: input
+    id: organisation
+    attributes:
+      label: Organisation
+      description: Or "anonymous".
+    validations:
+      required: true
+  - type: dropdown
+    id: listing
+    attributes:
+      label: May we list you as a user (README, secotron.eu)?
+      options:
+        - "No"
+        - "Yes, with our name"
+        - "Yes, with our name and logo (we will mail the logo)"
+    validations:
+      required: true
+  - type: dropdown
+    id: stage
+    attributes:
+      label: Stage
+      options:
+        - Evaluating / lab
+        - Pilot
+        - Production
+    validations:
+      required: true
+  - type: checkboxes
+    id: setup
+    attributes:
+      label: What you run
+      options:
+        - label: Standalone root CA
+        - label: Subordinate / issuing CA
+        - label: Enterprise CA
+        - label: Online Responder (OCSP)
+        - label: Key Vault Premium (HSM keys)
+        - label: Managed HSM
+        - label: Azure VM (managed identity)
+        - label: On-premises / Azure Arc
+  - type: textarea
+    id: next
+    attributes:
+      label: What would help you most?
+      description: A feature, a scenario we should test, support, anything.
