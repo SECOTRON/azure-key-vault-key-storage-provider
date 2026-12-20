@@ -75,10 +75,12 @@ PFX_PASSWORD="$(cat "$WORK/pw")"; rm -f "$WORK/pw"
 export PFX_PASSWORD
 cleanup_blobs   # the backup only lives on this runner from here on
 
-run_block convert 'BEGIN PRIVATE KEY'
+run_block convert '^-----BEGIN PRIVATE KEY-----$'
 run_block import '^https://.*/keys/'"$KEY"'/[0-9a-f]+$'
 KID="$(grep -Eo 'https://[^ ]+/keys/'"$KEY"'/[0-9a-f]+' <<<"$OUT" | tail -1 || true)"
-if [ -e "$WORK/ca-key.pem" ]; then echo "FAIL guide: ca-key.pem still exists after the import block"; fail=$((fail + 1)); fi
+for f in ca-key.pem ca-bag.pem; do
+  if [ -e "$WORK/$f" ]; then echo "FAIL guide: $f still exists after the import block"; fail=$((fail + 1)); fi
+done
 run_block role '"Key Vault Crypto User"|roleDefinitionId|RoleAssignmentExists'
 unset PFX_PASSWORD
 echo "local: $((pass + fail)) blocks, $pass passed, $fail failed"

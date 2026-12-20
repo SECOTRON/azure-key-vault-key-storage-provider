@@ -112,13 +112,15 @@ and extract the private key as PKCS#8 PEM:
 <!-- test: convert -->
 ```bash
 read -rs -p 'Backup password: ' PFX_PASSWORD && export PFX_PASSWORD; echo
-openssl pkcs12 -in ca.p12 -nocerts -nodes -passin env:PFX_PASSWORD -out ca-key.pem 2>/dev/null ||
-  openssl pkcs12 -legacy -in ca.p12 -nocerts -nodes -passin env:PFX_PASSWORD -out ca-key.pem
-chmod 600 ca-key.pem && head -1 ca-key.pem
+umask 077
+openssl pkcs12 -in ca.p12 -nocerts -nodes -passin env:PFX_PASSWORD -out ca-bag.pem 2>/dev/null ||
+  openssl pkcs12 -legacy -in ca.p12 -nocerts -nodes -passin env:PFX_PASSWORD -out ca-bag.pem
+openssl pkey -in ca-bag.pem -out ca-key.pem && rm -f ca-bag.pem
+head -1 ca-key.pem
 ```
 
-The first line reads `-----BEGIN PRIVATE KEY-----`. (`-legacy` is for backups encrypted with
-RC2/3DES by older Windows versions; OpenSSL 3 needs it to read them.)
+The output is `-----BEGIN PRIVATE KEY-----`. (`-legacy` is for backups encrypted with RC2/3DES by
+older Windows versions; OpenSSL 3 needs it to read them.)
 
 ### 3. Import the key into Key Vault
 
@@ -166,17 +168,23 @@ from step 1, and the URI is the one step 3 printed, with its version:
 <!-- test: switch -->
 ```powershell
 $ca = 'SECOTRON Root CA R1'
-$thumb = (Get-ChildItem Cert:\LocalMachine\My | Where-Object Subject -eq "CN=$ca" |
-  Sort-Object NotBefore | Select-Object -Last 1).Thumbprint
+$ksp = 'SECOTRON Azure Key Vault Key Storage Provider'
+$cert = Get-ChildItem Cert:\LocalMachine\My | Where-Object Subject -eq "CN=$ca" |
+  Sort-Object NotBefore | Select-Object -Last 1
+Export-Certificate -Cert $cert -FilePath "$env:TEMP\ca.cer" | Out-Null
 Stop-Service certsvc
-certutil -repairstore -csp "SECOTRON Azure Key Vault Key Storage Provider" My $thumb
-certutil -setreg CA\CSP\Provider "SECOTRON Azure Key Vault Key Storage Provider"
+certutil -delstore My $cert.Thumbprint          # the certificate only; the key stays
+certutil -addstore My "$env:TEMP\ca.cer"
+certutil -repairstore -csp $ksp My $cert.Thumbprint
+certutil -setreg CA\CSP\Provider $ksp
 Start-Service certsvc
 ```
 
-`-repairstore` binds the CA certificate to the same key name in the new provider and checks that
-the key matches the certificate (*"Signature test passed"*). If it does not, the URI in
-`config.json` points at another key: fix that before starting the service.
+`-repairstore` only rebinds a certificate that has no working key yet, hence the remove and re-add
+(without its key binding). It then finds the key in the provider by its public key and checks it
+(*"Signature test passed"*, *"-repairstore command completed successfully"*). If it fails, the URI
+in `config.json` points at another key: fix that, run the last three `certutil` lines again, then
+start the service.
 
 ### 6. Verify
 
@@ -212,11 +220,15 @@ reverse:
 <!-- test: rollback -->
 ```powershell
 $ca = 'SECOTRON Root CA R1'
-$thumb = (Get-ChildItem Cert:\LocalMachine\My | Where-Object Subject -eq "CN=$ca" |
-  Sort-Object NotBefore | Select-Object -Last 1).Thumbprint
+$ksp = 'Microsoft Software Key Storage Provider'
+$cert = Get-ChildItem Cert:\LocalMachine\My | Where-Object Subject -eq "CN=$ca" |
+  Sort-Object NotBefore | Select-Object -Last 1
+Export-Certificate -Cert $cert -FilePath "$env:TEMP\ca.cer" | Out-Null
 Stop-Service certsvc
-certutil -repairstore -csp "Microsoft Software Key Storage Provider" My $thumb
-certutil -setreg CA\CSP\Provider "Microsoft Software Key Storage Provider"
+certutil -delstore My $cert.Thumbprint
+certutil -addstore My "$env:TEMP\ca.cer"
+certutil -repairstore -csp $ksp My $cert.Thumbprint
+certutil -setreg CA\CSP\Provider $ksp
 Start-Service certsvc
 ```
 
