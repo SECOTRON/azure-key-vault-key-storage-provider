@@ -7,6 +7,7 @@
 #                             CA on StdRsa), then start the on-VM soak for SOAK_HOURS
 #        soak.sh collect      stop the soak, fetch the record, evaluate it (job summary)
 #        soak.sh collect-due  CI: collect and destroy every soak whose end time has passed
+#        soak.sh none-running CI: fail if a soak from any branch is still provisioned
 # Env:   SOAK_HOURS (start, default 26), RUN_ID (blob names; CI: the run's id),
 #        PREBUILT_PKG (start: CI-built binaries), STATE_ACCOUNT (CI: per-run state blobs carry
 #        the soak's end time and lifetime as metadata), TF_STATE_PASSPHRASE (CI)
@@ -181,9 +182,26 @@ collect_due() {
   return $overall
 }
 
+# One soak at a time, repository-wide: its VM lives on after the start run, so the workflow's
+# concurrency group cannot cover it. A soak counts until collect-due has destroyed it.
+none_running() {
+  : "${STATE_ACCOUNT:?}"
+  local running
+  scripts/ci/az-relogin.sh
+  running=$(az storage blob list --auth-mode login --account-name "$STATE_ACCOUNT" -c tfstate --prefix ci/ --include m \
+              --query "[?metadata.soak_ends].[name, metadata.soak_ends]" -o tsv) || return 1
+  if [ -n "$running" ]; then
+    echo "::error::a soak is still running or not yet collected; start another one after it has been collected:"
+    printf '  %s\n' "$running"
+    return 1
+  fi
+  echo "no soak running"
+}
+
 case "${1:-}" in
   start) start ;;
+  none-running) none_running ;;
   collect) collect ;;
   collect-due) collect_due ;;
-  *) echo "usage: $0 start|collect|collect-due" >&2; exit 2 ;;
+  *) echo "usage: $0 start|collect|collect-due|none-running" >&2; exit 2 ;;
 esac
