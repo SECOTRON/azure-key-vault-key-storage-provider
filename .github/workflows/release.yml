@@ -273,6 +273,9 @@ jobs:
       attestations: write
     env:
       TAG: ${{ needs.release-please.outputs.tag_name }}
+    defaults:
+      run:
+        shell: bash # -eo pipefail: a failing find in the checksum pipeline must fail the job
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:

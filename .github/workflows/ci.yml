@@ -13,6 +13,12 @@ concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
+# An explicit `shell: bash` runs steps as `bash -eo pipefail`; the implicit default is plain
+# `bash -e`, where `cmd | tee log` exits with tee's status and hides a failing cmd.
+defaults:
+  run:
+    shell: bash
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -36,7 +42,6 @@ jobs:
       - name: Unit tests
         id: test
         run: |
-          set -o pipefail
           mkdir -p target
           cargo test --locked 2>&1 | tee target/test.log
       - name: Summary
