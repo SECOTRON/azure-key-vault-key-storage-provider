@@ -30,10 +30,16 @@ run_soak_ps1() {  # run_soak_ps1 <Action> [extra parameters...]
     --query 'value[].message' -o tsv
 }
 
+# not_started <reason>: an input check failed before anything was set up
+not_started() {
+  echo "::error::$1"
+  printf '## Soak test start\n\n%s: %s\n' "$(result_label failure)" "$1" | summary
+}
+
 start() {
   local hours=${SOAK_HOURS:-26} run=${RUN_ID:-$(date -u +%Y%m%d-%H%M%S)} out ttl
-  [[ "$hours" =~ ^[0-9]+$ ]] && [ "$hours" -ge 1 ] && [ "$hours" -le 48 ] || { echo "::error::SOAK_HOURS must be 1-48"; return 2; }
-  [[ "$run" =~ ^[A-Za-z0-9-]{1,40}$ ]] || { echo "invalid RUN_ID" >&2; return 2; }
+  [[ "$hours" =~ ^[0-9]+$ ]] && [ "$hours" -ge 1 ] && [ "$hours" -le 48 ] || { not_started "SOAK_HOURS must be 1-48 (got '$hours')"; return 2; }
+  [[ "$run" =~ ^[A-Za-z0-9-]{1,40}$ ]] || { not_started "invalid RUN_ID '$run'"; return 2; }
   ttl=$(( hours + 12 ))
   { printf '## Soak test start (`%s`)\n\n| Step | Result |\n| --- | --- |\n' "$run"; } | summary
 
@@ -141,8 +147,12 @@ collect_due() {
   local now blobs name ends run overall=0 any=0
   now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   scripts/ci/az-relogin.sh
-  blobs=$(az storage blob list --auth-mode login --account-name "$STATE_ACCOUNT" -c tfstate --prefix ci/ --include m \
-            --query "[?metadata.soak_ends].[name, metadata.soak_ends]" -o tsv) || return 1
+  if ! blobs=$(az storage blob list --auth-mode login --account-name "$STATE_ACCOUNT" -c tfstate --prefix ci/ --include m \
+                 --query "[?metadata.soak_ends].[name, metadata.soak_ends]" -o tsv); then
+    echo "::error::could not list the soak state blobs in $STATE_ACCOUNT"
+    printf '## Soak runs\n\n%s: could not list the soak state blobs in `%s`\n' "$(result_label failure)" "$STATE_ACCOUNT" | summary
+    return 1
+  fi
   { printf '## Soak runs\n\n| Run | Ends | Action |\n| --- | --- | --- |\n'; } | summary
   while read -r name ends; do
     [ -z "$name" ] && continue

@@ -21,6 +21,7 @@ max_age=${MAX_AGE_HOURS:-4}
 # cleanup can never destroy an environment a running test still uses.
 if [[ ! "$max_age" =~ ^[0-9]+$ ]] || [ "$max_age" -lt 3 ]; then
   echo "::error::MAX_AGE_HOURS must be a whole number >= 3 (got '${max_age}')"
+  printf '## VM cleanup\n\n%s: nothing done, MAX_AGE_HOURS must be a whole number >= 3 (got `%s`)\n' "$(result_label failure)" "$max_age" | summary
   exit 2
 fi
 hours_ago() { date -u -d "-$1 hours" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -v-"$1"H +%Y-%m-%dT%H:%M:%SZ; }
