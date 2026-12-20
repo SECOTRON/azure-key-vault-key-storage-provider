@@ -61,6 +61,7 @@ jobs:
               printf '\n%s\n' "$(grep -E '^test result:' target/test.log | head -3 | sed 's/^/    /')"
             fi
           } | summary
+          failed_details "$TEST" 'cargo test output' target/test.log
 
   rust-windows:
     name: Rust (Windows)
