@@ -126,3 +126,9 @@ matrix (3 VMs at a time) and the
 enterprise test share one concurrency group (`azure-vm-quota`) so they queue rather than fail
 at Provision; a running soak test (1 VM) fits next to either. If you raise `max-parallel` or add
 images in parallel, request a higher Total Regional vCPU quota first.
+
+The matrix and the enterprise test ask for **Spot** VMs (`SPOT=true`, about 80 % cheaper) and
+fall back to regular VMs when Azure refuses them. Spot VMs count against a separate quota,
+**Total Regional Spot vCPUs** (3 by default here: one test VM). Request 12 or more in the
+region (Azure portal → Quotas → Compute) so a whole matrix batch runs on Spot. The soak test
+never uses Spot: an eviction would end it. An evicted VM fails its run; run it again.

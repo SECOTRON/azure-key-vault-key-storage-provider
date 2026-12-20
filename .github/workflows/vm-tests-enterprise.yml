@@ -81,6 +81,8 @@ jobs:
       id-token: write
     env:
       ARM_USE_OIDC: "true"
+      # Spot VMs (~80 % cheaper), regular VMs when Azure refuses them; an evicted VM fails the run.
+      SPOT: "true"
       ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
       ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
       ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}

@@ -116,6 +116,10 @@ resource "azurerm_windows_virtual_machine" "dc" {
   size                = var.dc_vm_size
   admin_username      = "akvadmin"
   admin_password      = random_password.dc_admin[0].result
+  # Spot like the test VM (main.tf).
+  priority        = var.spot ? "Spot" : "Regular"
+  eviction_policy = var.spot ? "Delete" : null
+  max_bid_price   = var.spot ? -1 : null
   # Never patched or rebooted during a run; see the test VM in main.tf.
   patch_mode                                             = can(regex("azure-edition", var.dc_image_sku)) ? "AutomaticByPlatform" : "Manual"
   bypass_platform_safety_checks_on_user_schedule_enabled = can(regex("azure-edition", var.dc_image_sku))

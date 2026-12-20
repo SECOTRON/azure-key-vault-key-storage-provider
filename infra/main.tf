@@ -307,6 +307,11 @@ resource "azurerm_windows_virtual_machine" "test" {
   size                = var.vm_size
   admin_username      = "akvadmin"
   admin_password      = random_password.vm_admin.result
+  # Spot: ~80 % cheaper; Azure may refuse (capacity, Spot vCPU quota) or evict the VM. CI asks
+  # for Spot on short runs only and falls back to a regular VM (scripts/ci/tofu-ci.sh).
+  priority        = var.spot ? "Spot" : "Regular"
+  eviction_policy = var.spot ? "Delete" : null
+  max_bid_price   = var.spot ? -1 : null
   # Throwaway test VMs are never patched: an update reboot in the middle of a run breaks it
   # (it cut the 26 h soak of December 2026 at 15.5 h). Azure Edition images need platform
   # orchestrated patching; with the safety-check bypass and no maintenance schedule attached,

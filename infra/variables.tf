@@ -77,3 +77,9 @@ variable "operator_principal_type" {
     error_message = "operator_principal_type must be User, ServicePrincipal or Group."
   }
 }
+
+variable "spot" {
+  description = "Spot VMs (pay at most the regular price, may be refused or evicted); for short CI runs, never the soak"
+  type        = bool
+  default     = false
+}
