@@ -7,6 +7,8 @@
 #        STATE_RESOURCE_GROUP (optional)
 #        ENABLE_DOMAIN_CONTROLLER=true   add the domain controller (vm-tests-enterprise.yml)
 #        TTL_HOURS=n                     soak: lifetime for vm-cleanup, no daily auto-shutdown
+#        SPOT=true                       apply: Spot VMs; when Azure refuses them (capacity,
+#                                        Spot vCPU quota), apply again with regular VMs
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 : "${RUN_ID:?}" "${CI_RESOURCE_GROUP:?}" "${STATE_ACCOUNT:?}" "${KEYS_VAULT:?}" "${KEYS_RESOURCE_GROUP:?}"
@@ -34,5 +36,18 @@ if [ "${ENABLE_DOMAIN_CONTROLLER:-false}" = true ]; then vars+=(-var "enable_dom
 if [ -n "${TTL_HOURS:-}" ]; then
   [[ "$TTL_HOURS" =~ ^[0-9]{1,2}$ ]] || { echo "invalid TTL_HOURS" >&2; exit 2; }
   vars+=(-var "ttl_hours=${TTL_HOURS}" -var "auto_shutdown=false")
+fi
+if [ "$1" = apply ] && [ "${SPOT:-false}" = true ]; then
+  log=$(mktemp)
+  if tofu -chdir=infra apply -input=false -auto-approve "${vars[@]}" -var spot=true 2>&1 | tee "$log"; [ "${PIPESTATUS[0]}" -eq 0 ]; then
+    rm -f "$log"; echo "::notice::Spot VMs"; exit 0
+  fi
+  # Only a Spot refusal falls back; any other failure stays a failure.
+  if ! grep -Eqi 'lowpriority|spot|SkuNotAvailable|AllocationFailed|OverconstrainedAllocationRequest|OperationNotAllowed.*quota' "$log"; then
+    rm -f "$log"; exit 1
+  fi
+  rm -f "$log"
+  echo "::warning::Azure refused Spot VMs (capacity or Spot vCPU quota); applying again with regular VMs"
+  # A refused Spot VM was never created; the regular one replaces it (priority forces a new VM).
 fi
 tofu -chdir=infra "$1" -input=false -auto-approve "${vars[@]}"
