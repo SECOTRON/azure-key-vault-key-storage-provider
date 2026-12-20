@@ -168,7 +168,25 @@ RequestType = PKCS10
   $id = $Matches[1]
   $r = Invoke-Native 'certutil' @('-config', $CaConfig, '-resubmit', $id); Assert ($r.Code -eq 0) "certutil -resubmit: $($r.Output)"
   $r = Invoke-Native 'certreq' @('-retrieve', '-f', '-config', $CaConfig, $id, $cer); Assert ($r.Code -eq 0) "certreq -retrieve: $($r.Output)"
-  , [IO.File]::ReadAllBytes($cer)
+  , (Get-CertDer $cer)
+}
+
+# certreq writes Base64; X509Certificate2 reads either form and gives the DER.
+function Get-CertDer([string]$Path) { , (New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 -ArgumentList $Path).RawData }
+
+# The key provider the CA certificate in LocalMachine\My is bound to.
+function Get-CertProvider {
+  $c = Get-ChildItem Cert:\LocalMachine\My | Where-Object Subject -eq "CN=$CaName" | Sort-Object NotBefore | Select-Object -Last 1
+  $o = (Invoke-Native 'certutil' @('-store', 'My', $c.Thumbprint)).Output
+  if ($o -match 'Provider = (.+)') { $Matches[1].Trim() } else { '' }
+}
+
+# A guide switch block worked: repairstore succeeded and the certificate is bound to $Expected.
+function Assert-Switched($Result, [string]$Expected) {
+  Assert ($Result.Output -match '-repairstore command completed successfully') 'certutil -repairstore did not complete successfully'
+  Start-Ca
+  Assert ((Get-CaProvider) -eq $Expected) "CA\CSP\Provider is '$(Get-CaProvider)', expected '$Expected'"
+  Assert ((Get-CertProvider) -eq $Expected) "the CA certificate is bound to '$(Get-CertProvider)', expected '$Expected'"
 }
 
 function Get-CaProvider { ((Invoke-Native 'certutil' @('-getreg', 'CA\CSP\Provider')).Output | Select-String 'Provider REG_SZ = (.*)').Matches.Groups[1].Value.Trim() }
@@ -194,7 +212,10 @@ if ($Phase -eq 'prepare') {
       [System.Security.Cryptography.CngKey]::Open($CaName, (New-Object System.Security.Cryptography.CngProvider -ArgumentList $MsKsp),
         [System.Security.Cryptography.CngKeyOpenOptions]::MachineKey).Delete()
     }
-    Get-ChildItem Cert:\LocalMachine\My | Where-Object Subject -eq "CN=$CaName" | Remove-Item
+    $store = New-Object System.Security.Cryptography.X509Certificates.X509Store 'My', 'LocalMachine'
+    $store.Open('ReadWrite')
+    try { foreach ($c in @($store.Certificates | Where-Object Subject -eq "CN=$CaName")) { $store.Remove($c) } } finally { $store.Close() }
+    Assert (-not (Get-ChildItem Cert:\LocalMachine\My | Where-Object Subject -eq "CN=$CaName")) "old CN=$CaName certificates are still in LocalMachine\My"
     Remove-Item $Backup, $Work -Recurse -Force -ErrorAction SilentlyContinue
     New-Item -ItemType Directory -Force $Work | Out-Null
     if (-not (Test-Path "$dir\secotron-akv-ksp.exe")) {
@@ -231,6 +252,8 @@ if ($Phase -eq 'prepare') {
     $r = Invoke-Guide 'find-key'
     Assert ($r.Output -match [regex]::Escape("Provider = $MsKsp")) 'the output does not name the Microsoft Software KSP'
     Assert ($r.Output -match [regex]::Escape("Key Container = $CaName")) "the key container is not '$CaName'"
+    Assert (@([regex]::Matches($r.Output, 'Subject:')).Count -eq 1) 'more than one CA certificate in LocalMachine\My'
+
   }
 
   Step 'Guide step 1: back up the CA (Backup-CARoleService, registry export)' {
@@ -256,7 +279,7 @@ if ($Phase -eq 'prepare') {
     $ca = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 -ArgumentList "$Work\ca.cer"
     $mod = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPublicKey($ca).ExportParameters($false).Modulus
     Assert ([Convert]::ToBase64String($mod) -eq [Convert]::ToBase64String((ConvertFrom-B64Url $script:jwk.n))) 'Key Vault key differs from the CA certificate key'
-    Assert (Test-SignedBy ([IO.File]::ReadAllBytes("$Work\before.cer")) $script:jwk) 'the certificate issued before does not verify with the Key Vault key'
+    Assert (Test-SignedBy (Get-CertDer "$Work\before.cer") $script:jwk) 'the certificate issued before does not verify with the Key Vault key'
     Assert ($script:jwk.kty -in 'RSA', 'RSA-HSM') "key type $($script:jwk.kty)"
   }
 
@@ -271,10 +294,7 @@ if ($Phase -eq 'prepare') {
   }
 
   Step 'Guide step 5: switch the CA to the provider (repairstore, CSP\Provider)' {
-    $r = Invoke-Guide 'switch'
-    Assert ($r.Output -match 'Signature test passed') 'certutil -repairstore did not pass its signature test'
-    Start-Ca
-    Assert ((Get-CaProvider) -eq $Provider) "CA provider is '$(Get-CaProvider)'"
+    Assert-Switched (Invoke-Guide 'switch') $Provider
   }
 
   Step 'Guide step 6: verify, and the new CRL and a new certificate verify with the Key Vault key' {
@@ -288,17 +308,13 @@ if ($Phase -eq 'prepare') {
   }
 
   Step 'Guide rollback: back to the local key, the CA still signs' {
-    [void](Invoke-Guide 'rollback')
-    Start-Ca
-    Assert ((Get-CaProvider) -eq $MsKsp) "CA provider is '$(Get-CaProvider)' after the rollback"
+    Assert-Switched (Invoke-Guide 'rollback') $MsKsp
     Assert (Test-SignedBy (New-Crl) $script:jwk) 'CRL after the rollback does not verify (same key material)'
+    Assert (Test-SignedBy (Request-Certificate 'rollback') $script:jwk) 'certificate after the rollback does not verify'
   }
 
   Step 'Guide step 5 again: switch forward after the rollback' {
-    $r = Invoke-Guide 'switch'
-    Assert ($r.Output -match 'Signature test passed') 'certutil -repairstore did not pass its signature test'
-    Start-Ca
-    Assert ((Get-CaProvider) -eq $Provider) "CA provider is '$(Get-CaProvider)'"
+    Assert-Switched (Invoke-Guide 'switch') $Provider
   }
 
   Step 'Guide step 7: delete the local key; the CA signs through Key Vault only' {
