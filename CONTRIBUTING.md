@@ -102,7 +102,9 @@ SOAK_HOURS=1 scripts/ci/soak.sh start && sleep 3700 && scripts/ci/soak.sh collec
 ## Releases
 
 [release-please](https://github.com/googleapis/release-please) keeps a release PR open from the
-commits on `main`. Merging it creates a draft release; the Release workflow builds the MSI, zip,
+commits on `main`. Only product changes (`feat`, `fix`, `perf`, `refactor`, `revert`, `chore`)
+open one; `docs`, `ci`, `test` and `build` commits, and changes under `infra/`, `.github/`,
+`scripts/ci/`, `scripts/repo/` and `docs/diagrams/`, never cut a release. Merging it creates a draft release; the Release workflow builds the MSI, zip,
 SBOM, checksums, winget manifests and provenance attestations, then publishes. Releases are
 immutable. Nobody may move or delete `v*` tags (ruleset *release tags*), and the release
 build stops unless the tag points at the commit release-please released. The build job is
