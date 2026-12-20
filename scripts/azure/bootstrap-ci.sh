@@ -22,6 +22,8 @@
 #   tfstate container   Storage Blob Data Contributor (container scope only)
 #   keys vault      (infra/shared) Reader + Key Vault Reader + Role Based Access Control
 #                   Administrator limited to Key Vault Crypto User for service principals
+#   cost groups     Cost Management Reader on rg-akvksp-ci, -state, -keys and the signing group
+#                   (SIGNING_RG), for the "CI costs" workflow (scripts/ci/ci-costs.py)
 # Guard rails on rg-akvksp-ci: Azure Policy denies user-assigned identities and federated
 #   credentials and limits VM sizes; a monthly budget alert covers all three groups.
 #
@@ -37,6 +39,7 @@ LOC="${LOC:-westeurope}"
 RG="${RG:-rg-akvksp-ci}"
 STATE_RG="${STATE_RG:-rg-akvksp-ci-state}"
 KEYS_RG="${KEYS_RG:-rg-akvksp-ci-keys}"
+SIGNING_RG="${SIGNING_RG:-rg-secotron-codesigning}"
 APP_NAME="${APP_NAME:-secotron-akv-ksp-ci}"
 ENVIRONMENTS=(azure-vm-tests azure-vm-tests-pr)
 ALLOWED_VM_SIZES="${ALLOWED_VM_SIZES:-Standard_D2s_v7 Standard_D2s_v6 Standard_D2s_v5 Standard_D2as_v5 Standard_B2ms}"
@@ -213,6 +216,16 @@ for _ in $(seq 1 12); do [ -n "$CUSTOM_ROLE_ID" ] && break; sleep 10
 ensure "$ROLE_NAME" "$RG_ID"
 ensure "Role Based Access Control Administrator" "$RG_ID" "$RG_CONDITION"
 ensure "Storage Blob Data Contributor" "$CONTAINER_ID"
+# Read-only cost data, one resource group at a time (the "CI costs" workflow queries each).
+COST_SCOPES=()
+for g in "$RG" "$STATE_RG" "$KEYS_RG" "$SIGNING_RG"; do
+  if gid=$(az group show -n "$g" --query id -o tsv 2>/dev/null); then
+    COST_SCOPES+=("$gid")
+    ensure "Cost Management Reader" "$gid"
+  else
+    printf '  ! resource group %s not found: no Cost Management Reader there\n' "$g" >&2
+  fi
+done
 remove "Contributor" "$RG_ID"
 for legacy in $(az storage account list -g "$RG" --query "[?tags.purpose=='akv-ksp-ci-state'].id" -o tsv); do
   remove "Storage Blob Data Contributor" "$legacy"
@@ -222,9 +235,11 @@ done
 # Verify: nothing at subscription level, no broad built-in roles anywhere.
 say "verifying the CI identity's access"
 all=$(az role assignment list --assignee "$SP_ID" --all --query "[].[roleDefinitionName, scope]" -o tsv)
-bad=$(awk -F'\t' -v rg="$RG_ID" -v c="$CONTAINER_ID" -v kv="$KEYS_VAULT_ID" '
+bad=$(awk -F'\t' -v rg="$RG_ID" -v c="$CONTAINER_ID" -v kv="$KEYS_VAULT_ID" -v cost="${COST_SCOPES[*]}" '
+  BEGIN { n = split(cost, cs, " "); for (i = 1; i <= n; i++) costok[cs[i]] = 1 }
   $1 ~ /^(Owner|Contributor|User Access Administrator)$/ { print; next }
   index($2, rg "/") == 1 || $2 == rg || $2 == c || $2 == kv || index($2, kv "/keys/") == 1 { next }
+  $1 == "Cost Management Reader" && ($2 in costok) { next }
   { print }' <<<"$all")
 [ -z "$bad" ] || die "unexpected role assignments for the CI identity:
 $bad"
