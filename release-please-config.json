@@ -13,7 +13,7 @@
     { "type": "fix", "section": "Bug Fixes" },
     { "type": "perf", "section": "Performance" },
     { "type": "revert", "section": "Reverts" },
-    { "type": "docs", "section": "Documentation" },
+    { "type": "docs", "section": "Documentation", "hidden": true },
     { "type": "refactor", "section": "Refactoring" },
     { "type": "chore", "section": "Miscellaneous" },
     { "type": "ci", "section": "Continuous Integration", "hidden": true },
