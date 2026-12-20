@@ -18,7 +18,7 @@ Every scenario below runs on real Azure VMs in our CI ([how it is tested](TECHNI
 | Vaults | Key Vault **Standard** (software keys) and **Premium** (HSM keys) |
 | Keys | RSA 2048 and 4096 (HSM RSA 4096 through the README quick start), ECDSA P-256 (software and HSM) |
 | Identity | System-assigned managed identity of an Azure VM. Service principal (certificate and LSA secret), with a manual script on an Azure VM |
-| AD CS | Standalone root CA, standalone subordinate CA (signed by a test root on the same VM), CA certificate renewal with the same key and with a new key (software keys) |
+| AD CS | Standalone root CA, standalone subordinate CA (signed by a test root on the same VM), CA certificate renewal with the same key and with a new key (software keys), in-place migration of an existing software-key CA with rollback ([guide](MIGRATION.md)) |
 | OS | Windows Server 2019, 2022 and 2025 Datacenter (Azure images), Desktop Experience and Server Core: all six pass the full VM suite (matrix run 50230553657, 2026-12-18) |
 
 ## 🙋 What we would like you to test
@@ -37,6 +37,8 @@ Every scenario below runs on real Azure VMs in our CI ([how it is tested](TECHNI
 | **AD FS token signing** ([how](TECHNICAL.md#ad-fs-token-signing)) | 🆕 experimental phase of the Enterprise CA test | A real farm (Windows Server 2016 is out of scope; 2019 / 2022 / 2025), several nodes, WAP in front; sign-in volume and latency; does AD FS accept the CNG key on your version? |
 | **DNSSEC key signing key** ([how](TECHNICAL.md#dnssec-key-signing-key)) | 🆕 experimental phase of the Enterprise CA test | KSK on Key Vault for a signed zone; file-backed or AD-integrated; the key name the DNS server asks for (event 206) |
 | **HSM-backed key, CA renewal with a new key** | new-key renewal is tested with software keys only | Renewal with a new `RSA-HSM` / `EC-HSM` key in a Premium vault or Managed HSM |
+| **Migrating an HSM-held CA key** (vendor BYOK into Key Vault, then the [in-place conversion](MIGRATION.md#-in-place-conversion)) | never run | Which HSM and BYOK tool, whether `certutil -repairstore` and the CA accept the imported key |
+| **New root with cross-certification** ([guide](MIGRATION.md#-new-root-with-cross-certification)) | documented, not run in CI | The cross-certificate request on our provider (`UseExistingKeySet`), chain building on clients that trust only the old root, AD publication |
 | **Other key sizes and curves** (RSA 3072, ECDSA P-384 / P-521) | unit-tested only | CA install and issuance on such a key |
 | **Very high signing volumes, throttling** | retry logic unit-tested | Peak signatures per second, HTTP 429 (event 201) behaviour, impact on AD CS queues, RSA-4096 HSM keys under load |
 

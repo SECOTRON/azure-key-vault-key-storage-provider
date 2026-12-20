@@ -11,6 +11,8 @@
 #        RUN_ID=...              name of this run (default: UTC timestamp)
 #        SUITE=docs              run the README / TROUBLESHOOTING commands instead
 #        SUITE=sp                service principal auth test (set by scripts/azure/sp-test.sh)
+#        SUITE=migration         docs/MIGRATION.md in-place conversion, with PHASE=prepare|convert
+#                                (set by scripts/azure/migration-test.sh with MIGRATION_BLOB, KEY_URI)
 #                                (set by scripts/azure/docs-test.sh with VAULT_NAME, KEY_VERSION)
 #        PREBUILT_PKG=dir|zip    use these binaries instead of building: secotron_akv_ksp.dll,
 #                                secotron-akv-ksp.exe and optionally secotron-akv-ksp-*.msi
@@ -52,7 +54,7 @@ fi
 
 echo "==> packaging"
 cp scripts/windows/integration.ps1 scripts/windows/docs-test.ps1 scripts/windows/sp-test.ps1 scripts/windows/msi.ps1 \
-   README.md TROUBLESHOOTING.md "$PKG/"
+   scripts/windows/migration-test.ps1 README.md TROUBLESHOOTING.md docs/MIGRATION.md "$PKG/"
 # Extra files for a suite (sp-test.sh: test credential files). Space-separated paths.
 for f in ${EXTRA_FILES:-}; do cp "$f" "$PKG/"; done
 tofu -chdir=infra output -json test_keys 2>/dev/null > "$PKG/keys.json"
@@ -107,6 +109,7 @@ OUT="$(az vm run-command invoke -g "$RG" -n "$VM" --command-id RunPowerShellScri
                "SkipCa=${SKIP_CA:-0}" "ResetCa=${RESET_CA:-0}" "SubCa=${SUB_CA:-0}" "Suite=${SUITE:-integration}" \
                "VaultName=${VAULT_NAME:-}" "KeyVersion=${KEY_VERSION:-}" \
                "TenantId=${SP_TENANT_ID:-}" "ClientId=${SP_CLIENT_ID:-}" \
+               "Phase=${PHASE:-}" "KeyUri=${KEY_URI:-}" "MigrationBlob=${MIGRATION_BLOB:-}" \
   --query 'value[].message' -o tsv)"
 sleep 4; kill "$TAIL_PID" 2>/dev/null || true; TAIL_PID=""   # let the tail drain the last lines
 echo "$OUT"

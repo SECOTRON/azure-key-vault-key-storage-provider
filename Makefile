@@ -1,4 +1,4 @@
-.PHONY: docs-test test lint check deny build-windows infra-fmt vm-plan vm-up vm-test vm-down shared-init shared-plan shared-apply
+.PHONY: docs-test migration-test test lint check deny build-windows infra-fmt vm-plan vm-up vm-test vm-down shared-init shared-plan shared-apply
 
 # OpenTofu's azurerm provider needs the subscription; take it from `az login`.
 export ARM_SUBSCRIPTION_ID ?= $(shell az account show --query id -o tsv 2>/dev/null)
@@ -38,6 +38,9 @@ vm-test:
 
 docs-test:
 	./scripts/azure/docs-test.sh
+
+migration-test:
+	./scripts/azure/migration-test.sh
 
 vm-down:
 	$(TOFU) destroy

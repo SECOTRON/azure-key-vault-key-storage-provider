@@ -13,11 +13,14 @@ param(
   [string]$SkipCa = '0',
   [string]$ResetCa = '0',
   [string]$SubCa = '0',
-  [string]$Suite = 'integration',   # or 'docs' (README / TROUBLESHOOTING commands, docs-test.ps1)
+  [string]$Suite = 'integration',   # or 'docs' (README / TROUBLESHOOTING commands, docs-test.ps1), 'sp', 'migration'
   [string]$VaultName = '',
   [string]$KeyVersion = '',
   [string]$TenantId = '',
-  [string]$ClientId = ''
+  [string]$ClientId = '',
+  [string]$Phase = '',          # migration suite: prepare | convert
+  [string]$KeyUri = '',         # migration suite, convert: the imported key
+  [string]$MigrationBlob = ''   # migration suite, prepare: blob name for the CA backup
 )
 
 $ErrorActionPreference = 'Stop'
@@ -65,6 +68,12 @@ Say 'VM: package extracted, starting tests'
 $log = "$work\logs\run.log"
 if ($Suite -eq 'sp') {
   $testArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "$work\pkg\sp-test.ps1", '-Root', "$work\pkg", '-TenantId', $TenantId, '-ClientId', $ClientId)
+} elseif ($Suite -eq 'migration') {
+  $env:AKVKSP_BLOB_BASE = $base   # the CA backup goes back to the workstation through this container
+  $testArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "$work\pkg\migration-test.ps1", '-Root', "$work\pkg", '-Phase', $Phase)
+  # Windows PowerShell drops empty arguments to native commands: pass only the ones set.
+  if ($KeyUri) { $testArgs += @('-KeyUri', $KeyUri) }
+  if ($MigrationBlob) { $testArgs += @('-MigrationBlob', $MigrationBlob) }
 } elseif ($Suite -eq 'docs') {
   $testArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "$work\pkg\docs-test.ps1", '-Root', "$work\pkg", '-VaultName', $VaultName, '-KeyVersion', $KeyVersion)
 } else {

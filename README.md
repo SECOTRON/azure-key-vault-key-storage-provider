@@ -44,6 +44,7 @@ key **never leaves Key Vault** (Standard or Premium HSM; Managed HSM [testers wa
 | Standalone root CA (install, issue, CRL, restart) | ✅ tested on every build ² |
 | CA certificate renewal with the same key, or with a [new Key Vault key](docs/TECHNICAL.md#-renewing-the-ca-certificate) | ✅ tested on every build ² (new key: software keys; new HSM key: [🧪 testers wanted](docs/TESTERS-WANTED.md)) |
 | Standalone subordinate CA | ✅ tested on every build ² |
+| Moving an existing CA (exportable software key) to Key Vault **in place**: [migration guide](docs/MIGRATION.md) | ✅ tested on every build ² (HSM import via BYOK, new root with cross-certification: [🧪 testers wanted](docs/TESTERS-WANTED.md)) |
 | RSA 2048 / 4096 — PKCS#1 v1.5, SHA-256/384/512 | ✅ tested |
 | RSA 3072, ECDSA P-384 / P-521 | [🧪 testers wanted](docs/TESTERS-WANTED.md) |
 | ECDSA P-256 | ✅ tested (software and HSM) |
@@ -62,7 +63,7 @@ key **never leaves Key Vault** (Standard or Premium HSM; Managed HSM [testers wa
 | **AD FS token signing**, **DNSSEC key signing key** ([how](docs/TECHNICAL.md#-other-signers-online-responder-ad-fs-dnssec)) | [🧪 testers wanted](docs/TESTERS-WANTED.md) (new: experimental lab test) |
 | Clustered / failover AD CS, very high signing volumes | [🧪 testers wanted](docs/TESTERS-WANTED.md) |
 | Windows Server 2016 | ❌ not supported |
-| Creating, importing or exporting private keys | ❌ by design: create keys in Key Vault (a create request for a configured name [adopts that key](docs/TECHNICAL.md#new-key)) |
+| Creating, importing or exporting private keys | ❌ by design: create (or [import](docs/MIGRATION.md)) keys in Key Vault itself (a create request for a configured name [adopts that key](docs/TECHNICAL.md#new-key)) |
 | Decryption / key archival (KRA) | ❌ sign-only provider |
 
 ² Every build is tested on real Azure VMs with the full AD CS suite, see [the test setup](docs/TECHNICAL.md#-how-it-is-tested).
@@ -155,6 +156,7 @@ Done. Every certificate and CRL the CA signs is now signed inside Key Vault.
 | Document | For |
 | --- | --- |
 | [docs/TECHNICAL.md](docs/TECHNICAL.md) | Requirements, full configuration reference with examples, authentication, private endpoints and proxies, Key Vault limits and retry behaviour, events, security model, cost comparison |
+| [docs/MIGRATION.md](docs/MIGRATION.md) | Moving an existing CA to Key Vault in place, rollback, or a new root with cross-certification |
 | [docs/COMPLIANCE.md](docs/COMPLIANCE.md) | Standard vs Premium vs Managed HSM, and mapping to ISO 27001, NIS2, CIS, CSA CCM, CA/B Forum, PCI DSS, NIST |
 | [TROUBLESHOOTING.md](TROUBLESHOOTING.md) | Symptoms, event IDs, debug tracing, support bundle |
 | [docs/TESTERS-WANTED.md](docs/TESTERS-WANTED.md) | Implemented but not yet validated: what we would like you to test, and how to report |

@@ -7,6 +7,7 @@
 # Env: CA_KEYS     space-separated keys to build the test CA on (default: StdRsa PremRsa StdEc PremEc)
 #      SUB_CA_KEY  the run on this key also tests a subordinate CA (default: StdRsa; "none" to skip)
 #      IMAGE       label for the summary (e.g. 2022-datacenter-azure-edition)
+#      DOCS_TEST / MIGRATION_TEST  0 skips the README/TROUBLESHOOTING or docs/MIGRATION.md stage
 set -uo pipefail
 cd "$(dirname "$0")/../.." || exit 1
 # shellcheck source=scripts/ci/summary.sh
@@ -52,6 +53,19 @@ if [ "${DOCS_TEST:-1}" = 1 ]; then
   if [ $rc -eq 0 ]; then res=success; else res=failure; overall=1; fi
   printf '| docs (README + TROUBLESHOOTING) | %s | %s | %ss |\n' "$(result_label $res)" "${steps:-no result}" "$secs" | summary
   keys="$keys docs"
+fi
+
+# docs/MIGRATION.md: an existing software-key CA converted in place to a Key Vault key.
+if [ "${MIGRATION_TEST:-1}" = 1 ]; then
+  start=$(date +%s)
+  scripts/ci/az-relogin.sh
+  KEEP_VM=1 ./scripts/azure/migration-test.sh > target/vm-migration.out 2>&1
+  rc=$?
+  secs=$(( $(date +%s) - start ))
+  steps=$(grep -E '^[0-9]+ steps, [0-9]+ passed, [0-9]+ failed' target/vm-migration.out | tail -1)
+  if [ $rc -eq 0 ]; then res=success; else res=failure; overall=1; fi
+  printf '| migration (docs/MIGRATION.md, in place) | %s | %s | %ss |\n' "$(result_label $res)" "${steps:-no result}" "$secs" | summary
+  keys="$keys migration"
 fi
 
 for k in $keys; do
