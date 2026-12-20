@@ -101,7 +101,9 @@ jobs:
       fail-fast: false
       max-parallel: 3
       matrix:
-        image: ${{ fromJSON(github.event.inputs.images || '["2019-datacenter-gensecond","2019-datacenter-core-g2","2022-datacenter-azure-edition","2022-datacenter-azure-edition-core","2025-datacenter-azure-edition","2025-datacenter-azure-edition-core"]') }}
+        # PR label runs: the oldest and newest Windows Server, Desktop and Core (2 VMs, about a third
+        # of the cost and one batch). Scheduled and manual runs: all six.
+        image: ${{ fromJSON(github.event.inputs.images || (github.event_name == 'pull_request' && '["2019-datacenter-gensecond","2025-datacenter-azure-edition-core"]' || '["2019-datacenter-gensecond","2019-datacenter-core-g2","2022-datacenter-azure-edition","2022-datacenter-azure-edition-core","2025-datacenter-azure-edition","2025-datacenter-azure-edition-core"]')) }}
     env:
       ARM_USE_OIDC: "true"
       ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
