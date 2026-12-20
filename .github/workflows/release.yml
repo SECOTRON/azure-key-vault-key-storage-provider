@@ -105,6 +105,7 @@ jobs:
           ref: ${{ needs.release-please.outputs.ref }}
           persist-credentials: false
       - name: The tag points at the release commit
+        id: tag
         if: env.CREATED == 'true'
         shell: bash
         run: |
@@ -115,11 +116,17 @@ jobs:
           fi
           [ "$(git rev-parse HEAD)" = "$actual" ] || { echo "::error::checkout is not the tag commit"; exit 1; }
       - name: Toolchain (rust-toolchain.toml)
+        id: toolchain
         run: rustup toolchain install
       # No build cache: a release is built from scratch, nothing restored from other runs.
       - name: Build (MSVC, release)
-        run: cargo build --release --locked
+        id: build
+        shell: bash
+        run: |
+          mkdir -p target
+          cargo build --release --locked 2>&1 | tee target/build.log
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
         with:
           name: unsigned-bin
           path: |
@@ -127,6 +134,29 @@ jobs:
             target/release/secotron-akv-ksp.exe
           retention-days: 1
           if-no-files-found: error
+      - name: Summary
+        if: always()
+        shell: bash
+        env:
+          REF: ${{ needs.release-please.outputs.ref }}
+          TAG_CHECK: ${{ steps.tag.outcome }}
+          TOOLCHAIN: ${{ steps.toolchain.outcome }}
+          BUILD: ${{ steps.build.outcome }}
+          UPLOAD: ${{ steps.upload.outcome }}
+        run: |
+          . scripts/ci/summary.sh
+          # shellcheck disable=SC2016 # backticks are Markdown code spans
+          {
+            printf '## Build `%s` (Windows, MSVC)\n\n| Check | Result |\n| --- | --- |\n' "${TAG:-$REF}"
+            check_row 'tag points at the release commit' "$TAG_CHECK"
+            check_row 'toolchain (rust-toolchain.toml)' "$TOOLCHAIN"
+            check_row '`cargo build --release --locked`, no cache' "$BUILD"
+            check_row 'unsigned binaries uploaded for signing' "$UPLOAD"
+            for f in target/release/secotron_akv_ksp.dll target/release/secotron-akv-ksp.exe; do
+              if [ -f "$f" ]; then printf '\n`%s`: %s KB, SHA-256 `%s`\n' "${f##*/}" "$(( $(wc -c < "$f") / 1024 ))" "$(sha256sum "$f" | cut -c1-16)"; fi
+            done
+          } | summary
+          failed_details "$BUILD" 'cargo build output' target/build.log
 
   sign-bin:
     name: Sign binaries
@@ -162,6 +192,7 @@ jobs:
           name: signed-bin
           path: signed
       - name: Signed binaries
+        id: signed
         shell: pwsh
         run: |
           foreach ($f in Get-ChildItem signed -File) {
@@ -170,6 +201,7 @@ jobs:
             "$($f.Name): $($sig.SignerCertificate.Subject)"
           }
       - name: MSI
+        id: msi
         shell: pwsh
         run: |
           dotnet tool install --global wix --version $env:WIX_VERSION
@@ -179,6 +211,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'wix build failed' }
           Remove-Item msi/*.wixpdb -ErrorAction SilentlyContinue  # debug symbols, not a release asset
       - name: Zip
+        id: zip
         shell: pwsh
         run: |
           $stage = "dist/secotron-akv-ksp-$env:VERSION-x64"
@@ -187,6 +220,7 @@ jobs:
           Compress-Archive -Path "$stage/*" -DestinationPath "$stage.zip"
           Remove-Item -Recurse $stage
       - name: SBOM
+        id: sbom
         uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           path: .
@@ -195,17 +229,45 @@ jobs:
           upload-artifact: false
           upload-release-assets: false
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload-msi
         with:
           name: unsigned-msi
           path: msi
           retention-days: 1
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload-dist
         with:
           name: dist-partial
           path: dist
           retention-days: 1
           if-no-files-found: error
+      - name: Summary
+        if: always()
+        shell: bash
+        env:
+          SIGNED: ${{ steps.signed.outcome }}
+          MSI: ${{ steps.msi.outcome }}
+          ZIP: ${{ steps.zip.outcome }}
+          SBOM: ${{ steps.sbom.outcome }}
+          UPLOAD_MSI: ${{ steps.upload-msi.outcome }}
+          UPLOAD_DIST: ${{ steps.upload-dist.outcome }}
+        run: |
+          . scripts/ci/summary.sh
+          # shellcheck disable=SC2016 # backticks are Markdown code spans
+          {
+            printf '## Package %s (Windows)\n\n| Check | Result |\n| --- | --- |\n' "$VERSION"
+            check_row 'signed binaries: Authenticode signature valid' "$SIGNED"
+            check_row "MSI (WiX $WIX_VERSION)" "$MSI"
+            check_row 'zip' "$ZIP"
+            check_row 'SBOM (SPDX)' "$SBOM"
+            check_row 'unsigned MSI uploaded for signing' "$UPLOAD_MSI"
+            check_row 'zip and SBOM uploaded' "$UPLOAD_DIST"
+            printf '\n| File | Size |\n| --- | --- |\n'
+            for f in msi/* dist/*; do
+              if [ -f "$f" ]; then printf '| `%s` | %s KB |\n' "${f##*/}" "$(( $(wc -c < "$f") / 1024 ))"; fi
+            done
+          } | summary
 
   sign-msi:
     name: Sign MSI
@@ -245,6 +307,7 @@ jobs:
           name: signed-msi
           path: dist
       - name: winget manifests
+        id: manifests
         shell: pwsh
         run: |
           $msi = "dist/secotron-akv-ksp-$env:VERSION-x64.msi"
@@ -256,11 +319,25 @@ jobs:
           Remove-Item -Recurse dist/winget-stage
           Get-ChildItem dist | Format-Table Name, Length
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
         with:
           name: release-dist
           path: dist
           retention-days: 7
           if-no-files-found: error
+      - name: Summary
+        if: always()
+        shell: bash
+        env:
+          MANIFESTS: ${{ steps.manifests.outcome }}
+          UPLOAD: ${{ steps.upload.outcome }}
+        run: |
+          . scripts/ci/summary.sh
+          {
+            printf '## winget manifests %s\n\n| Check | Result |\n| --- | --- |\n' "$VERSION"
+            check_row 'signed MSI: Authenticode signature valid; manifests generated' "$MANIFESTS"
+            check_row 'release files uploaded for publishing' "$UPLOAD"
+          } | summary
 
   publish:
     name: Attest and publish
@@ -282,6 +359,7 @@ jobs:
           name: release-dist
           path: dist
       - name: Checksums
+        id: checksums
         working-directory: dist
         run: |
           rm -f SHA256SUMS
@@ -289,24 +367,42 @@ jobs:
           mv ../SHA256SUMS SHA256SUMS
           cat SHA256SUMS
       - name: Build provenance
+        id: provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: dist/*
       - name: Upload to the draft release and publish it
+        id: publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
           gh release edit "$TAG" --draft=false --latest --repo "$GITHUB_REPOSITORY"
       - name: Summary
+        if: always()
+        env:
+          CHECKSUMS: ${{ steps.checksums.outcome }}
+          PROVENANCE: ${{ steps.provenance.outcome }}
+          PUBLISH: ${{ steps.publish.outcome }}
         run: |
+          # No checkout in this job (nothing from the repository runs next to the write token),
+          # so no scripts/ci/summary.sh either.
+          label() { case "$1" in success) printf '✅ Passed' ;; failure) printf '❌ Failed' ;; cancelled) printf '⚪ Cancelled' ;; skipped) printf '⏭️ Skipped' ;; *) printf '❓ %s' "$1" ;; esac; }
           # shellcheck disable=SC2016 # backticks are Markdown code spans
           {
-            printf '## Published %s\n\n| Asset | Size | SHA-256 |\n| --- | --- | --- |\n' "$TAG"
-            for f in dist/*; do
-              printf '| `%s` | %s KB | `%s` |\n' "$(basename "$f")" "$(( $(stat -c %s "$f") / 1024 ))" "$(sha256sum "$f" | cut -c1-16)"
-            done
-            printf '\nVerify: `gh attestation verify <file> --repo %s --signer-workflow %s/.github/workflows/release.yml`\n' "$GITHUB_REPOSITORY" "$GITHUB_REPOSITORY"
+            if [ "$PUBLISH" = success ]; then printf '## Published %s\n\n' "$TAG"; else printf '## %s not published\n\n' "$TAG"; fi
+            printf '| Check | Result |\n| --- | --- |\n'
+            printf '| SHA256SUMS | %s |\n| build provenance attestations | %s |\n| upload and publish the draft release | %s |\n' \
+              "$(label "$CHECKSUMS")" "$(label "$PROVENANCE")" "$(label "$PUBLISH")"
+            if compgen -G 'dist/*' >/dev/null; then
+              printf '\n| Asset | Size | SHA-256 |\n| --- | --- | --- |\n'
+              for f in dist/*; do
+                printf '| `%s` | %s KB | `%s` |\n' "$(basename "$f")" "$(( $(stat -c %s "$f") / 1024 ))" "$(sha256sum "$f" | cut -c1-16)"
+              done
+            fi
+            if [ "$PUBLISH" = success ]; then
+              printf '\nVerify: `gh attestation verify <file> --repo %s --signer-workflow %s/.github/workflows/release.yml`\n' "$GITHUB_REPOSITORY" "$GITHUB_REPOSITORY"
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
 
   winget:

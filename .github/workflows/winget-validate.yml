@@ -45,6 +45,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Release MSI
+        id: msi
         shell: pwsh
         run: |
           if ($env:VERSION -notmatch '^\d+\.\d+\.\d+$') { throw "bad version '$env:VERSION'" }
@@ -54,6 +55,7 @@ jobs:
           "MSI signature: $($sig.Status) $($sig.SignerCertificate.Subject)"
           if ($sig.Status -ne 'Valid') { throw 'MSI is not validly signed' }
       - name: Manifests
+        id: manifests
         shell: pwsh
         run: |
           $msi = (Get-ChildItem msi/*.msi).FullName
@@ -62,6 +64,7 @@ jobs:
       # winget client pinned to a release and checked by SHA-256, not whatever the runner image
       # ships: manifests must validate with the client that supports their schema version.
       - name: winget (pinned)
+        id: winget
         shell: pwsh
         env:
           WINGET_TAG: v1.30.320
@@ -88,12 +91,14 @@ jobs:
           if ($v -ne $env:WINGET_TAG) { throw "winget is $v, expected $env:WINGET_TAG" }
           winget settings --enable LocalManifestFiles
       - name: Validate
+        id: validate
         shell: pwsh
         run: |
           $dir = "winget/manifests/s/SECOTRON/AzureKeyVaultKSP/$env:VERSION"
-          winget validate --manifest $dir --disable-interactivity
+          winget validate --manifest $dir --disable-interactivity | Tee-Object -FilePath validate.log
           if ($LASTEXITCODE -ne 0) { throw "winget validate failed ($LASTEXITCODE)" }
       - name: Install, check, uninstall
+        id: install
         shell: pwsh
         run: |
           $dir = "winget/manifests/s/SECOTRON/AzureKeyVaultKSP/$env:VERSION"
@@ -115,10 +120,34 @@ jobs:
           'Uninstalled cleanly.'
           exit 0 # certutil leaves a non-zero LASTEXITCODE once the provider is gone
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
         with:
           name: winget-manifests-${{ inputs.version }}
           path: winget
           if-no-files-found: error
+      - name: Summary
+        if: always()
+        shell: bash
+        env:
+          MSI: ${{ steps.msi.outcome }}
+          MANIFESTS: ${{ steps.manifests.outcome }}
+          WINGET: ${{ steps.winget.outcome }}
+          VALIDATE: ${{ steps.validate.outcome }}
+          INSTALL: ${{ steps.install.outcome }}
+          UPLOAD: ${{ steps.upload.outcome }}
+        run: |
+          . scripts/ci/summary.sh
+          # shellcheck disable=SC2016 # backticks are Markdown code spans
+          {
+            printf '## winget validate `%s`\n\n| Check | Result |\n| --- | --- |\n' "$VERSION"
+            check_row 'release MSI downloaded, Authenticode signature valid' "$MSI"
+            check_row 'manifests generated' "$MANIFESTS"
+            check_row 'winget client (pinned, SHA-256 checked)' "$WINGET"
+            check_row '`winget validate`' "$VALIDATE"
+            check_row '`winget install --manifest`, CNG lists the provider, clean uninstall' "$INSTALL"
+            check_row 'manifests uploaded' "$UPLOAD"
+          } | summary
+          failed_details "$VALIDATE" 'winget validate output' validate.log
 
   submit:
     name: Submit to microsoft/winget-pkgs
