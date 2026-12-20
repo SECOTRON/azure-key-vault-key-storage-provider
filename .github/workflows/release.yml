@@ -144,7 +144,10 @@ jobs:
           BUILD: ${{ steps.build.outcome }}
           UPLOAD: ${{ steps.upload.outcome }}
         run: |
-          . scripts/ci/summary.sh
+          # Inline, not scripts/ci/summary.sh: release jobs run no script from the checkout after
+          # the build (CodeQL actions/cache-poisoning/poisonable-step).
+          label() { case "$1" in success) printf '✅ Passed' ;; failure) printf '❌ Failed' ;; cancelled) printf '⚪ Cancelled' ;; skipped) printf '⏭️ Skipped' ;; *) printf '❓ %s' "$1" ;; esac; }
+          check_row() { printf '| %s | %s |\n' "$1" "$(label "$2")"; }
           # shellcheck disable=SC2016 # backticks are Markdown code spans
           {
             printf '## Build `%s` (Windows, MSVC)\n\n| Check | Result |\n| --- | --- |\n' "${TAG:-$REF}"
@@ -155,8 +158,12 @@ jobs:
             for f in target/release/secotron_akv_ksp.dll target/release/secotron-akv-ksp.exe; do
               if [ -f "$f" ]; then printf '\n`%s`: %s KB, SHA-256 `%s`\n' "${f##*/}" "$(( $(wc -c < "$f") / 1024 ))" "$(sha256sum "$f" | cut -c1-16)"; fi
             done
-          } | summary
-          failed_details "$BUILD" 'cargo build output' target/build.log
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$BUILD" = failure ] && [ -s target/build.log ]; then
+            { printf '\n<details><summary>cargo build output</summary>\n\n~~~text\n'
+              tail -n 60 target/build.log | sed -E 's/\x1B\[[0-9;]*[A-Za-z]//g'
+              printf '~~~\n\n</details>\n'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
 
   sign-bin:
     name: Sign binaries
@@ -253,7 +260,10 @@ jobs:
           UPLOAD_MSI: ${{ steps.upload-msi.outcome }}
           UPLOAD_DIST: ${{ steps.upload-dist.outcome }}
         run: |
-          . scripts/ci/summary.sh
+          # Inline, not scripts/ci/summary.sh: release jobs run no script from the checkout after
+          # the build (CodeQL actions/cache-poisoning/poisonable-step).
+          label() { case "$1" in success) printf '✅ Passed' ;; failure) printf '❌ Failed' ;; cancelled) printf '⚪ Cancelled' ;; skipped) printf '⏭️ Skipped' ;; *) printf '❓ %s' "$1" ;; esac; }
+          check_row() { printf '| %s | %s |\n' "$1" "$(label "$2")"; }
           # shellcheck disable=SC2016 # backticks are Markdown code spans
           {
             printf '## Package %s (Windows)\n\n| Check | Result |\n| --- | --- |\n' "$VERSION"
@@ -267,7 +277,7 @@ jobs:
             for f in msi/* dist/*; do
               if [ -f "$f" ]; then printf '| `%s` | %s KB |\n' "${f##*/}" "$(( $(wc -c < "$f") / 1024 ))"; fi
             done
-          } | summary
+          } >> "$GITHUB_STEP_SUMMARY"
 
   sign-msi:
     name: Sign MSI
@@ -332,12 +342,15 @@ jobs:
           MANIFESTS: ${{ steps.manifests.outcome }}
           UPLOAD: ${{ steps.upload.outcome }}
         run: |
-          . scripts/ci/summary.sh
+          # Inline, not scripts/ci/summary.sh: release jobs run no script from the checkout after
+          # the build (CodeQL actions/cache-poisoning/poisonable-step).
+          label() { case "$1" in success) printf '✅ Passed' ;; failure) printf '❌ Failed' ;; cancelled) printf '⚪ Cancelled' ;; skipped) printf '⏭️ Skipped' ;; *) printf '❓ %s' "$1" ;; esac; }
+          check_row() { printf '| %s | %s |\n' "$1" "$(label "$2")"; }
           {
             printf '## winget manifests %s\n\n| Check | Result |\n| --- | --- |\n' "$VERSION"
             check_row 'signed MSI: Authenticode signature valid; manifests generated' "$MANIFESTS"
             check_row 'release files uploaded for publishing' "$UPLOAD"
-          } | summary
+          } >> "$GITHUB_STEP_SUMMARY"
 
   publish:
     name: Attest and publish
