@@ -33,6 +33,7 @@ Needs `tofu`, `az login` on a subscription you own, and the mingw target.
 make vm-up        # vaults (Standard + Premium) with RSA/EC/HSM keys, storage, Windows VM
 make vm-test      # build, upload, run the AD CS suite on the VM (CA_KEY=StdRsa|PremRsa|StdEc|PremEc; SUB_CA=1 adds the subordinate CA stages)
 make docs-test    # run the README quick start + TROUBLESHOOTING commands exactly as written
+make migration-test  # run docs/MIGRATION.md: an existing software-key CA converted in place, with rollback
 scripts/azure/sp-test.sh   # service principal auth (throwaway app registration, deleted after)
 make vm-down      # destroy everything
 ```
@@ -55,6 +56,12 @@ it, remove and re-add the label. Each matrix job waits for the approval, so with
 than `max-parallel` the later jobs may ask again. Read the diff before approving: the
 approved job runs the pull request's scripts with access to the CI resource group.
 OpenTofu state of CI runs is encrypted (`TF_STATE_PASSPHRASE`, an environment secret).
+Nobody else can spend the Azure budget: the federated credentials of the CI app accept only
+these two environments (immutable OIDC subjects), `azure-vm-tests` deploys from `main` only,
+`azure-vm-tests-pr` needs a maintainer's approval, pull requests from forks never get an Azure
+token (and need approval before any workflow runs), and only maintainers can add labels or start
+runs by hand. The `azure-vm-quota` concurrency group and the subscription's vCPU quota cap how
+much runs at once; *VM cleanup* removes anything a run leaves behind.
 Azure setup: [`scripts/azure/bootstrap-ci.sh`](scripts/azure/bootstrap-ci.sh), then
 `make shared-apply`; GitHub settings: [`scripts/repo/apply-settings.sh`](scripts/repo/apply-settings.sh).
 
@@ -94,8 +101,9 @@ SOAK_HOURS=1 scripts/ci/soak.sh start && sleep 3700 && scripts/ci/soak.sh collec
 - **Conventional Commits** in the PR title (checked): `feat(ksp): …`, `fix(keyvault): …`,
   `docs: …`, `ci: …`. The title becomes the commit message and drives the changelog and version.
 - CI must be green (the *CI gate* check). Copilot and a maintainer review every PR.
-- Add or update tests for behaviour changes. Changed a command in README or TROUBLESHOOTING?
-  It is executed by `make docs-test` (and in the VM tests), so keep it runnable.
+- Add or update tests for behaviour changes. Changed a command in README, TROUBLESHOOTING or a
+  `<!-- test: … -->` block of docs/MIGRATION.md? It is executed by `make docs-test` /
+  `make migration-test` (and in the VM tests), so keep it runnable.
 - Update docs and diagrams (`docs/diagrams/*.drawio`,
   export PNG with draw.io: `draw.io -x -f png -s 2 -b 20 -o x.png x.drawio`).
 
