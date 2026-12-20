@@ -8,6 +8,7 @@
 
 [![CI](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/actions/workflows/ci.yml/badge.svg)](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/actions/workflows/ci.yml)
 [![VM tests](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/actions/workflows/vm-tests.yml/badge.svg)](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/actions/workflows/vm-tests.yml)
+[![Azure CI cost](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2FSECOTRON%2Fazure-key-vault-key-storage-provider%2Fbadges%2Fci-cost-badge.json)](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/actions/workflows/ci-costs.yml)
 [![Release](https://img.shields.io/github/v/release/SECOTRON/azure-key-vault-key-storage-provider?sort=semver)](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/releases)
 [![License: FSL-1.1-ALv2](https://img.shields.io/badge/license-FSL--1.1--ALv2-blue)](LICENSE)
 [![Sponsor](https://img.shields.io/badge/sponsor-%E2%9D%A4-ea4aaa)](https://github.com/sponsors/thomasgeens)

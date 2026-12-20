@@ -1,0 +1,83 @@
+name: CI costs
+
+# What the Azure CI tests cost (month to date and last month, list price of the usage, since the
+# subscription runs on partner credits) and the GitHub Actions minutes per workflow.
+# Writes a job summary, uploads ci-costs.json, and publishes the README badge (a shields.io
+# endpoint JSON) to the `badges` branch. Needs Cost Management Reader for the CI identity on
+# each resource group below.
+
+on:
+  schedule:
+    - cron: "41 6 * * 1" # Mondays
+    - cron: "41 6 3 * *" # the 3rd: last month's usage is complete by then
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ci-costs
+  cancel-in-progress: false
+
+jobs:
+  report:
+    name: Cost report
+    runs-on: ubuntu-latest
+    # main only (deployment branch policy of the environment): OIDC login.
+    environment: azure-vm-tests
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Report
+        env:
+          ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          COST_RESOURCE_GROUPS: >-
+            ${{ vars.AZURE_CI_RESOURCE_GROUP }} ${{ vars.AZURE_KEYS_RESOURCE_GROUP }}
+            ${{ vars.AZURE_STATE_RESOURCE_GROUP }} rg-secotron-codesigning
+          CURRENCY: EUR
+          OUT_DIR: out
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci/ci-costs.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-costs
+          path: out/
+          retention-days: 400
+
+  badge:
+    name: Publish badge
+    needs: report
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ci-costs
+          path: out
+      - name: Push to the badges branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          # One orphan commit, force-pushed: the branch holds only the latest badge.
+          mkdir badges && cp out/ci-cost-badge.json out/ci-costs.json badges/
+          cd badges
+          git init -q -b badges
+          git add ci-cost-badge.json ci-costs.json
+          git -c user.name="github-actions[bot]" \
+              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit -q -m "chore(badges): CI cost $(date -u +%F)"
+          git push -q --force "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git" badges:badges
