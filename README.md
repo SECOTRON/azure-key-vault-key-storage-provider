@@ -163,6 +163,21 @@ Done. Every certificate and CRL the CA signs is now signed inside Key Vault.
 
 Updates: `secotron-akv-ksp check-update` tells you when a newer release exists (exit code 4).
 
+## 🏢 Commercial support
+
+The provider is free to use, including commercially. If you run it in production and want
+someone to call, SECOTRON offers:
+
+- **Support with a response time**, for the provider and the AD CS setup around it
+- **Setup and migration help**: moving an existing CA key to Key Vault, renewals, Enterprise CA,
+  Online Responder, AD FS
+- **Priority fixes** and features for your environment
+
+Mail [support@secotron.eu](mailto:support@secotron.eu).
+
+**Using it?** Please [tell us](https://github.com/secotron/azure-key-vault-key-storage-provider/issues/new?template=adopter.yml)
+(or mail us if you would rather not say so in public). It tells us what to test and build next.
+
 ## 💖 Support the project
 
 A pair of network HSMs plus support easily costs tens of thousands of euros. If this provider
