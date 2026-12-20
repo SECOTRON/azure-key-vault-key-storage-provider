@@ -34,7 +34,14 @@ permissions:
   contents: read
 
 concurrency:
-  group: vm-soak-${{ github.ref }}
+  # start provisions a VM: it joins the repository-wide group of every VM workflow (not one per
+  # branch), so it queues behind a matrix or Enterprise run instead of competing for the vCPU
+  # quota. collect only destroys finished soaks: its own group, also repository-wide, so two
+  # collects never destroy the same run. scripts/ci/soak.sh start also refuses to start a second
+  # soak while one is running, whatever branch started it (the VM outlives this workflow run).
+  group: >-
+    ${{ ((github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'start') ||
+    github.event.schedule == '0 4 2 2,5,8,11 *') && 'azure-vm-quota' || 'vm-soak-collect' }}
   cancel-in-progress: false
 
 env:
@@ -132,6 +139,8 @@ jobs:
         with:
           tofu_version: 1.13.12
           tofu_wrapper: false
+      - name: No other soak running
+        run: scripts/ci/soak.sh none-running
       - name: Provision (no auto-shutdown, ttl_hours tag)
         id: provision
         run: scripts/ci/tofu-ci.sh apply

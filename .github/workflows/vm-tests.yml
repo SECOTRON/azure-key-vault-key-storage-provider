@@ -36,7 +36,9 @@ permissions:
 concurrency:
   # One group for every VM workflow that provisions on demand: the subscription allows 10
   # vCPUs in the region (matrix: 3 VMs x 2, enterprise: 2 x 2, a running soak: 2), so they
-  # queue instead of failing at Provision on quota.
+  # queue instead of failing at Provision on quota. Repository-wide, not per branch: runs from
+  # different branches and PRs never overlap. GitHub keeps one running and ONE pending run per
+  # group: a third request cancels the pending one (shown as cancelled); re-run it later.
   group: azure-vm-quota
   cancel-in-progress: false
 
