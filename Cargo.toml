@@ -1,6 +1,6 @@
 [package]
 name = "secotron-akv-ksp"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "SECOTRON Azure Key Vault KSP: a sign-only CNG Key Storage Provider that keeps AD CS private keys in Azure Key Vault"
 authors = ["SECOTRON | Thomas Geens"]

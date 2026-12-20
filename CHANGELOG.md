@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.2](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/compare/v0.1.1...v0.1.2) (2026-12-20)
+
+
+### Documentation
+
+* **readme:** commercial support and a "we use it" form ([8f78c63](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/commit/8f78c63374807d811e52344dfb9221b1ceecc7ff))
+
 ## [0.1.1](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/compare/v0.1.0...v0.1.1) (2026-12-18)
 
 
