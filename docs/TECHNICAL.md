@@ -11,6 +11,7 @@ The [README](../README.md) has the short version.
 - [Network: private endpoints, firewalls, proxies](#-network-private-endpoints-firewalls-proxies)
 - [CA naming convention](#ca-naming-convention)
 - [Renewing the CA certificate](#-renewing-the-ca-certificate)
+- [Other signers: Online Responder, AD FS, DNSSEC](#-other-signers-online-responder-ad-fs-dnssec)
 - [Key Vault limits, retries and queueing](#-key-vault-limits-retries-and-queueing)
 - [Events and telemetry](#-events-and-telemetry)
 - [Security model](#-security-model)
@@ -411,6 +412,119 @@ The VM tests run exactly this sequence on every build (Standard vault software k
 take the same path in the provider, only Key Vault differs), and check that each CRL is signed by
 its own key and that new certificates are signed by the new key.
 
+## 🧩 Other signers: Online Responder, AD FS, DNSSEC
+
+Any Windows service that signs through a CNG key storage provider can use a Key Vault key, as
+long as it only needs to **sign** with a key that **already exists**. Three Microsoft services
+are worth it, because their signing key is the one an attacker wants:
+
+| Service | Key in Key Vault | Status |
+| --- | --- | --- |
+| Online Responder (OCSP) | OCSP response signing key | lab-tested quarterly (Enterprise CA test) |
+| AD FS | token-signing key | 🧪 experimental phase of the Enterprise CA test, [testers wanted](TESTERS-WANTED.md) |
+| Windows DNS (DNSSEC) | key signing key (KSK) only | 🧪 experimental phase of the Enterprise CA test, [testers wanted](TESTERS-WANTED.md) |
+
+Two rules apply to all of them:
+
+- **Manual key rollover.** Automatic rollover asks the provider to generate a new key, which it
+  never does. Create the next key in Key Vault, then switch to it as described below.
+- **The service account must be allowed.** LocalSystem and Administrators are; anything else
+  (NETWORK SERVICE for OCSP, the AD FS gMSA) goes into `allowed_callers` by SID.
+
+### Online Responder (OCSP)
+
+The default OCSP setup auto-enrolls a signing certificate from the *OCSP Response Signing*
+template every two weeks, with a **new key** each time. Use a manually assigned certificate on
+an existing Key Vault key instead:
+
+1. Create the key (`--ops sign`), list it under `keys` (for example `"SECOTRON OCSP Signer O1"`),
+   add `S-1-5-20` (NETWORK SERVICE) to `allowed_callers` and give NETWORK SERVICE read access to
+   the configuration folder.
+2. Duplicate the *OCSP Response Signing* template with a longer validity (months, not two weeks)
+   and enroll with `certreq` and `UseExistingKeySet = TRUE`, `ProviderName = "SECOTRON Azure Key
+   Vault Key Storage Provider"`, `KeyContainer = "<name>"`, `MachineKeySet = TRUE`.
+3. In the revocation configuration choose **Manually select a signing certificate** and assign
+   it, on **every** array member. Renew it before it expires with the same steps.
+
+**Throughput.** One OCSP response is one Key Vault `sign` call, except responses the responder
+serves from its cache. Requests with a nonce are signed every time. For a busy responder (TLS
+inspection, many clients) use **RSA 2048 or P-256** (2,000 HSM signatures per 10 s per vault)
+rather than RSA 4096 (250), keep the OCSP key in its own vault, or use Managed HSM. Watch event
+201 (throttled).
+
+**Enterprise CA notes.** The CA exchange key (key archival, CA exchange certificate) is created
+by the provider under `EncryptionCSP` (`certutil -getreg ca\EncryptionCSP\Provider`), by default
+the Microsoft Software Key Storage Provider, never by this provider: leave it that way, this
+provider cannot decrypt. Renewing the CA certificate with the same key works as on a standalone
+CA; with a new key, see [New key](#new-key).
+
+### AD FS token signing
+
+A stolen token-signing key lets an attacker sign tokens for any user (Golden SAML). With the key
+in Key Vault there is nothing to steal from the AD FS servers' DPAPI store, and every farm node
+uses the same key without copying it.
+
+1. Create an RSA key (`--ops sign`; RSA 2048 for busy farms, see the limits below) and list it
+   under `keys`, for example `"ADFS Token Signing T1"`.
+2. Add the SID of the AD FS service account (the gMSA: `(Get-ADServiceAccount <name>).SID`) to
+   `allowed_callers`. Do this on every farm node.
+3. On every node, create a self-signed token-signing certificate on that key:
+
+   ```text
+   [NewRequest]
+   Subject = "CN=ADFS Signing - <federation service name>"
+   ProviderName = "SECOTRON Azure Key Vault Key Storage Provider"
+   KeyContainer = "ADFS Token Signing T1"
+   UseExistingKeySet = TRUE
+   MachineKeySet = TRUE
+   RequestType = Cert
+   HashAlgorithm = SHA256
+   KeyUsage = 0x80
+   ValidityPeriod = Years
+   ValidityPeriodUnits = 1
+   ```
+
+   `certreq -new -machine adfs.inf adfs.cer` (create it once, then import the same certificate
+   on the other nodes: the key is the same Key Vault key).
+4. On the primary node:
+
+   ```powershell
+   Set-AdfsProperties -AutoCertificateRollover $false
+   Add-AdfsCertificate -CertificateType Token-Signing -Thumbprint <thumbprint>
+   Set-AdfsCertificate -CertificateType Token-Signing -Thumbprint <thumbprint> -IsPrimary
+   ```
+
+   Tell your relying parties about the new certificate (or let them read the federation
+   metadata) before you make it primary.
+
+The **token-decrypting** certificate stays on a software key: it needs decryption.
+
+**Caveats.** Microsoft's [KeySpec article](https://learn.microsoft.com/windows-server/identity/ad-fs/technical-reference/ad-fs-and-keyspec-property)
+lists CNG keys for the SSL certificate only, while HSM vendors document CNG token-signing keys:
+this is why AD FS is experimental here until it has passed on real farms. Every sign-in needs
+Key Vault: if the vault is unreachable, nobody can sign in, so use a private endpoint and alert
+on events 200 and 201. An attacker with SYSTEM on an AD FS server can still *use* the key while
+they are there; they just cannot take it with them.
+
+### DNSSEC key signing key
+
+The DNS server's Key Master generates signing keys itself (`Add-DnsServerSigningKey
+-KeyStorageProvider`) and names them. Keep only the **KSK** in Key Vault: the zone signing key
+signs every record set of the zone on every DNS server, far too many signatures for a remote key.
+
+1. Create an RSA 2048 key (`--ops sign`) and give the DNS server's identity **Key Vault Crypto
+   User** on it.
+2. Add the KSK with this provider once while `new_keys` is empty. It is refused, and event 206
+   names the key the DNS server tried to create. List that name under `new_keys`, mapped to the
+   Key Vault key, and restart the DNS service.
+3. Add the KSK again, add a software ZSK (default provider) and sign the zone. Disable automatic
+   KSK rollover and roll the KSK by hand with a new Key Vault key.
+
+Use a file-backed zone, or an AD-integrated zone where every DNS server that signs has the
+provider: `StoreKeysInAD` only replicates keys of the Microsoft software provider. Whether the
+DNS server asks for the same key name on every attempt is what the experimental test checks; if
+it does not, adopting the key needs provider support for a name pattern.
+
 ## 📈 Key Vault limits, retries and queueing
 
 ![Retries and throttling](diagrams/retry-throttling.png)
@@ -604,7 +718,12 @@ of the difference — an invoice is available on request via [support@secotron.e
   *Machine* template, and an Online Responder signing OCSP responses with a second Key Vault
   key; *good* and *revoked* answers are verified against Key Vault's public key. The Online
   Responder runs as NETWORK SERVICE, so the test grants it read access to the configuration
-  folder and lists `S-1-5-20` in `allowed_callers`.
+  folder and lists `S-1-5-20` in `allowed_callers`. It also checks that the CA exchange key stays
+  on the Microsoft software provider, renews the CA certificate with the same key and enrolls
+  under the renewed certificate. Two **experimental** phases follow, reported but not yet
+  blocking: a DNSSEC KSK on a third Key Vault key on the domain controller's DNS server, and an
+  AD FS farm whose token-signing certificate is on a fourth key, with the federation metadata
+  signature verified against Key Vault's public key.
 - **Soak test** (quarterly, on demand): 26 hours of .NET signatures from one long-lived process
   (every 5 minutes) and CRLs from the CA service (every 10 minutes, one service restart),
   across the ~24 h managed identity token lifetime; zero failures and no provider error events.

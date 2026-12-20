@@ -34,6 +34,8 @@ Every scenario below runs on real Azure VMs in our CI ([how it is tested](TECHNI
 | **Other Windows Server editions** | 2019 / 2022 / 2025 Datacenter (Azure images), Desktop and Core: tested | Results on Standard edition and non-Azure (on-premises, other hypervisors) installations. **2016 is not supported** (and not tested) |
 | **Clustered / failover AD CS** | never run | Both nodes configured with the same key map; failover while signing; CRL publication after failover |
 | **Enterprise CA in a production AD forest, OCSP at scale** | lab-tested quarterly in a throwaway forest | Enterprise CA with templates and auto-enrolment in a real forest; Online Responder with many requests |
+| **AD FS token signing** ([how](TECHNICAL.md#ad-fs-token-signing)) | 🆕 experimental phase of the Enterprise CA test | A real farm (Windows Server 2016 is out of scope; 2019 / 2022 / 2025), several nodes, WAP in front; sign-in volume and latency; does AD FS accept the CNG key on your version? |
+| **DNSSEC key signing key** ([how](TECHNICAL.md#dnssec-key-signing-key)) | 🆕 experimental phase of the Enterprise CA test | KSK on Key Vault for a signed zone; file-backed or AD-integrated; the key name the DNS server asks for (event 206) |
 | **HSM-backed key, CA renewal with a new key** | new-key renewal is tested with software keys only | Renewal with a new `RSA-HSM` / `EC-HSM` key in a Premium vault or Managed HSM |
 | **Other key sizes and curves** (RSA 3072, ECDSA P-384 / P-521) | unit-tested only | CA install and issuance on such a key |
 | **Very high signing volumes, throttling** | retry logic unit-tested | Peak signatures per second, HTTP 429 (event 201) behaviour, impact on AD CS queues, RSA-4096 HSM keys under load |
