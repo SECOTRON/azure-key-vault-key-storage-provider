@@ -5,12 +5,15 @@
 # (CI: ENABLE_DOMAIN_CONTROLLER=true scripts/ci/tofu-ci.sh apply; locally:
 # tofu -chdir=infra apply -var enable_domain_controller=true). Runs the phases of
 # scripts/windows/enterprise-test.ps1 on the two VMs, waits for their reboots in between, and
-# writes a job summary. Takes about 45 minutes.
+# writes a job summary. Takes about 60 minutes.
+#
+# The adfs (CA VM) and dnssec (DC) phases are experimental: they run after the ca phase and are
+# reported in the summary, but a failure only warns until they have passed on real runs.
 #
 # Env: PREBUILT_PKG  directory with the CI-built binaries and MSIs (default: build with mingw)
 #      RUN_ID        label for the blobs of this run (default: UTC timestamp)
-#      PHASES        debugging: run only these phases, e.g. "dc-configure ca" (the ca phase
-#                    deletes the credential at its end; dc-configure issues a new one)
+#      PHASES        debugging: run only these phases, e.g. "dc-configure ca adfs" (the adfs
+#                    phase deletes the credential at its end; dc-configure issues a new one)
 set -uo pipefail
 cd "$(dirname "$0")/../.." || exit 1
 # shellcheck source=scripts/ci/summary.sh
@@ -53,7 +56,7 @@ else
      target/x86_64-pc-windows-gnu/release/secotron-akv-ksp.exe "$PKG/"
 fi
 cp scripts/windows/msi.ps1 "$PKG/"
-jq '{keys, ca_name, ocsp_name, domain_name}' <<<"$ENT" > "$PKG/enterprise.json"
+jq '{keys, ca_name, ocsp_name, adfs_name, dnssec_name, dnssec_key, domain_name}' <<<"$ENT" > "$PKG/enterprise.json"
 (cd "$PKG" && zip -q -r ../enterprise-package.zip .)
 scripts/ci/az-relogin.sh
 az storage blob upload --auth-mode login --account-name "$ACCOUNT" --container-name "$CONTAINER" \
@@ -120,7 +123,14 @@ if [ $dc_rc -eq 0 ] && [ $prep_rc -eq 0 ] &&
    wait_vm "$CA_VM" &&
    phase "$CA_VM" ca; then
   overall=0
+  # Experimental: reported, a failure warns instead of failing the run.
+  phase "$DC_VM" dc-dnssec || echo "::warning::experimental phase dc-dnssec failed (see the summary)"
+  phase "$CA_VM" adfs || echo "::warning::experimental phase adfs failed (see the summary)"
 fi
+# The adfs phase deletes the PKI admin credential; make sure it is gone whatever ran.
+scripts/ci/az-relogin.sh
+az storage blob delete --auth-mode login --account-name "$ACCOUNT" --container-name "$CONTAINER" \
+  --name "secrets/enterprise-$LABEL-pki-admin.json" -o none 2>/dev/null || true
 
 {
   printf '## Enterprise CA + Online Responder (`%s`, domain `%s`)\n\n' "$LABEL" "$DOMAIN"
