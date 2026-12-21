@@ -1,0 +1,245 @@
+{
+  "generated": "2026-12-21T16:14:59+00:00",
+  "currency": "EUR",
+  "resource_groups": [
+    "rg-akvksp-ci",
+    "rg-akvksp-ci-keys",
+    "rg-akvksp-ci-state",
+    "rg-secotron-codesigning"
+  ],
+  "pricing": "usage quantity x Azure Retail Prices (pay-as-you-go list price, first tier)",
+  "periods": {
+    "last_month": {
+      "from": "2026-11-01",
+      "to": "2026-11-30",
+      "billed": 0.0,
+      "list_price": 0,
+      "by_resource_group": {},
+      "by_service": {},
+      "by_workflow": {},
+      "meters": [],
+      "unpriced_meters": [],
+      "actions": {}
+    },
+    "month_to_date": {
+      "from": "2026-12-01",
+      "to": "2026-12-21",
+      "billed": 0.0,
+      "list_price": 64.42,
+      "by_resource_group": {
+        "rg-akvksp-ci": 54.38,
+        "rg-akvksp-ci-keys": 10.04,
+        "rg-akvksp-ci-state": 0.0
+      },
+      "by_service": {
+        "Key Vault": 47.45,
+        "Virtual Machines": 15.58,
+        "Storage": 1.05,
+        "Virtual Network": 0.35,
+        "Bandwidth": 0.0,
+        "Log Analytics": 0.0
+      },
+      "by_workflow": {
+        "VM tests": 38.56,
+        "VM soak test": 15.52,
+        "persistent (no run)": 10.04,
+        "VM tests (Enterprise CA)": 0.3
+      },
+      "meters": [
+        {
+          "service": "Key Vault",
+          "meter": "Premium HSM-protected Advanced Key",
+          "unit": "1",
+          "quantity": 9.0,
+          "cost": 41.02
+        },
+        {
+          "service": "Virtual Machines",
+          "meter": "Standard_D2s_v7",
+          "unit": "1 Hour",
+          "quantity": 66.5001,
+          "cost": 15.58
+        },
+        {
+          "service": "Key Vault",
+          "meter": "Premium HSM-protected RSA 2048-bit key",
+          "unit": "1",
+          "quantity": 7.0,
+          "cost": 6.38
+        },
+        {
+          "service": "Storage",
+          "meter": "E10 LRS Disk",
+          "unit": "1/Month",
+          "quantity": 0.0904,
+          "cost": 0.79
+        },
+        {
+          "service": "Virtual Network",
+          "meter": "Standard IPv4 Static Public IP",
+          "unit": "1 Hour",
+          "quantity": 75.8006,
+          "cost": 0.35
+        },
+        {
+          "service": "Storage",
+          "meter": "E4 LRS Disk Operations",
+          "unit": "10K",
+          "quantity": 136.162,
+          "cost": 0.25
+        },
+        {
+          "service": "Key Vault",
+          "meter": "Advanced Key Operations",
+          "unit": "10K",
+          "quantity": 0.2144,
+          "cost": 0.03
+        },
+        {
+          "service": "Key Vault",
+          "meter": "Operations",
+          "unit": "10K",
+          "quantity": 0.5969,
+          "cost": 0.02
+        },
+        {
+          "service": "Storage",
+          "meter": "Hot LRS Write Operations",
+          "unit": "10K",
+          "quantity": 0.1589,
+          "cost": 0.01
+        },
+        {
+          "service": "Virtual Machines",
+          "meter": "Standard_D2s_v7 Spot",
+          "unit": "1 Hour",
+          "quantity": 0.0667,
+          "cost": 0.0
+        },
+        {
+          "service": "Storage",
+          "meter": "Hot Read Operations",
+          "unit": "10K",
+          "quantity": 0.1481,
+          "cost": 0.0
+        },
+        {
+          "service": "Storage",
+          "meter": "LRS List and Create Container Operations",
+          "unit": "10K",
+          "quantity": 0.0107,
+          "cost": 0.0
+        },
+        {
+          "service": "Storage",
+          "meter": "All Other Operations",
+          "unit": "10K",
+          "quantity": 0.1161,
+          "cost": 0.0
+        },
+        {
+          "service": "Bandwidth",
+          "meter": "Intra Continent Data Transfer Out",
+          "unit": "1 GB",
+          "quantity": 0.0014,
+          "cost": 0.0
+        },
+        {
+          "service": "Storage",
+          "meter": "Hot LRS Data Stored",
+          "unit": "1 GB/Month",
+          "quantity": 0.0008,
+          "cost": 0.0
+        },
+        {
+          "service": "Storage",
+          "meter": "Read Operations",
+          "unit": "10K",
+          "quantity": 0.0006,
+          "cost": 0.0
+        },
+        {
+          "service": "Bandwidth",
+          "meter": "Inter Continent Data Transfer In - NAM or EU To Any",
+          "unit": null,
+          "quantity": 0.0305,
+          "cost": 0.0
+        },
+        {
+          "service": "Bandwidth",
+          "meter": "Standard Data Transfer In",
+          "unit": "1 GB",
+          "quantity": 0.0009,
+          "cost": 0.0
+        },
+        {
+          "service": "Bandwidth",
+          "meter": "Standard Data Transfer Out",
+          "unit": "1 GB",
+          "quantity": 0.0284,
+          "cost": 0.0
+        },
+        {
+          "service": "Bandwidth",
+          "meter": "Inter Continent Data Transfer Out - NAM or EU To Any",
+          "unit": "1 GB",
+          "quantity": 0.076,
+          "cost": 0.0
+        },
+        {
+          "service": "Log Analytics",
+          "meter": "Analytics Logs Data Ingestion",
+          "unit": "1 GB",
+          "quantity": 0.0036,
+          "cost": 0.0
+        }
+      ],
+      "unpriced_meters": [
+        "Inter Continent Data Transfer In - NAM or EU To Any"
+      ],
+      "actions": {
+        "CI": {
+          "runs": 114,
+          "job_minutes": 572
+        },
+        "CodeQL": {
+          "runs": 115,
+          "job_minutes": 386
+        },
+        "VM tests": {
+          "runs": 36,
+          "job_minutes": 357
+        },
+        "VM tests (Enterprise CA)": {
+          "runs": 3,
+          "job_minutes": 47
+        },
+        "VM soak test": {
+          "runs": 12,
+          "job_minutes": 31
+        },
+        "Release": {
+          "runs": 35,
+          "job_minutes": 16
+        },
+        "Dependabot": {
+          "runs": 15,
+          "job_minutes": 12
+        },
+        "VM cleanup": {
+          "runs": 12,
+          "job_minutes": 9
+        },
+        "CI costs": {
+          "runs": 2,
+          "job_minutes": 5
+        },
+        "winget validate": {
+          "runs": 4,
+          "job_minutes": 2
+        }
+      }
+    }
+  },
+  "errors": []
+}
