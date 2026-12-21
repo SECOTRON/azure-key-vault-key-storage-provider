@@ -252,6 +252,21 @@ if ($Phase -eq 'prepare') {
   }
 
   Step 'Guide step 1: find the key (certutil -store)' {
+    # Diagnostics: certutil has shown an extra CN=$CaName certificate bound to the Key Vault
+    # provider here (left by the earlier StdRsa stage) that Cert:\LocalMachine\My did not list
+    # right after setup. Log every one certutil sees and remove those not on $MsKsp.
+    $all = (Invoke-Native 'certutil' @('-store', 'My', $CaName)).Output
+    $ps = @(Get-ChildItem Cert:\LocalMachine\My | Where-Object Subject -eq "CN=$CaName" | ForEach-Object Thumbprint)
+    foreach ($blk in ($all -split '=+ Certificate \d+ =+' | Where-Object { $_ -match 'Cert Hash\(sha1\):\s*([0-9a-f ]+)' })) {
+      $null = $blk -match 'Cert Hash\(sha1\):\s*([0-9a-f ]+)'; $th = ($Matches[1] -replace ' ', '').ToUpper()
+      $prov = if ($blk -match 'Provider = (.+)') { $Matches[1].Trim() } else { '?' }
+      $nb = if ($blk -match 'NotBefore: (.+)') { $Matches[1].Trim() } else { '?' }
+      Say "  certutil sees $th NotBefore $nb provider '$prov' (PowerShell lists it: $($ps -contains $th))"
+      if ($prov -ne $MsKsp) {
+        $d = Invoke-Native 'certutil' @('-delstore', 'My', $th)
+        Say "  WARNING: removed leftover $th ($prov): exit $($d.Code)"
+      }
+    }
     $r = Invoke-Guide 'find-key'
     Assert ($r.Output -match [regex]::Escape("Provider = $MsKsp")) 'the output does not name the Microsoft Software KSP'
     Assert ($r.Output -match [regex]::Escape("Key Container = $CaName")) "the key container is not '$CaName'"
