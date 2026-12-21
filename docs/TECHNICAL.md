@@ -608,6 +608,8 @@ of the difference — an invoice is available on request via [support@secotron.e
 - **Soak test** (quarterly, on demand): 26 hours of .NET signatures from one long-lived process
   (every 5 minutes) and CRLs from the CA service (every 10 minutes, one service restart),
   across the ~24 h managed identity token lifetime; zero failures and no provider error events.
+  Last run: 19–21 December 2026, Windows Server 2022: 313 signatures, 156 CRLs, one service
+  restart, 0 failures, 0 provider warnings or errors.
 
 ![Release pipeline](diagrams/release-pipeline.png)
 
