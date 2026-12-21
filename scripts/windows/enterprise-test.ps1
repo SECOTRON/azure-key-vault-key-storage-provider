@@ -496,11 +496,21 @@ function Invoke-Ca {
       }
       $r = Invoke-Native 'certutil' @('-getreg', 'ca\EncryptionCSP\Provider')
       Assert ($r.Output -match 'Microsoft Software Key Storage Provider') "unexpected EncryptionCSP provider:`n$($r.Output)"
-      $xf = Join-Path $pkg 'xchg.cer'
-      Remove-Item $xf -ErrorAction SilentlyContinue
-      $r = Invoke-Native 'certutil' @('-config', $caConfig, '-ca.xchg', $xf) 180
-      Assert ($r.Code -eq 0 -and (Test-Path $xf)) "certutil -ca.xchg failed: $($r.Output)"
-      $xc = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 -ArgumentList $xf
+      # certutil -CAInfo xchg (documented) prints the exchange certificate; the CA creates it on
+      # first request. Fall back to ICertRequest2::GetCAProperty(CR_PROP_CAXCHGCERT) if the
+      # output carries no PEM block, and say so: the docs show the certutil form.
+      $r = Invoke-Native 'certutil' @('-config', $caConfig, '-CAInfo', 'xchg') 180
+      $der = $null
+      if ($r.Code -eq 0 -and $r.Output -match '(?s)-----BEGIN CERTIFICATE-----(.+?)-----END CERTIFICATE-----') {
+        $der = [Convert]::FromBase64String(($Matches[1] -replace '\s', ''))
+      } else {
+        Say "  WARNING: certutil -CAInfo xchg gave no PEM block (exit $($r.Code)); using GetCAProperty:`n$($r.Output)"
+        $cr = New-Object -ComObject CertificateAuthority.Request
+        $b64 = $cr.GetCAProperty($caConfig, 15, -1, 3, 1)   # CR_PROP_CAXCHGCERT, current, PROPTYPE_BINARY, CR_OUT_BASE64
+        $der = [Convert]::FromBase64String(($b64 -replace '-----[A-Z ]+-----|\s', ''))
+      }
+      Assert $der 'no CA exchange certificate'
+      $xc = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 -ArgumentList (,[byte[]]$der)
       Assert ($xc.Issuer -eq $script:Ca.Subject) "exchange certificate issuer $($xc.Issuer)"
       Assert-ChainSignatures $xc $script:Ca 2
       "CA exchange certificate $($xc.Thumbprint), valid to $($xc.NotAfter)"

@@ -461,7 +461,7 @@ provider:
 ```powershell
 certutil -setreg ca\EncryptionCSP\Provider "Microsoft Software Key Storage Provider"
 Restart-Service certsvc
-certutil -ca.xchg exchange.cer     # the CA exchange certificate, signed by the Key Vault CA key
+certutil -CAInfo xchg              # the CA exchange certificate, signed by the Key Vault CA key
 ```
 
 Renewing an Enterprise CA certificate publishes the new certificate in Active Directory, so run
