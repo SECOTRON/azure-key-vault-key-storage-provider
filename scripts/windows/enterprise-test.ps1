@@ -788,10 +788,14 @@ function Invoke-DcDnssec {
         $r = Invoke-Native $cli @('install'); Assert ($r.Code -eq 0) "install failed: $($r.Output)"
       }
       Protect-KspConfigFolder $cfgDir
-      # Only dns.exe may create keys, only RSA (a Standard vault has no HSM keys), only there.
+      # dns.exe and this PowerShell (the create/delete check) may create keys, only RSA (a
+      # Standard vault has no HSM keys), only in the dedicated vault.
       $cfg = @{
         keys        = @{}
-        create      = @{ 'dns.exe' = @{ vault = $vault; kty = @('RSA'); prefix = 'dnssec-'; tags = @{ purpose = 'dnssec-ksk-test' } } }
+        create      = @{
+          'dns.exe'        = @{ vault = $vault; kty = @('RSA'); prefix = 'dnssec-'; tags = @{ purpose = 'dnssec-ksk-test' } }
+          'powershell.exe' = @{ vault = $vault; kty = @('RSA'); prefix = 'pwsh-' }
+        }
         # verbose: one event 500 per provider call, shown when a step fails.
         diagnostics = @{ event_log = $true; audit = $true; verbose = $true }
       }
@@ -800,7 +804,7 @@ function Invoke-DcDnssec {
       Restart-Service DNS -Force
       [void](Wait-Until { (Get-Service DNS).Status -eq 'Running' } 120 'the DNS server' 5)
       $r = Invoke-Native $cli @('status')
-      Assert ($r.Output -match 'Key creation: on for 1 process') "status does not report the create section: $($r.Output)"
+      Assert ($r.Output -match 'Key creation: on for 2 process') "status does not report the create section: $($r.Output)"
       "status exit $($r.Code); create section reported"
     }
 
@@ -886,6 +890,37 @@ function Invoke-DcDnssec {
       $r = Invoke-Native $cli @('status')
       Assert ($r.Output -match '([1-9]\d*) created key\(s\) recorded') "status reports no created key: $($r.Output)"
       "PowerShell opened '$($script:KskName)' (RSA 2048); status: $($Matches[1]) created key(s)"
+    }
+
+    Step 'Create, sign with and delete a key through CNG (deleted in Key Vault: the role has keys/delete)' {
+      Assert-NoEarlierFailure
+      $name = "akvksp-cng-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
+      $t0 = (Get-Date).AddSeconds(-1)
+      $p = [System.Security.Cryptography.CngKeyCreationParameters]::new()
+      $p.Provider = [System.Security.Cryptography.CngProvider]::new($ProviderName)
+      $p.KeyCreationOptions = [System.Security.Cryptography.CngKeyCreationOptions]::MachineKey
+      $p.Parameters.Add([System.Security.Cryptography.CngProperty]::new('Length', [BitConverter]::GetBytes([int]2048), [System.Security.Cryptography.CngPropertyOptions]::None))
+      $key = [System.Security.Cryptography.CngKey]::Create([System.Security.Cryptography.CngAlgorithm]::Rsa, $name, $p)
+      try {
+        $rsa = [System.Security.Cryptography.RSACng]::new($key)
+        $data = [Text.Encoding]::UTF8.GetBytes('akvksp create/delete check')
+        $sig = $rsa.SignData($data, [System.Security.Cryptography.HashAlgorithmName]::SHA256, [System.Security.Cryptography.RSASignaturePadding]::Pkcs1)
+        Assert $rsa.VerifyData($data, $sig, [System.Security.Cryptography.HashAlgorithmName]::SHA256, [System.Security.Cryptography.RSASignaturePadding]::Pkcs1) 'the signature does not verify with the public key'
+        $created = @(Get-KspEvent @(209) $t0 | Where-Object { $_.Message -match '^Created' -and $_.Message -match [regex]::Escape($name) })
+        Assert ($created.Count -eq 1) "expected one KeyCreated event for $name, found $($created.Count)"
+        [void]($created[0].Message -match 'keyVaultKey: (\S+)'); $kid = $Matches[1]
+        $key.Delete()
+      } finally { $key.Dispose() }
+      $deleted = @(Get-KspEvent @(209) $t0 | Where-Object { $_.Message -match 'deleted through CNG and in Key Vault' -and $_.Message -match [regex]::Escape($name) })
+      Assert ($deleted.Count -eq 1) "no KeyDeleted event for $name"
+      $gone = $false
+      try { [void](Invoke-RestMethod -Headers @{ Authorization = "Bearer $(Get-MiToken 'https://vault.azure.net')" } -Uri "$($kid)?api-version=7.4" -TimeoutSec 60) }
+      catch { $gone = ("$($_.Exception.Message)" -match '404|Not Found') }
+      Assert $gone "$kid is still in Key Vault"
+      $reopen = $null
+      try { $reopen = [System.Security.Cryptography.CngKey]::Open($name, [System.Security.Cryptography.CngProvider]::new($ProviderName), [System.Security.Cryptography.CngKeyOpenOptions]::MachineKey) } catch { }
+      Assert (-not $reopen) "$name still opens after deletion"
+      "created $kid, signed (verified), deleted: soft-deleted in Key Vault, name no longer opens"
     }
   } finally {
     if ($results | Where-Object { -not $_.Ok }) {

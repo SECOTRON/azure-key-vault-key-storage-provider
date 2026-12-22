@@ -18,7 +18,7 @@
 #                   storage without account keys/SAS, monitoring, dev test schedules; no
 #                   managed identities) + Role Based Access Control Administrator limited by
 #                   an ABAC condition to Key Vault Crypto Officer / Crypto User / Storage Blob
-#                   Data Contributor for service principals
+#                   Data Contributor / "AKV KSP CI Key Creator" for service principals
 #   tfstate container   Storage Blob Data Contributor (container scope only)
 #   keys vault      (infra/shared) Reader + Key Vault Reader + Role Based Access Control
 #                   Administrator limited to Key Vault Crypto User for service principals
@@ -44,6 +44,9 @@ APP_NAME="${APP_NAME:-secotron-akv-ksp-ci}"
 ENVIRONMENTS=(azure-vm-tests azure-vm-tests-pr)
 ALLOWED_VM_SIZES="${ALLOWED_VM_SIZES:-Standard_D2s_v7 Standard_D2s_v6 Standard_D2s_v5 Standard_D2as_v5 Standard_B2ms}"
 ROLE_NAME="AKV KSP CI test resources"
+# samples/roles/key-creator.json, assignable in the test resource group only: the domain
+# controller's identity creates the DNSSEC KSK in the run's dedicated vault with it.
+KEY_CREATOR_ROLE="AKV KSP CI Key Creator"
 
 say() { printf '==> %s\n' "$*"; }
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
@@ -170,6 +173,23 @@ else
   az role definition create --role-definition "$ROLE_FILE" -o none
 fi
 
+say "custom role '$KEY_CREATOR_ROLE'"
+KC_FILE=$(mktemp); trap 'rm -f "$ROLE_FILE" "$KC_FILE"' EXIT
+jq --arg name "$KEY_CREATOR_ROLE" --arg scope "$RG_ID" \
+  '.Name = $name | .AssignableScopes = [$scope] | .Description = "CI copy of samples/roles/key-creator.json (SECOTRON azure-key-vault-key-storage-provider). " + .Description' \
+  "$(dirname "$0")/../../samples/roles/key-creator.json" > "$KC_FILE"
+if [ -n "$(az role definition list --custom-role-only true --name "$KEY_CREATOR_ROLE" --scope "$RG_ID" --query '[0].name' -o tsv)" ]; then
+  az role definition update --role-definition "$KC_FILE" -o none
+else
+  az role definition create --role-definition "$KC_FILE" -o none
+fi
+KC_ID=""
+for _ in $(seq 1 12); do
+  KC_ID=$(az role definition list --custom-role-only true --name "$KEY_CREATOR_ROLE" --scope "$RG_ID" --query '[0].name' -o tsv)
+  [ -n "$KC_ID" ] && break; sleep 10
+done
+[ -n "$KC_ID" ] || die "role '$KEY_CREATOR_ROLE' not found after creating it"
+
 # ---- role assignments (exactly these; existing ones with another condition are replaced) --
 role_id() { az role definition list --name "$1" --scope "$2" --query "[0].name" -o tsv; }
 guids() { local out="" r; for r in "$@"; do out+="${out:+, }$(role_id "$r" /subscriptions/"$SUB")"; done; printf '%s' "$out"; }
@@ -178,7 +198,7 @@ abac() {
   local allowed=$1
   printf '%s' "((!(ActionMatches{'Microsoft.Authorization/roleAssignments/write'})) OR (@Request[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals {${allowed}} AND @Request[Microsoft.Authorization/roleAssignments:PrincipalType] StringEqualsIgnoreCase 'ServicePrincipal')) AND ((!(ActionMatches{'Microsoft.Authorization/roleAssignments/delete'})) OR (@Resource[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals {${allowed}} AND @Resource[Microsoft.Authorization/roleAssignments:PrincipalType] StringEqualsIgnoreCase 'ServicePrincipal'))"
 }
-RG_CONDITION=$(abac "$(guids 'Key Vault Crypto Officer' 'Key Vault Crypto User' 'Storage Blob Data Contributor')")
+RG_CONDITION=$(abac "$(guids 'Key Vault Crypto Officer' 'Key Vault Crypto User' 'Storage Blob Data Contributor'), ${KC_ID}")
 
 # ensure <role> <scope> [condition]: exactly one assignment of the role at exactly that scope.
 ensure() {
