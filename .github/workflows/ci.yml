@@ -341,6 +341,38 @@ jobs:
           } | summary
           failed_details "$SHELLCHECK" 'shellcheck findings' shellcheck.log 120
 
+  docs-site:
+    name: Docs site (Starlight, /ksp)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: ci/docs-site/package-lock.json
+      - name: Build the KSP section standalone (frontmatter, sidebar, links)
+        id: build
+        working-directory: ci/docs-site
+        env:
+          ASTRO_TELEMETRY_DISABLED: 1
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build 2>&1 | tee build.log
+      - name: Summary
+        if: always()
+        env:
+          BUILD: ${{ steps.build.outcome }}
+        run: |
+          . scripts/ci/summary.sh
+          {
+            printf '## Docs site\n\n| Check | Result |\n| --- | --- |\n'
+            check_row "Starlight build of docs/ under /ksp ($(find docs -name '*.md' ! -name '[A-Z]*' | wc -l | tr -d ' ') pages; links, frontmatter, sidebar.json)" "$BUILD"
+          } | summary
+          failed_details "$BUILD" 'build log' ci/docs-site/build.log 120
+
   workflows:
     name: Workflow security
     runs-on: ubuntu-latest
@@ -504,7 +536,7 @@ jobs:
   gate:
     name: CI gate
     if: always()
-    needs: [rust-linux, rust-windows, cross, coverage, deny, powershell, shell, workflows, infra, secrets, pr-title, dependency-review]
+    needs: [rust-linux, rust-windows, cross, coverage, deny, powershell, shell, docs-site, workflows, infra, secrets, pr-title, dependency-review]
     runs-on: ubuntu-latest
     permissions:
       contents: read

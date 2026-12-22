@@ -45,3 +45,17 @@ updates:
       prefix: ci
       include: scope
     labels: [dependencies, infra]
+
+  - package-ecosystem: npm
+    directory: /ci/docs-site
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: ci
+      include: scope
+    labels: [dependencies]
+    groups:
+      docs-site:
+        patterns: ["*"]
