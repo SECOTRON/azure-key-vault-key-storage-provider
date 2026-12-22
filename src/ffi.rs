@@ -900,7 +900,19 @@ unsafe extern "system" fn set_key_property(
         match &entry.obj {
             KeyObj::Template(t) => lock(t).set_property(&prop, value),
             KeyObj::Adopted(_, a) => lock(a).set_property(&prop, value),
-            KeyObj::Generated(g, k) if k.get().is_none() => lock(g).set_property(&prop, value),
+            KeyObj::Generated(g, k) if k.get().is_none() => {
+                let mut g = lock(g);
+                // The caller will not finalize after this: say why in the Event Log.
+                g.set_property(&prop, value).inspect_err(|e| {
+                    let why = format!(
+                        "the caller set {:?} to a value it does not support ({e})",
+                        diag::sanitize(&prop)
+                    );
+                    if let Ok(p) = PROVIDERS.get(hprov) {
+                        p.refuse_generation(&g.name, &why);
+                    }
+                })
+            }
             // Real keys are configured in Key Vault; only per-call UI hints are accepted.
             // A Windows security descriptor has nothing to protect here (access is Azure RBAC
             // plus the caller check); AD CS sets one on its CA keys and must not fail on it.
