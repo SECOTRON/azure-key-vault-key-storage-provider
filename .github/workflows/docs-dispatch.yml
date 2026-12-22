@@ -1,0 +1,31 @@
+name: Docs site rebuild
+
+# docs/ is the source of docs.secotron.eu/ksp. When it changes on main, ask the portal
+# (SECOTRON/docs) to rebuild now instead of at its daily fallback build.
+# Secret DOCS_DISPATCH_TOKEN: fine-grained token, resource owner SECOTRON, repository
+# SECOTRON/docs only, permission Contents: read and write (needed for repository_dispatch).
+on:
+  push:
+    branches: [main]
+    paths: ['docs/**']
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  dispatch:
+    name: Notify SECOTRON/docs
+    runs-on: ubuntu-latest
+    steps:
+      - name: repository_dispatch product-docs-updated
+        env:
+          GH_TOKEN: ${{ secrets.DOCS_DISPATCH_TOKEN }}
+        shell: bash
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::warning::DOCS_DISPATCH_TOKEN is not set: docs.secotron.eu picks this change up at its daily rebuild"
+            exit 0
+          fi
+          gh api repos/SECOTRON/docs/dispatches -f event_type=product-docs-updated \
+            -f 'client_payload[product]=ksp' -f "client_payload[sha]=$GITHUB_SHA"
+          echo "Asked SECOTRON/docs to rebuild docs.secotron.eu for $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
