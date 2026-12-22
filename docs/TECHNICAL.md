@@ -478,7 +478,10 @@ uses the same key without copying it.
 1. Create an RSA key (`--ops sign`; RSA 2048 for busy farms, see the limits below) and list it
    under `keys`, for example `"ADFS Token Signing T1"`.
 2. Add the SID of the AD FS service account (the gMSA: `(Get-ADServiceAccount <name>).SID`) to
-   `allowed_callers`. Do this on every farm node.
+   `allowed_callers`, give it read access to the configuration folder
+   (`icacls "$env:ProgramData\SECOTRON\AKV-KSP" /grant "*<SID>:(OI)(CI)RX"`) and restart AD FS
+   (`Restart-Service adfssrv`): a running process keeps the configuration it loaded, and refuses
+   the gMSA with event 207. Do this on every farm node.
 3. On every node, create a self-signed token-signing certificate on that key:
 
    ```text
@@ -497,7 +500,8 @@ uses the same key without copying it.
 
    `certreq -new -machine adfs.inf adfs.cer` (create it once, then import the same certificate
    on the other nodes: the key is the same Key Vault key).
-4. On the primary node:
+4. On the primary node, as a Domain Admin (the cmdlets read AD FS's key container in Active
+   Directory; as SYSTEM they fail with `0x8007200A`):
 
    ```powershell
    Set-AdfsProperties -AutoCertificateRollover $false

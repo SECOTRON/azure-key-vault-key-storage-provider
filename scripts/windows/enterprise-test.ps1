@@ -888,6 +888,16 @@ function Invoke-DcDnssec {
 # key (as an HSM vendor's AD FS guide does), AutoCertificateRollover off. The federation
 # metadata is signed with the token-signing key: its signature must verify with Key Vault's
 # public key. The token-decrypting certificate stays in software (decryption, sign-only provider).
+# Restarts AD FS and waits until it answers; a start can take minutes or fail once while the
+# federation service reloads its certificates.
+function Restart-AdfsService {
+  Stop-Service adfssrv -Force -ErrorAction SilentlyContinue
+  [void](Wait-Until {
+      if ((Get-Service adfssrv).Status -ne 'Running') { Start-Service adfssrv -ErrorAction Stop }
+      Get-AdfsProperties -ErrorAction Stop
+    } 600 'the AD FS service to start and answer' 20)
+}
+
 function Invoke-Adfs {
   $pkg = Get-TestPackage 'enterprise-pkg'
   $ent = Get-Content (Join-Path $pkg 'enterprise.json') -Raw | ConvertFrom-Json
@@ -979,9 +989,15 @@ function Invoke-Adfs {
     Step "Token-signing certificate on the existing Key Vault key '$adfsName'; the gMSA may use it" {
       Assert $script:FarmReady 'skipped: no AD FS farm'
       $cfg = Get-Content $cfgFile -Raw | ConvertFrom-Json
-      $callers = @($cfg.allowed_callers) + $script:GmsaSid | Select-Object -Unique
+      $callers = @(@($cfg.allowed_callers) | Where-Object { $_ }) + $script:GmsaSid | Select-Object -Unique
       $cfg | Add-Member -NotePropertyName allowed_callers -NotePropertyValue ([string[]]$callers) -Force
       $cfg | ConvertTo-Json -Depth 4 | Set-Content -Encoding ASCII $cfgFile
+      # AD FS runs as the gMSA: it reads the provider config (read only) and must load the new
+      # allowed_callers, which a provider reads once per process: restart AD FS now (event 207
+      # otherwise, when AD FS reloads its certificates in the running process).
+      & icacls.exe (Split-Path $cfgFile -Parent) /grant "*$($script:GmsaSid):(OI)(CI)RX" | Out-Null
+      Assert ($LASTEXITCODE -eq 0) "icacls (gMSA read) failed ($LASTEXITCODE)"
+      Restart-AdfsService
       $inf = Join-Path $pkg 'adfs.inf'; $cer = Join-Path $pkg 'adfs.cer'
       Remove-Item $cer -ErrorAction SilentlyContinue
       @"
@@ -1029,8 +1045,7 @@ Get-AdfsCertificate -CertificateType Token-Signing | Where-Object Thumbprint -ne
 "@ | Set-Content -Encoding ASCII $ps1
       $r = Invoke-NativeAs $cred "$env:windir\System32\WindowsPowerShell\v1.0\powershell.exe" @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $ps1) 300
       Assert ($r.Code -eq 0 -and $r.Output -match 'done') "AD FS certificate change as $($cred.UserName) failed ($($r.Code)): $($r.Output)"
-      Restart-Service adfssrv -Force
-      [void](Wait-Until { Get-AdfsProperties -ErrorAction Stop } 300 'the AD FS service after the change' 15)
+      Restart-AdfsService
       $primary = @(Get-AdfsCertificate -CertificateType Token-Signing | Where-Object IsPrimary)
       Assert ($primary.Count -eq 1 -and $primary[0].Thumbprint -eq $t) "primary token-signing certificate: $($primary.Thumbprint -join ', ')"
       "primary token-signing certificate $t"
