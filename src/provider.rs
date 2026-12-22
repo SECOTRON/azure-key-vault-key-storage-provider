@@ -400,29 +400,56 @@ impl Provider {
             && self.generated_uri(name).is_some()
     }
 
-    /// `NCryptDeleteKey` of a created key: forgets the name (no process finds it any more);
-    /// the Key Vault key stays, since this provider never deletes in Key Vault.
-    pub fn forget_generated(&self, name: &str) -> Result<(), KspError> {
+    /// `NCryptDeleteKey` of a created key: deletes it in Key Vault (soft delete: recoverable
+    /// for the vault's retention period, and never purged by this provider) and forgets the
+    /// name. If the identity may not delete keys (the least-privilege role), the Key Vault key
+    /// is kept and only the name is forgotten, so callers that roll keys over still work. A
+    /// Key Vault outage fails the call and keeps everything, so the caller can retry.
+    pub fn delete_generated(&self, name: &str) -> Result<(), KspError> {
         let uri = self
             .generated_uri(name)
             .ok_or_else(|| KspError::BadKeyset(name.to_string()))?;
+        let with_name = |mut ev: Event| {
+            ev = ev
+                .prop("process", diag::sanitize(&self.process))
+                .prop("keyVaultKey", uri.clone());
+            if diag::audit_enabled() {
+                ev = ev.prop("key", diag::sanitize(name));
+            }
+            ev
+        };
+        let deleted = self.backend.delete_key(&uri).inspect_err(|e| {
+            diag::emit(with_name(Event::new(
+                diag::id::KEY_CREATE_FAILED,
+                "KeyDeleteFailed",
+                Level::Error,
+                format!("A created key could not be deleted in Key Vault ({e}); nothing changed."),
+            )))
+        })?;
         self.generated.remove(name).map_err(KspError::Internal)?;
-        let mut ev = Event::new(
-            diag::id::KEY_CREATED,
-            "KeyForgotten",
-            Level::Info,
-            format!(
-                "A created key was deleted through CNG: its name no longer opens it. The Key \
-                 Vault key {uri} was kept (this provider never deletes in Key Vault); disable or \
-                 delete it there when it is no longer needed."
-            ),
-        )
-        .prop("process", diag::sanitize(&self.process))
-        .prop("keyVaultKey", uri);
-        if diag::audit_enabled() {
-            ev = ev.prop("key", diag::sanitize(name));
-        }
-        diag::emit(ev);
+        diag::emit(with_name(if deleted {
+            Event::new(
+                diag::id::KEY_CREATED,
+                "KeyDeleted",
+                Level::Info,
+                format!(
+                    "A created key was deleted through CNG and in Key Vault: {uri} is soft-deleted \
+                     (recoverable during the vault's retention period)."
+                ),
+            )
+        } else {
+            Event::new(
+                diag::id::KEY_CREATED,
+                "KeyForgotten",
+                Level::Warning,
+                format!(
+                    "A created key was deleted through CNG: its name no longer opens it. The \
+                     identity may not delete keys in Key Vault, so {uri} was kept; disable or \
+                     delete it there, or grant Microsoft.KeyVault/vaults/keys/delete if CNG \
+                     deletes should remove keys from Key Vault."
+                ),
+            )
+        }));
         Ok(())
     }
 
@@ -1671,7 +1698,7 @@ mod tests {
     }
 
     #[test]
-    fn deleting_a_created_key_forgets_the_name_and_keeps_the_key_vault_key() {
+    fn deleting_a_created_key_deletes_it_in_key_vault_when_allowed() {
         use crate::diag::testing::Collect;
         let (backend, generated, p) = creating("");
         let key = p
@@ -1680,9 +1707,53 @@ mod tests {
         assert!(p.is_generated(GUID));
         assert!(!p.is_generated("CA"));
         let sink = Arc::new(Collect::default());
-        diag::with_local_sinks(vec![sink.clone()], || p.forget_generated(GUID)).unwrap();
+        diag::with_local_sinks(vec![sink.clone()], || p.delete_generated(GUID)).unwrap();
         assert_eq!(generated.uri(GUID), None);
         assert!(p.open_key(GUID).is_err());
+        let in_vault = |uri: &str| backend.named.lock().unwrap().values().any(|k| k.kid == uri);
+        assert!(!in_vault(&key.uri), "deleted in Key Vault");
+        let ev = sink.events();
+        assert!(
+            ev[0].id == diag::id::KEY_CREATED
+                && ev[0].name == "KeyDeleted"
+                && ev[0].text().contains(&key.uri),
+            "{ev:?}"
+        );
+        assert!(matches!(
+            p.delete_generated(GUID),
+            Err(KspError::BadKeyset(_))
+        ));
+        // Keys listed in config.json are never deleted through this path.
+        assert!(matches!(
+            p.delete_generated("CA"),
+            Err(KspError::BadKeyset(_))
+        ));
+    }
+
+    #[test]
+    fn without_delete_rights_the_name_is_forgotten_and_the_key_kept() {
+        use crate::diag::testing::Collect;
+        let backend = Arc::new(FakeBackend::default().without_delete());
+        let config = Config::load(&format!(
+            r#"{{"keys":{{}},"create":{{"*":{{"vault":"{VAULT}","kty":["RSA"]}}}}}}"#
+        ))
+        .unwrap();
+        let generated = Arc::new(crate::created::Memory::default());
+        // "*": any process the caller check allows.
+        let p = Provider::with_created(
+            backend.clone(),
+            config,
+            Arc::new(crate::created::Memory::default()),
+        )
+        .with_generated(generated.clone())
+        .as_process("certreq.exe");
+        assert_eq!(p.creation(GUID), Creation::Generate);
+        let key = p
+            .generate(&p.start_generation(GUID, "RSA", false).unwrap())
+            .unwrap();
+        let sink = Arc::new(Collect::default());
+        diag::with_local_sinks(vec![sink.clone()], || p.delete_generated(GUID)).unwrap();
+        assert_eq!(generated.uri(GUID), None);
         assert!(
             backend
                 .named
@@ -1690,21 +1761,15 @@ mod tests {
                 .unwrap()
                 .values()
                 .any(|k| k.kid == key.uri),
-            "kept in Key Vault"
+            "kept"
         );
         let ev = sink.events();
         assert!(
-            ev[0].id == diag::id::KEY_CREATED && ev[0].text().contains(&key.uri),
+            ev[0].name == "KeyForgotten"
+                && ev[0].level == Level::Warning
+                && ev[0].text().contains("keys/delete"),
             "{ev:?}"
         );
-        assert!(matches!(
-            p.forget_generated(GUID),
-            Err(KspError::BadKeyset(_))
-        ));
-        assert!(matches!(
-            p.forget_generated("CA"),
-            Err(KspError::BadKeyset(_))
-        ));
     }
 
     #[test]

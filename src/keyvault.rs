@@ -313,6 +313,7 @@ fn agent_config(use_env_proxy: bool) -> ureq::Agent {
 enum Method<'a> {
     Get,
     Post(&'a str),
+    Delete,
 }
 
 impl KeyVaultBackend {
@@ -492,6 +493,14 @@ impl KeyVaultBackend {
                 Method::Get => self
                     .agent
                     .get(url)
+                    .header("Authorization", &auth)
+                    .config()
+                    .timeout_global(timeout)
+                    .build()
+                    .call(),
+                Method::Delete => self
+                    .agent
+                    .delete(url)
                     .header("Authorization", &auth)
                     .config()
                     .timeout_global(timeout)
@@ -916,6 +925,28 @@ impl SignBackend for KeyVaultBackend {
         }
         self.named_key(&kr, &resp)
     }
+
+    fn delete_key(&self, kid: &str) -> Result<bool, BackendError> {
+        let kr = KeyRef::parse(kid, self.allow_insecure)?;
+        // DELETE {vault}/keys/{name}: the whole key, not one version.
+        let base = match &kr.version {
+            Some(v) => kr
+                .base
+                .strip_suffix(&format!("/{v}"))
+                .unwrap_or(&kr.base)
+                .to_string(),
+            None => kr.base.clone(),
+        };
+        let url = format!("{base}?api-version={API_VERSION}");
+        let (status, body) = self.send(&kr, &url, &Method::Delete, Deadline::after(self.budget))?;
+        match status {
+            // Gone already counts as deleted.
+            200 | 404 => Ok(true),
+            // Least privilege (no keys/delete): the caller keeps the key, no access-denied alarm.
+            403 => Ok(false),
+            _ => Err(self.error_for(status, &body, &base)),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1099,6 +1130,30 @@ mod tests {
             assert!(b.find_key(&m.base, bad).is_err(), "{bad:?}");
             assert!(b.create_key(&m.base, bad, &spec, &tags).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn deletes_whole_keys_and_reports_missing_rights() {
+        let m = Mock::start(|_, r| match r.target.as_str() {
+            t if t.starts_with("/keys/denied?") => {
+                json(403, r#"{"error":{"code":"Forbidden","message":"no"}}"#)
+            }
+            t if t.starts_with("/keys/gone?") => {
+                json(404, r#"{"error":{"code":"KeyNotFound","message":"no"}}"#)
+            }
+            _ => json(200, "{}"),
+        });
+        let b = backend();
+        assert!(b.delete_key(&format!("{}/keys/k/v1", m.base)).unwrap());
+        let r = m.requests().pop().unwrap();
+        assert_eq!(
+            (r.method.as_str(), r.target.as_str()),
+            ("DELETE", "/keys/k?api-version=7.4")
+        );
+        assert!(b.delete_key(&format!("{}/keys/gone/v1", m.base)).unwrap());
+        let (denied, ev) = with_events(|| b.delete_key(&format!("{}/keys/denied/v1", m.base)));
+        assert!(!denied.unwrap());
+        assert!(ev.is_empty(), "no access-denied alarm: {ev:?}");
     }
 
     #[test]

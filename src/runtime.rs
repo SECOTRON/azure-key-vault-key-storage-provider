@@ -46,6 +46,9 @@ impl SignBackend for Failed {
     ) -> Result<NamedKey, BackendError> {
         Err(BackendError::Unavailable(self.0.clone()))
     }
+    fn delete_key(&self, _: &str) -> Result<bool, BackendError> {
+        Err(BackendError::Unavailable(self.0.clone()))
+    }
 }
 
 static KEY_VAULT: Mutex<Option<Arc<dyn SignBackend>>> = Mutex::new(None);
@@ -121,6 +124,9 @@ impl SignBackend for Deferred {
         tags: &[(String, String)],
     ) -> Result<NamedKey, BackendError> {
         backend(&self.0).create_key(vault, name, spec, tags)
+    }
+    fn delete_key(&self, kid: &str) -> Result<bool, BackendError> {
+        backend(&self.0).delete_key(kid)
     }
 }
 
