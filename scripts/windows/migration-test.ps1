@@ -290,6 +290,7 @@ if ($Phase -eq 'prepare') {
       -Body ([Text.Encoding]::ASCII.GetBytes($env:AKVKSP_PFX_PASSWORD)) | Out-Null
   }
 } else {
+  $script:ConvertStart = Get-Date
   $jwk = $null
   Step 'The imported Key Vault key is the CA key' {
     Assert $KeyUri 'no -KeyUri'
@@ -321,7 +322,7 @@ if ($Phase -eq 'prepare') {
     Assert ($r.Output -notmatch 'CertUtil: .*FAILED') 'a certutil command failed'
     Assert (Test-SignedBy (New-Crl) $script:jwk) 'CRL not signed by the Key Vault key'
     Assert (Test-SignedBy (Request-Certificate 'after') $script:jwk) 'new certificate not signed by the Key Vault key'
-    $err = @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'SECOTRON-AKV-KSP'; Level = 2; StartTime = (Get-Date).AddMinutes(-10) } -ErrorAction SilentlyContinue)
+    $err = @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'SECOTRON-AKV-KSP'; Level = 2; StartTime = $script:ConvertStart } -ErrorAction SilentlyContinue)
     Assert ($err.Count -eq 0) "provider errors: $(($err | ForEach-Object { "$($_.Id) $($_.Message)" }) -join ' | ')"
   }
 
