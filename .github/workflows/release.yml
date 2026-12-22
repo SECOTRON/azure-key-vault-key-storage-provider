@@ -225,7 +225,8 @@ jobs:
         run: |
           $stage = "dist/secotron-akv-ksp-$env:VERSION-x64"
           New-Item -ItemType Directory -Force $stage | Out-Null
-          Copy-Item signed/secotron_akv_ksp.dll, signed/secotron-akv-ksp.exe, README.md, LICENSE, NOTICE, TROUBLESHOOTING.md, packaging/config.example.json $stage
+          Copy-Item signed/secotron_akv_ksp.dll, signed/secotron-akv-ksp.exe, README.md, LICENSE, NOTICE, packaging/config.example.json $stage
+          Copy-Item docs/operations/troubleshooting.md "$stage/TROUBLESHOOTING.md"
           Compress-Archive -Path "$stage/*" -DestinationPath "$stage.zip"
           Remove-Item -Recurse $stage
       - name: SBOM
