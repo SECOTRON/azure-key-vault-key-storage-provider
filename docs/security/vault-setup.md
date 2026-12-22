@@ -45,7 +45,8 @@ keys, a right that can only be granted on a whole vault. So:
 - **Role** on that vault: the [`KSP Key Creator`](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/blob/main/samples/roles/key-creator.json)
   custom role, with only `keys/create/action`, `keys/read`, `keys/sign/action`,
   `keys/verify/action` and `keys/delete`. No purge, backup, restore, import, update, encrypt or
-  decrypt. Remove `keys/delete` to keep every created key: deleting through CNG then fails and
+  decrypt (add `keys/decrypt/action` only where created RSA keys must decrypt). Remove
+  `keys/delete` to keep every created key: deleting through CNG then fails and
   changes nothing. With purge protection on, a deleted key stays recoverable for the retention
   period.
 - **Cost**: Standard (software keys) only bills operations, about $0.03 per 10,000; a Premium HSM

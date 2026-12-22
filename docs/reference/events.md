@@ -5,7 +5,7 @@ description: "Event Log ids, levels and alerts, Application Insights and the Key
 
 Application log, source **`SECOTRON-AKV-KSP`**. Warnings and errors are limited to one per id per
 minute. Events never contain key material, digests or signatures; key names appear only with
-`audit` (204, 205, 206, 207, 208, 209, 210, 211, 410) or `verbose` (500). Names supplied by callers are stripped of
+`audit` (204, 205, 206, 207, 208, 209, 210, 211, 410, 420) or `verbose` (500). Names supplied by callers are stripped of
 control characters and cut at 128 characters.
 
 | Id | Level | Meaning | Alert? |
@@ -26,7 +26,9 @@ control characters and cut at 128 characters.
 | 211 | Error | Creating a key in Key Vault, recording it, or deleting it failed (Key Vault error, a key of that name made for something else) | ✅ |
 | 300 | Error | Could not get a token (managed identity / service principal) | ✅ |
 | 400 | Error | A signing operation failed | ✅ |
+| 401 | Error | An RSA decryption through Key Vault failed | ✅ |
 | 410 | Info | Signature created (`audit` only) | |
+| 420 | Info | Decryption completed (`audit` only) | |
 | 500 | Verbose | Trace of each CNG call (`verbose` only) | |
 | 900 | Error | Unexpected internal error, failed safely | ✅ |
 

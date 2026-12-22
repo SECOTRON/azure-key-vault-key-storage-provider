@@ -105,7 +105,8 @@ Vault** when the caller finalizes it (`NCryptFinalizeKey`).
   by `-`; when that changed the name, the first 8 hex digits of its SHA-256 are appended so
   different names never collide (`{EE60E711-…}` → `dnssec-EE60E711-…-1a2b3c4d`). Tags `cng-name`,
   `host`, `process` and `created-by` record where it came from.
-- **Usage**: sign and verify only, never exportable.
+- **Usage**: sign and verify, never exportable. RSA keys get `encrypt` / `decrypt` too when the
+  caller asks for decryption (`NCRYPT_KEY_USAGE_PROPERTY`); EC keys only sign.
 - **Recorded** in `HKLM\SOFTWARE\SECOTRON\AKV-KSP\GeneratedKeys` (value: CNG name, data:
   versioned key id), so every process opens it by name from then on. Removing the vault from
   `create` hides its keys again.

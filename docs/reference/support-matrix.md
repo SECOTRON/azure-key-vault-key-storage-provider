@@ -34,7 +34,9 @@ infrastructure: please [try it and tell us](../testers-wanted.md).
 | Windows Server 2016 | ❌ not supported |
 | Creating keys | ✅ opt-in for listed processes ([`create`](configuration.md#key-creation)), in a dedicated vault; otherwise create (or [import](../setups/adcs-migrate-existing-ca.md)) keys in Key Vault itself (a create request for a configured name [adopts that key](../setups/adcs-ca-renewal.md#new-key)) |
 | Importing or exporting private keys | ❌ by design |
-| Decryption / key archival (KRA) | ❌ sign-only provider |
+| RSA decryption (`RSA-OAEP-256`, `RSA-OAEP`, `RSA1_5`) | 🧪 unit-tested: through Key Vault when the key's `key_ops` and the identity's role allow `decrypt`; encryption locally. No OAEP label |
+| Key agreement (ECDH) | ❌ Key Vault has no key agreement operation |
+| Key archival (KRA) | ❌ not tested |
 
 ² Every build is tested on real Azure VMs with the full AD CS suite, see [the test setup](how-it-is-tested.md).
 Implemented but not yet validated on real infrastructure? It says **🧪 testers wanted**: please
