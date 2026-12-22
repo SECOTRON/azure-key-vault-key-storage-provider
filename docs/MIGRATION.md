@@ -175,17 +175,18 @@ Export-Certificate -Cert $cert -FilePath "$env:TEMP\ca.cer" | Out-Null
 Stop-Service certsvc
 certutil -delstore My $cert.Thumbprint          # the certificate only; the key stays
 Import-Certificate -FilePath "$env:TEMP\ca.cer" -CertStoreLocation Cert:\LocalMachine\My | Out-Null
-certutil -repairstore -csp $ksp My $cert.Thumbprint
+certutil -f -repairstore -csp $ksp My $cert.Thumbprint
 certutil -setreg CA\CSP\Provider $ksp
 Start-Service certsvc
 ```
 
 `-repairstore` only rebinds a certificate that has no working key yet, hence the remove and re-add
 with `Import-Certificate`, which adds it without a key binding (`certutil -addstore` would bind
-the local key again). It then finds the key in the provider by its public key and checks it
-(*"Signature test passed"*, *"-repairstore command completed successfully"*). If it fails, the URI
-in `config.json` points at another key: fix that, run the last three `certutil` lines again, then
-start the service.
+the local key again), and `-f`: without it `-repairstore` stops with `CRYPT_E_EXISTS` while the
+local key still exists (HSM vendors' AD CS guides use the same `-f -repairstore -csp`). It then
+finds the key in the provider by its public key and checks it (*"Signature test passed"*,
+*"-repairstore command completed successfully"*). If it fails, the URI in `config.json` points at
+another key: fix that, run the last three `certutil` lines again, then start the service.
 
 ### 6. Verify
 
@@ -228,7 +229,7 @@ Export-Certificate -Cert $cert -FilePath "$env:TEMP\ca.cer" | Out-Null
 Stop-Service certsvc
 certutil -delstore My $cert.Thumbprint
 Import-Certificate -FilePath "$env:TEMP\ca.cer" -CertStoreLocation Cert:\LocalMachine\My | Out-Null
-certutil -repairstore -csp $ksp My $cert.Thumbprint
+certutil -f -repairstore -csp $ksp My $cert.Thumbprint
 certutil -setreg CA\CSP\Provider $ksp
 Start-Service certsvc
 ```
