@@ -1,7 +1,7 @@
 //! Platform-neutral provider logic. The FFI layer (`ffi`) is a thin shim over this.
 
 use crate::access;
-use crate::backend::{HashAlg, NewKeySpec, SigScheme, SignBackend};
+use crate::backend::{DecryptScheme, HashAlg, KeyUsage, NewKeySpec, SigScheme, SignBackend};
 use crate::config::{Config, CreatePolicy};
 use crate::created::{self, CreatedKeys};
 use crate::der::{self, Curve, PublicKey};
@@ -10,8 +10,9 @@ use crate::error::KspError;
 use crate::wide::to_wide_bytes;
 use std::sync::Arc;
 use windows_sys::Win32::Security::Cryptography::{
-    BCRYPT_PAD_PKCS1, BCRYPT_PAD_PSS, NCRYPT_ALLOW_SIGNING_FLAG, NCRYPT_IMPL_HARDWARE_FLAG,
-    NCRYPT_MACHINE_KEY_FLAG, NCRYPT_SILENT_FLAG,
+    BCRYPT_PAD_PKCS1, BCRYPT_PAD_PSS, NCRYPT_ALLOW_ALL_USAGES, NCRYPT_ALLOW_DECRYPT_FLAG,
+    NCRYPT_ALLOW_SIGNING_FLAG, NCRYPT_IMPL_HARDWARE_FLAG, NCRYPT_MACHINE_KEY_FLAG,
+    NCRYPT_PAD_OAEP_FLAG, NCRYPT_PAD_PKCS1_FLAG, NCRYPT_SILENT_FLAG,
 };
 
 pub const PROVIDER_NAME: &str = "SECOTRON Azure Key Vault Key Storage Provider";
@@ -166,12 +167,14 @@ impl Provider {
     fn fetch(&self, name: &str, uri: &str) -> Result<Key, KspError> {
         let spki = self.backend.public_key_spki(uri)?;
         let public = der::parse_spki(&spki)?;
-        Ok(Key {
-            backend: Arc::clone(&self.backend),
-            name: name.to_string(),
-            uri: uri.to_string(),
+        let usage = self.backend.key_usage(uri);
+        Ok(Key::new(
+            Arc::clone(&self.backend),
+            name.to_string(),
+            uri.to_string(),
             public,
-        })
+            usage,
+        ))
     }
 
     /// Checks that the caller may use keys, resolves a CNG key name through the config and
@@ -349,12 +352,13 @@ impl Provider {
             }
         };
         let public = der::parse_spki(&made.spki)?;
-        let key = Key {
-            backend: Arc::clone(&self.backend),
-            name: g.name.clone(),
-            uri: made.kid.clone(),
+        let key = Key::new(
+            Arc::clone(&self.backend),
+            g.name.clone(),
+            made.kid.clone(),
             public,
-        };
+            spec_usage(&spec),
+        );
         if let Err(why) = g.matches(&key) {
             fail(format!("{kv_name} is {why}, not what was requested"));
             return Err(KspError::Internal(format!(
@@ -607,11 +611,13 @@ impl Generation {
             })?;
         let bits = self.template.length.unwrap_or(self.template.lengths().3);
         let kty = kty.as_str();
+        let key_ops = self.key_ops()?;
         Ok(if rsa {
             NewKeySpec {
                 kty,
                 key_size: Some(bits),
                 crv: None,
+                key_ops,
             }
         } else {
             NewKeySpec {
@@ -622,8 +628,33 @@ impl Generation {
                     "ECDSA_P384" => "P-384",
                     _ => "P-521",
                 }),
+                key_ops,
             }
         })
+    }
+
+    /// Key Vault `key_ops` for the caller's NCRYPT_KEY_USAGE_PROPERTY: signing when it is not
+    /// set (least privilege), decryption only when asked for and only for RSA. Key agreement
+    /// alone is refused: Key Vault has no key agreement operation.
+    fn key_ops(&self) -> Result<Vec<&'static str>, String> {
+        let rsa = self.template.algorithm == "RSA";
+        let usage = self.template.usage.unwrap_or(NCRYPT_ALLOW_SIGNING_FLAG);
+        let all = usage & NCRYPT_ALLOW_ALL_USAGES == NCRYPT_ALLOW_ALL_USAGES;
+        let mut ops = Vec::new();
+        if all || usage & NCRYPT_ALLOW_SIGNING_FLAG != 0 {
+            ops.extend(["sign", "verify"]);
+        }
+        if rsa && (all || usage & NCRYPT_ALLOW_DECRYPT_FLAG != 0) {
+            ops.extend(["encrypt", "decrypt"]);
+        }
+        if ops.is_empty() {
+            return Err(format!(
+                "key usage 0x{usage:X} is not available for a {} key in Key Vault (it signs, \
+                 and decrypts with RSA; it has no key agreement)",
+                self.template.algorithm
+            ));
+        }
+        Ok(ops)
     }
 
     /// Whether a Key Vault key is what was requested; `Err` describes it if not.
@@ -634,6 +665,59 @@ impl Generation {
         } else {
             Err(format!("{} {} bits", key.algorithm(), key.bits()))
         }
+    }
+}
+
+/// What a created key may do, from the `key_ops` it was created with.
+fn spec_usage(spec: &NewKeySpec) -> KeyUsage {
+    KeyUsage {
+        sign: spec.key_ops.contains(&"sign"),
+        decrypt: spec.key_ops.contains(&"decrypt"),
+    }
+}
+
+/// NCRYPT_KEY_USAGE_PROPERTY value for a key.
+fn usage_flags(usage: KeyUsage) -> u32 {
+    let mut v = 0;
+    if usage.sign {
+        v |= NCRYPT_ALLOW_SIGNING_FLAG;
+    }
+    if usage.decrypt {
+        v |= NCRYPT_ALLOW_DECRYPT_FLAG;
+    }
+    v
+}
+
+/// The Key Vault scheme for an NCryptDecrypt request: `flags` without NCRYPT_SILENT_FLAG,
+/// `oaep_hash` the `pszAlgId` of BCRYPT_OAEP_PADDING_INFO, `label_len` its `cbLabel`.
+pub fn decrypt_scheme(
+    flags: u32,
+    oaep_hash: Option<&str>,
+    label_len: u32,
+) -> Result<DecryptScheme, KspError> {
+    match flags & !NCRYPT_SILENT_FLAG {
+        NCRYPT_PAD_OAEP_FLAG => {
+            if label_len != 0 {
+                return Err(KspError::NotSupported("an OAEP label (Key Vault has none)"));
+            }
+            match oaep_hash {
+                Some("SHA1") => Ok(DecryptScheme::OaepSha1),
+                Some("SHA256") => Ok(DecryptScheme::OaepSha256),
+                Some(_) => Err(KspError::NotSupported(
+                    "OAEP hash (Key Vault: SHA1 or SHA256)",
+                )),
+                None => Err(KspError::InvalidParameter(
+                    "OAEP needs BCRYPT_OAEP_PADDING_INFO with pszAlgId",
+                )),
+            }
+        }
+        NCRYPT_PAD_PKCS1_FLAG => Ok(DecryptScheme::Pkcs1),
+        0 => Err(KspError::InvalidParameter(
+            "RSA decryption needs a padding flag",
+        )),
+        _ => Err(KspError::NotSupported(
+            "padding (Key Vault: OAEP or PKCS#1)",
+        )),
     }
 }
 
@@ -683,9 +767,72 @@ pub struct Key {
     pub name: String,
     pub uri: String,
     pub public: PublicKey,
+    /// From the Key Vault key's `key_ops`; EC keys never decrypt.
+    pub usage: KeyUsage,
 }
 
 impl Key {
+    fn new(
+        backend: Arc<dyn SignBackend>,
+        name: String,
+        uri: String,
+        public: PublicKey,
+        usage: KeyUsage,
+    ) -> Self {
+        let rsa = matches!(public, PublicKey::Rsa { .. });
+        Self {
+            backend,
+            name,
+            uri,
+            public,
+            usage: KeyUsage {
+                decrypt: usage.decrypt && rsa,
+                ..usage
+            },
+        }
+    }
+
+    /// Decrypts an RSA ciphertext in Key Vault (`scheme` from `decrypt_scheme`).
+    pub fn decrypt(&self, ciphertext: &[u8], scheme: DecryptScheme) -> Result<Vec<u8>, KspError> {
+        if !matches!(self.public, PublicKey::Rsa { .. }) {
+            return Err(KspError::NotSupported("decryption with an EC key"));
+        }
+        if !self.usage.decrypt {
+            return Err(KspError::NotSupported(
+                "the Key Vault key does not allow decrypt (key_ops)",
+            ));
+        }
+        if ciphertext.len() != self.signature_len() {
+            return Err(KspError::InvalidParameter(
+                "ciphertext length differs from the key length",
+            ));
+        }
+        let started = std::time::Instant::now();
+        let plain = self.backend.decrypt(&self.uri, scheme, ciphertext);
+        let ms = started.elapsed().as_secs_f64() * 1000.0;
+        let mut ev = match &plain {
+            Ok(_) => Event::new(
+                diag::id::DECRYPT_AUDIT,
+                "DecryptCompleted",
+                Level::Info,
+                "Decryption completed.",
+            ),
+            Err(e) => Event::new(
+                diag::id::DECRYPT_FAILED,
+                "DecryptFailed",
+                Level::Error,
+                format!("Decryption failed: {e}"),
+            ),
+        }
+        .prop("scheme", format!("{scheme:?}"))
+        .measure("durationMs", ms);
+        if diag::audit_enabled() {
+            ev = ev.prop("key", self.name.clone());
+        }
+        diag::emit(ev);
+        Ok(plain?)
+    }
+
     pub fn bits(&self) -> u32 {
         match &self.public {
             PublicKey::Rsa { modulus, .. } => der::bit_length(modulus),
@@ -710,7 +857,7 @@ impl Key {
             PROP_ALGORITHM_GROUP => Ok(to_wide_bytes(self.algorithm_group())),
             PROP_ALGORITHM => Ok(to_wide_bytes(self.algorithm())),
             PROP_LENGTH => Ok(u32_bytes(self.bits())),
-            PROP_KEY_USAGE => Ok(u32_bytes(NCRYPT_ALLOW_SIGNING_FLAG)),
+            PROP_KEY_USAGE => Ok(u32_bytes(usage_flags(self.usage))),
             PROP_NAME | PROP_UNIQUE_NAME => Ok(to_wide_bytes(&self.name)),
             PROP_EXPORT_POLICY => Ok(u32_bytes(0)), // never exportable
             PROP_PROVIDER_HANDLE => Ok(provider_handle.to_le_bytes().to_vec()),
@@ -772,6 +919,11 @@ impl Key {
         flags: u32,
         rsa_alg: Option<&str>,
     ) -> Result<Vec<u8>, KspError> {
+        if !self.usage.sign {
+            return Err(KspError::NotSupported(
+                "the Key Vault key does not allow sign (key_ops)",
+            ));
+        }
         let rsa = matches!(self.public, PublicKey::Rsa { .. });
         match flags & !NCRYPT_SILENT_FLAG {
             BCRYPT_PAD_PKCS1 if rsa => {}
@@ -838,6 +990,8 @@ impl Key {
 pub struct Template {
     pub algorithm: &'static str,
     length: Option<u32>,
+    /// NCRYPT_KEY_USAGE_PROPERTY, if the caller set it.
+    usage: Option<u32>,
 }
 
 impl Template {
@@ -850,6 +1004,7 @@ impl Template {
         Ok(Self {
             algorithm,
             length: None,
+            usage: None,
         })
     }
 
@@ -882,7 +1037,7 @@ impl Template {
             PROP_LENGTH => Ok(u32_bytes(self.length.unwrap_or(default))),
             PROP_ALGORITHM => Ok(to_wide_bytes(self.algorithm)),
             PROP_ALGORITHM_GROUP => Ok(to_wide_bytes(self.group())),
-            PROP_KEY_USAGE => Ok(u32_bytes(NCRYPT_ALLOW_SIGNING_FLAG)),
+            PROP_KEY_USAGE => Ok(u32_bytes(self.usage.unwrap_or(NCRYPT_ALLOW_SIGNING_FLAG))),
             PROP_EXPORT_POLICY => Ok(u32_bytes(0)),
             PROP_KEY_TYPE => Ok(u32_bytes(NCRYPT_MACHINE_KEY_FLAG)),
             PROP_SECURITY_DESCR_SUPPORT => Ok(u32_bytes(0)),
@@ -913,7 +1068,11 @@ impl Template {
             // Keys are never exportable.
             PROP_EXPORT_POLICY if as_u32()? == 0 => Ok(()),
             PROP_EXPORT_POLICY => Err(KspError::NotSupported("exportable keys")),
-            PROP_KEY_USAGE | PROP_USE_CONTEXT | PROP_WINDOW_HANDLE | "Security Descr" => Ok(()),
+            PROP_KEY_USAGE => {
+                self.usage = Some(as_u32()?);
+                Ok(())
+            }
+            PROP_USE_CONTEXT | PROP_WINDOW_HANDLE | "Security Descr" => Ok(()),
             _ => Err(KspError::NotSupported("unknown key property")),
         }
     }
@@ -1130,7 +1289,8 @@ mod tests {
         let (_, p) = setup();
         let k = p.open_key("RsaCA").unwrap();
         assert_eq!(k.property(PROP_LENGTH, 7).unwrap(), 2048u32.to_le_bytes());
-        assert_eq!(k.property(PROP_KEY_USAGE, 7).unwrap(), 2u32.to_le_bytes());
+        // key_ops absent (the fake): RSA signs and decrypts.
+        assert_eq!(k.property(PROP_KEY_USAGE, 7).unwrap(), 3u32.to_le_bytes());
         assert_eq!(
             k.property(PROP_EXPORT_POLICY, 7).unwrap(),
             0u32.to_le_bytes()
@@ -1516,7 +1676,8 @@ mod tests {
             &NewKeySpec {
                 kty: "RSA-HSM",
                 key_size: Some(2048),
-                crv: None
+                crv: None,
+                key_ops: vec!["sign", "verify"],
             }
         );
         let tag = |k: &str| tags.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
@@ -1586,7 +1747,8 @@ mod tests {
             NewKeySpec {
                 kty: "EC",
                 key_size: None,
-                crv: Some("P-256")
+                crv: Some("P-256"),
+                key_ops: vec!["sign", "verify"],
             }
         );
         // Not an allowed family, or not a signing algorithm: event 210.
@@ -1767,6 +1929,154 @@ mod tests {
                 && ev[0].level == Level::Warning
                 && ev[0].text().contains("keys/delete"),
             "{ev:?}"
+        );
+    }
+
+    #[test]
+    fn decryption_goes_to_key_vault_with_the_requested_scheme() {
+        use crate::diag::testing::Collect;
+        let backend = Arc::new(
+            FakeBackend::default()
+                .with_key("https://v/keys/rsa/1", RSA)
+                .with_key("https://v/keys/sign-only/1", RSA)
+                .with_key("https://v/keys/p256/1", P256)
+                .with_usage("https://v/keys/sign-only/1", KeyUsage::SIGN),
+        );
+        let config = Config::parse(
+            r#"{"keys":{"Rsa":"https://v/keys/rsa/1","SignOnly":"https://v/keys/sign-only/1","Ec":"https://v/keys/p256/1"}}"#,
+        )
+        .unwrap();
+        let p = Provider::new(backend.clone(), config);
+        let k = p.open_key("Rsa").unwrap();
+        let sink = Arc::new(Collect::default());
+        let plain = diag::with_local_sinks(vec![sink.clone()], || {
+            diag::set_audit(true);
+            let r = k.decrypt(&[5; 256], DecryptScheme::OaepSha256);
+            diag::set_audit(false);
+            r
+        })
+        .unwrap();
+        assert_eq!(plain, crate::fake::PLAINTEXT);
+        let calls = backend.decrypts.lock().unwrap();
+        assert_eq!(calls[0].0, "https://v/keys/rsa/1");
+        assert_eq!(calls[0].1, DecryptScheme::OaepSha256);
+        drop(calls);
+        let ev = sink.events();
+        assert_eq!(
+            (ev[0].id, ev[0].level),
+            (diag::id::DECRYPT_AUDIT, Level::Info)
+        );
+        assert!(ev[0].props.iter().any(|(k, v)| *k == "key" && v == "Rsa"));
+        // A ciphertext that is not one key length long never reaches Key Vault.
+        assert!(matches!(
+            k.decrypt(&[5; 255], DecryptScheme::Pkcs1),
+            Err(KspError::InvalidParameter(_))
+        ));
+        // key_ops without decrypt (or sign) are honoured locally; EC keys never decrypt.
+        let so = p.open_key("SignOnly").unwrap();
+        assert_eq!(so.property(PROP_KEY_USAGE, 7).unwrap(), 2u32.to_le_bytes());
+        assert!(matches!(
+            so.decrypt(&[5; 256], DecryptScheme::OaepSha1),
+            Err(KspError::NotSupported(_))
+        ));
+        let ec = p.open_key("Ec").unwrap();
+        assert_eq!(ec.property(PROP_KEY_USAGE, 7).unwrap(), 2u32.to_le_bytes());
+        assert!(ec.decrypt(&[5; 64], DecryptScheme::OaepSha1).is_err());
+        assert_eq!(backend.decrypts.lock().unwrap().len(), 1);
+        let decrypt_only = Arc::new(
+            FakeBackend::default()
+                .with_key("https://v/keys/d/1", RSA)
+                .with_usage(
+                    "https://v/keys/d/1",
+                    KeyUsage {
+                        sign: false,
+                        decrypt: true,
+                    },
+                ),
+        );
+        let p = Provider::new(
+            decrypt_only,
+            Config::parse(r#"{"keys":{"D":"https://v/keys/d/1"}}"#).unwrap(),
+        );
+        let d = p.open_key("D").unwrap();
+        assert!(matches!(
+            d.sign(&[1; 32], BCRYPT_PAD_PKCS1, Some("SHA256")),
+            Err(KspError::NotSupported(_))
+        ));
+    }
+
+    #[test]
+    fn decrypt_schemes_follow_the_padding_flags() {
+        use windows_sys::Win32::Security::Cryptography::NCRYPT_NO_PADDING_FLAG;
+        let s = |flags, hash: Option<&str>, label| decrypt_scheme(flags, hash, label);
+        assert_eq!(
+            s(NCRYPT_PAD_OAEP_FLAG, Some("SHA1"), 0).unwrap(),
+            DecryptScheme::OaepSha1
+        );
+        assert_eq!(
+            s(NCRYPT_PAD_OAEP_FLAG | NCRYPT_SILENT_FLAG, Some("SHA256"), 0).unwrap(),
+            DecryptScheme::OaepSha256
+        );
+        assert_eq!(
+            s(NCRYPT_PAD_PKCS1_FLAG, None, 0).unwrap(),
+            DecryptScheme::Pkcs1
+        );
+        assert!(matches!(
+            s(NCRYPT_PAD_OAEP_FLAG, Some("SHA384"), 0),
+            Err(KspError::NotSupported(_))
+        ));
+        assert!(matches!(
+            s(NCRYPT_PAD_OAEP_FLAG, Some("SHA256"), 4),
+            Err(KspError::NotSupported(_))
+        ));
+        assert!(matches!(
+            s(NCRYPT_PAD_OAEP_FLAG, None, 0),
+            Err(KspError::InvalidParameter(_))
+        ));
+        assert!(matches!(
+            s(NCRYPT_NO_PADDING_FLAG, None, 0),
+            Err(KspError::NotSupported(_))
+        ));
+        assert!(matches!(s(0, None, 0), Err(KspError::InvalidParameter(_))));
+    }
+
+    #[test]
+    fn created_keys_get_the_key_ops_of_the_requested_usage() {
+        let (backend, _, p) = creating("");
+        let ops = |alg: &str, usage: Option<u32>| {
+            let mut g = p.start_generation("{U}", alg, false).unwrap();
+            if let Some(u) = usage {
+                g.set_property(PROP_KEY_USAGE, &u.to_le_bytes()).unwrap();
+            }
+            g.spec().map(|s| s.key_ops)
+        };
+        // Not set: signing only (least privilege).
+        assert_eq!(ops("RSA", None).unwrap(), ["sign", "verify"]);
+        assert_eq!(
+            ops("RSA", Some(NCRYPT_ALLOW_DECRYPT_FLAG)).unwrap(),
+            ["encrypt", "decrypt"]
+        );
+        assert_eq!(
+            ops("RSA", Some(NCRYPT_ALLOW_ALL_USAGES)).unwrap(),
+            ["sign", "verify", "encrypt", "decrypt"]
+        );
+        // EC keys only sign; key agreement alone does not exist in Key Vault.
+        assert_eq!(
+            ops("ECDSA_P256", Some(NCRYPT_ALLOW_ALL_USAGES)).unwrap(),
+            ["sign", "verify"]
+        );
+        assert!(ops("ECDSA_P256", Some(NCRYPT_ALLOW_DECRYPT_FLAG)).is_err());
+        assert!(ops("RSA", Some(4)).unwrap_err().contains("key agreement"));
+        // The created key carries them and reports them.
+        let mut g = p.start_generation("{DEC}", "RSA", false).unwrap();
+        g.set_property(PROP_KEY_USAGE, &NCRYPT_ALLOW_ALL_USAGES.to_le_bytes())
+            .unwrap();
+        let k = p.generate(&g).unwrap();
+        assert_eq!(k.property(PROP_KEY_USAGE, 7).unwrap(), 3u32.to_le_bytes());
+        let creates = backend.creates.lock().unwrap();
+        assert_eq!(
+            creates.last().unwrap().2.key_ops,
+            ["sign", "verify", "encrypt", "decrypt"]
         );
     }
 

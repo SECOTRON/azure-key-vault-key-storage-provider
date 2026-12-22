@@ -58,6 +58,10 @@ pub mod id {
     pub const TOKEN_FAILURE: u16 = 300;
     pub const SIGN_FAILED: u16 = 400;
     pub const SIGN_AUDIT: u16 = 410;
+    /// An RSA decryption through Key Vault failed.
+    pub const DECRYPT_FAILED: u16 = 401;
+    /// One event per decryption (key name with audit on), like 410 for signatures.
+    pub const DECRYPT_AUDIT: u16 = 420;
     /// Verbose call trace (`diagnostics.verbose`): one event per provider call.
     pub const TRACE: u16 = 500;
     pub const INTERNAL_ERROR: u16 = 900;
