@@ -1,4 +1,7 @@
-# Compliance: Standard vs Premium, and framework mapping
+---
+title: "Compliance"
+description: "Standard vs Premium vs Managed HSM, and mapping to ISO 27001, NIS2, CIS, CSA CCM, CA/B Forum, PCI DSS and NIST."
+---
 
 > **Not legal or audit advice.** This maps the provider and Azure Key Vault to common
 > controls so you can build your own evidence. Your auditor decides. Microsoft's current Key Vault
@@ -9,13 +12,13 @@
 
 ## 🏷️ Which vault tier for which CA?
 
-![Vault tiers: Standard vs Premium vs Managed HSM](diagrams/vault-tiers.png)
+![Vault tiers: Standard vs Premium vs Managed HSM](../diagrams/vault-tiers.png)
 
 *Standard, Premium or Managed HSM at a glance, with a two-question decision flow.*
 
 > **Managed HSM: testers wanted.** The provider uses the same Key Vault keys API for Managed HSM,
 > but we have not validated it on a real Managed HSM yet. Standard and Premium are tested on
-> every build. See [Testers wanted](TESTERS-WANTED.md) before planning a Managed HSM deployment.
+> every build. See [Testers wanted](../testers-wanted.md) before planning a Managed HSM deployment.
 
 | | **Standard** | **Premium** | **Managed HSM** |
 | --- | --- | --- | --- |
@@ -36,7 +39,7 @@ requirements expect for publicly trusted roots) stays on an offline HSM.
 
 ## 🗺️ Framework mapping
 
-![Compliance map: frameworks by capability](diagrams/compliance-map.png)
+![Compliance map: frameworks by capability](../diagrams/compliance-map.png)
 
 *Frameworks × capabilities at a glance, with the shared-responsibility split. Not legal or audit advice.*
 
@@ -110,14 +113,14 @@ the same evidence; your own key management policy completes it.
 
 ## ✅ Hardening checklist for audits
 
-- [ ] Premium vault (or Managed HSM, [testers wanted](TESTERS-WANTED.md)), `RSA-HSM` / `EC-HSM` key, non-exportable, **purge protection on**, `CanNotDelete` lock
+- [ ] Premium vault (or Managed HSM, [testers wanted](../testers-wanted.md)), `RSA-HSM` / `EC-HSM` key, non-exportable, **purge protection on**, `CanNotDelete` lock
 - [ ] RBAC permission model; CA identity has *CA Key Signer* (or *Key Vault Crypto User*) on **the key** only; system-assigned identity
 - [ ] No key expiry before the CA's end of life; no automatic key rotation
 - [ ] CA VM, its resource group and identity treated as Tier 0; IMDS restricted to SYSTEM; no other roles on the CA server
 - [ ] Key administrators use PIM + MFA; nobody holds standing *Crypto Officer*
 - [ ] Private endpoint; public network access disabled
 - [ ] Key Vault diagnostic settings (`AuditEvent`) → Log Analytics / SIEM, retention per your policy; misuse-detection alerts
-- [ ] Event ids 101/202/203/205/207/300/400/900 alerted ([samples](../samples/monitoring))
+- [ ] Event ids 101/202/203/205/207/300/400/900 alerted ([samples](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/tree/main/samples/monitoring))
 - [ ] `config.json` folder owned by Administrators, writable only by SYSTEM and Administrators
 - [ ] Key version pinned in `config.json`; CA naming with generations (`R1`, `X1`, …)
 - [ ] Release verified: SHA256SUMS and `gh attestation verify <msi> --repo SECOTRON/azure-key-vault-key-storage-provider --signer-workflow SECOTRON/azure-key-vault-key-storage-provider/.github/workflows/release.yml`

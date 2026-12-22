@@ -1,0 +1,45 @@
+{
+  "$comment": "Sidebar of the KSP section on docs.secotron.eu. Slugs are relative to docs/ (no .md); the portal prefixes the section path (ksp/). Every page under docs/ must be listed here (checked by the docs-site CI job).",
+  "label": "Azure Key Vault KSP",
+  "items": [
+    { "label": "Get started", "items": [{ "label": "Overview", "slug": "index" }, "get-started/quickstart", "get-started/requirements"] },
+    {
+      "label": "Setups",
+      "items": [
+        { "label": "Overview", "slug": "setups/index" },
+        "setups/adcs-new-ca",
+        "setups/adcs-migrate-existing-ca",
+        "setups/adcs-ca-renewal",
+        "setups/online-responder",
+        "setups/adfs-token-signing",
+        "setups/dnssec-ksk",
+        "setups/machine-user-certificates",
+        "setups/code-signing"
+      ]
+    },
+    {
+      "label": "Concepts",
+      "items": ["concepts/authentication", "concepts/key-vault-limits", "concepts/ca-naming", "concepts/cost"]
+    },
+    {
+      "label": "Operations",
+      "items": ["operations/troubleshooting", "operations/network", "operations/upgrades"]
+    },
+    {
+      "label": "Security",
+      "items": ["security/security-model", "security/vault-setup", "security/compliance"]
+    },
+    {
+      "label": "Reference",
+      "items": [
+        "reference/configuration",
+        "reference/cli",
+        "reference/events",
+        "reference/support-matrix",
+        "reference/limitations",
+        "reference/how-it-is-tested"
+      ]
+    },
+    { "label": "Community", "items": ["testers-wanted"] }
+  ]
+}

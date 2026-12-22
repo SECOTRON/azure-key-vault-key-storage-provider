@@ -7,7 +7,7 @@
 | [monitoring/](monitoring) | Datadog agent config + monitors; Azure Monitor data collection rule, KQL queries, alert rules and an Application Insights workbook |
 
 Copy one to `%ProgramData%\SECOTRON\AKV-KSP\config.json` (a folder only SYSTEM and Administrators
-can change, as the MSI creates it), replace the placeholders and restart `certsvc`. Details: [docs/TECHNICAL.md](../docs/TECHNICAL.md#-configuration-reference).
+can change, as the MSI creates it), replace the placeholders and restart `certsvc`. Details: [configuration reference](../docs/reference/configuration.md).
 
 ## Config examples
 
@@ -24,4 +24,4 @@ can change, as the MSI creates it), replace the placeholders and restart `certsv
 | [sovereign-cloud-us-gov.json](config/sovereign-cloud-us-gov.json) | 🧪 testers wanted |
 
 🧪 = implemented, not yet run on real infrastructure. Tried one? Please tell us:
-[Testers wanted](../docs/TESTERS-WANTED.md).
+[Testers wanted](../docs/testers-wanted.md).

@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for testing! See [docs/TESTERS-WANTED.md](https://github.com/secotron/azure-key-vault-key-storage-provider/blob/main/docs/TESTERS-WANTED.md) for what we would like to know.
+        Thanks for testing! See [Testers wanted](https://docs.secotron.eu/ksp/testers-wanted/) for what we would like to know.
         **Never paste secrets, tokens, connection strings, private keys or the content of files under `AzureConnectedMachineAgent\Tokens`.** Remove tenant ids, internal host names and user names you do not want to share. Key Vault key names are fine.
   - type: dropdown
     id: scenario

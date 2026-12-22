@@ -1,0 +1,68 @@
+---
+title: "Azure Key Vault KSP"
+description: "A Windows CNG Key Storage Provider that keeps private keys in Azure Key Vault: AD CS, Online Responder, AD FS and more sign without the key ever leaving Key Vault."
+---
+
+**SECOTRON Azure Key Vault KSP** is a Windows **CNG Key Storage Provider** whose private keys live
+in **Azure Key Vault** (Standard or Premium HSM; Managed HSM:
+[testers wanted](testers-wanted.md)). Windows services that sign through CNG keep working as
+usual; every signature becomes a Key Vault `sign` call, and the private key **never leaves Key
+Vault**.
+
+![Architecture](diagrams/architecture.png)
+
+## What you can do with it
+
+Any Windows software that signs with a CNG key it does not have to create can use a Key Vault
+key through this provider. Proven setups and the ones in progress:
+
+| Setup | Key in Key Vault | Status |
+| --- | --- | --- |
+| [New AD CS root or issuing CA](setups/adcs-new-ca.md) | CA signing key | ✅ tested on every build |
+| [Migrate an existing CA](setups/adcs-migrate-existing-ca.md) | existing CA key, moved in place | ✅ tested on every build |
+| [CA certificate renewal](setups/adcs-ca-renewal.md) | same key, or a new Key Vault key | ✅ tested on every build |
+| [Online Responder (OCSP)](setups/online-responder.md) | OCSP response signing key | ✅ lab-tested quarterly |
+| [AD FS token signing](setups/adfs-token-signing.md) | token-signing key | 🧪 passes the lab test, [testers wanted](testers-wanted.md) |
+| [DNSSEC key signing key](setups/dnssec-ksk.md) | KSK | ❌ not working yet |
+| [Machine and user certificates](setups/machine-user-certificates.md) | TLS client / server, S/MIME keys | 🔜 coming, testers wanted |
+| [Code signing](setups/code-signing.md) | Authenticode signing key | 🔜 coming, testers wanted |
+
+See the [support matrix](reference/support-matrix.md) for vaults, key types, identities and
+Windows versions.
+
+## Why
+
+| | Key on the server | Network HSM appliance | **This KSP + Key Vault** |
+| --- | :---: | :---: | :---: |
+| Private key can be copied off the server | ⚠️ yes (admin, backup, malware) | ✅ no | ✅ no |
+| FIPS 140 Level 3 hardware | ❌ | ✅ | ✅ Premium HSM |
+| Upfront cost | none | €€€€ (pair + support) | **none** |
+| Running cost | none | support + rack + people | **≈ $1–$5 per key per month** |
+| Central RBAC, audit log, private endpoint | ❌ | vendor-specific | ✅ Azure native |
+
+Prices: see [the cost comparison](concepts/cost.md).
+
+## How a signature flows
+
+![Signing flow](diagrams/signing-flow.png)
+
+The provider is **sign-only**: it never creates, imports, exports or deletes Key Vault keys, and
+it never decrypts. You create (or [import](setups/adcs-migrate-existing-ca.md)) the key in Key
+Vault, name it in `config.json`, and grant the server's identity the signing role on that key.
+Read the [security model](security/security-model.md) before going to production.
+
+## Where to start
+
+- New here: the [quick start](get-started/quickstart.md) builds a working root CA in five steps.
+- Planning: [requirements](get-started/requirements.md), [authentication](concepts/authentication.md),
+  [Key Vault limits](concepts/key-vault-limits.md), [vault setup](security/vault-setup.md).
+- Running it: [troubleshooting](operations/troubleshooting.md), [events](reference/events.md),
+  [upgrades](operations/upgrades.md).
+
+## Support
+
+The provider is free to use, including commercially
+([FSL-1.1-ALv2](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/blob/main/LICENSE)).
+SECOTRON offers support with a response time, setup and migration help, and priority fixes:
+mail [support@secotron.eu](mailto:support@secotron.eu). Source, issues and releases are on
+[GitHub](https://github.com/SECOTRON/azure-key-vault-key-storage-provider).
