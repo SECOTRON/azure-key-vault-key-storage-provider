@@ -174,14 +174,15 @@ $cert = Get-ChildItem Cert:\LocalMachine\My | Where-Object Subject -eq "CN=$ca" 
 Export-Certificate -Cert $cert -FilePath "$env:TEMP\ca.cer" | Out-Null
 Stop-Service certsvc
 certutil -delstore My $cert.Thumbprint          # the certificate only; the key stays
-certutil -addstore My "$env:TEMP\ca.cer"
+Import-Certificate -FilePath "$env:TEMP\ca.cer" -CertStoreLocation Cert:\LocalMachine\My | Out-Null
 certutil -repairstore -csp $ksp My $cert.Thumbprint
 certutil -setreg CA\CSP\Provider $ksp
 Start-Service certsvc
 ```
 
 `-repairstore` only rebinds a certificate that has no working key yet, hence the remove and re-add
-(without its key binding). It then finds the key in the provider by its public key and checks it
+with `Import-Certificate`, which adds it without a key binding (`certutil -addstore` would bind
+the local key again). It then finds the key in the provider by its public key and checks it
 (*"Signature test passed"*, *"-repairstore command completed successfully"*). If it fails, the URI
 in `config.json` points at another key: fix that, run the last three `certutil` lines again, then
 start the service.
@@ -226,7 +227,7 @@ $cert = Get-ChildItem Cert:\LocalMachine\My | Where-Object Subject -eq "CN=$ca" 
 Export-Certificate -Cert $cert -FilePath "$env:TEMP\ca.cer" | Out-Null
 Stop-Service certsvc
 certutil -delstore My $cert.Thumbprint
-certutil -addstore My "$env:TEMP\ca.cer"
+Import-Certificate -FilePath "$env:TEMP\ca.cer" -CertStoreLocation Cert:\LocalMachine\My | Out-Null
 certutil -repairstore -csp $ksp My $cert.Thumbprint
 certutil -setreg CA\CSP\Provider $ksp
 Start-Service certsvc
