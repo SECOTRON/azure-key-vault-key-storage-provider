@@ -32,8 +32,8 @@ Needs `tofu`, `az login` on a subscription you own, and the mingw target.
 ```bash
 make vm-up        # vaults (Standard + Premium) with RSA/EC/HSM keys, storage, Windows VM
 make vm-test      # build, upload, run the AD CS suite on the VM (CA_KEY=StdRsa|PremRsa|StdEc|PremEc; SUB_CA=1 adds the subordinate CA stages)
-make docs-test    # run the README quick start + TROUBLESHOOTING commands exactly as written
-make migration-test  # run docs/MIGRATION.md: an existing software-key CA converted in place, with rollback
+make docs-test    # run the quick start + troubleshooting commands (docs/) exactly as written
+make migration-test  # run docs/setups/adcs-migrate-existing-ca.md: an existing software-key CA converted in place, with rollback
 scripts/azure/sp-test.sh   # service principal auth (throwaway app registration, deleted after)
 make vm-down      # destroy everything
 ```
@@ -101,11 +101,29 @@ SOAK_HOURS=1 scripts/ci/soak.sh start && sleep 3700 && scripts/ci/soak.sh collec
 - **Conventional Commits** in the PR title (checked): `feat(ksp): …`, `fix(keyvault): …`,
   `docs: …`, `ci: …`. The title becomes the commit message and drives the changelog and version.
 - CI must be green (the *CI gate* check). Copilot and a maintainer review every PR.
-- Add or update tests for behaviour changes. Changed a command in README, TROUBLESHOOTING or a
-  `<!-- test: … -->` block of docs/MIGRATION.md? It is executed by `make docs-test` /
+- Add or update tests for behaviour changes. Changed a command in
+  `docs/get-started/quickstart.md`, `docs/operations/troubleshooting.md` or a `<!-- test: … -->`
+  block of `docs/setups/adcs-migrate-existing-ca.md`? It is executed by `make docs-test` /
   `make migration-test` (and in the VM tests), so keep it runnable.
 - Update docs and diagrams (`docs/diagrams/*.drawio`,
   export PNG with draw.io: `draw.io -x -f png -s 2 -b 20 -o x.png x.drawio`).
+
+## Documentation site
+
+`docs/` is the source of the KSP section of [docs.secotron.eu/ksp](https://docs.secotron.eu/ksp/),
+built with [Starlight](https://starlight.astro.build) by the
+[SECOTRON/docs](https://github.com/SECOTRON/docs) portal from this repository's `main`.
+
+- One Markdown page per topic, with `title` and `description` frontmatter and no `# ` heading
+  (the title is the heading). Sections: `get-started/`, `setups/` (one page per setup, outline:
+  prerequisites, Key Vault and roles, configuration, steps, verify, rollback), `concepts/`,
+  `operations/`, `security/`, `reference/`.
+- Link pages with relative `.md` paths (`../setups/adcs-new-ca.md#steps`): they work on GitHub,
+  and the build turns them into site URLs. Images stay next to the pages (`docs/diagrams/`).
+- Every page is listed in `docs/sidebar.json`. UPPERCASE `.md` files under `docs/` are stubs for
+  old links, not pages.
+- `make docs-site` builds the section locally (Node 24) exactly as the *Docs site* CI job does:
+  frontmatter, sidebar and every internal link and anchor are checked.
 
 ## Releases
 

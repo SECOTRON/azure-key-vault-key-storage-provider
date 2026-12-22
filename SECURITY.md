@@ -39,4 +39,4 @@ will credit you in the advisory unless you prefer otherwise.
 Private keys never leave Azure Key Vault; a finding that lets a caller read, export or
 redirect key material, or sign with a key the caller was not meant to use, is the most
 serious kind. The limits the design accepts (for example, code running as SYSTEM on the CA
-server) are listed in the [security model](docs/TECHNICAL.md#-security-model).
+server) are listed in the [security model](https://docs.secotron.eu/ksp/security/security-model/).

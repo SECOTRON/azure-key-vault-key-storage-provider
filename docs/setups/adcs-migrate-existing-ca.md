@@ -1,4 +1,7 @@
-# 🔀 Migrating an existing CA to Azure Key Vault
+---
+title: "Migrate an existing CA"
+description: "Move an existing AD CS CA key to Azure Key Vault in place, roll back, or roll over to a new root with cross-certification."
+---
 
 You already run an AD CS certificate authority, maybe an offline root, and want its key in Azure Key
 Vault. This page explains which path fits your key, how to convert a CA **in place** (same CA, same
@@ -8,7 +11,7 @@ certificate, same name), how to go back, and how to roll over to a new root with
 > The in-place conversion below runs on every VM test build, exactly as written here (only the
 > names replaced, and `--protection software` into a Standard vault, so test runs leave no
 > billable HSM keys behind): `scripts/azure/migration-test.sh`. The cross-certification steps are not
-> run in CI yet: [🧪 testers wanted](TESTERS-WANTED.md).
+> run in CI yet: [🧪 testers wanted](../testers-wanted.md).
 
 ## 🧭 Which path?
 
@@ -20,7 +23,7 @@ flowchart TD
   B -->|In an HSM| E{Vendor supports<br/>Key Vault BYOK?}
   E -->|yes, and policy allows export| F[⚠️ BYOK import, then<br/>in-place conversion]
   E -->|no| D
-  A2[No CA yet] --> G[README quick start:<br/>new CA on a Key Vault key]
+  A2[No CA yet] --> G[Quick start:<br/>new CA on a Key Vault key]
 ```
 
 | Your CA key today | Path | Result |
@@ -28,7 +31,7 @@ flowchart TD
 | Software key (Microsoft Software KSP or a legacy CSP), **exportable**; your CA backup contains it | [In-place conversion](#-in-place-conversion) | Same CA, same certificate; clients notice nothing |
 | Software key, **not exportable** | [New root with cross-certification](#-new-root-with-cross-certification) | New key generated inside Key Vault; old root retires at its own pace |
 | Key in an **HSM** | Your HSM vendor's [Key Vault BYOK](https://learn.microsoft.com/azure/key-vault/keys/hsm-protected-keys-byok) process if it supports one, then steps 4 to 7 below; otherwise the new root path | Depends on the vendor; not tested by us |
-| No CA yet | [README quick start](../README.md#-quick-start-5-steps) | New CA on a Key Vault key |
+| No CA yet | [Quick start](../get-started/quickstart.md) | New CA on a Key Vault key |
 
 > **Non-exportable keys are officially not supported.** "Not exportable" is the point of the
 > flag, and neither Microsoft nor we offer a supported way around it. There are certain ways to
@@ -43,10 +46,10 @@ flowchart TD
   then on (Premium, `--protection hsm`), but it can never claim *"generated in an HSM and never
   exported"*. For an internal PKI that is usually fine. A publicly trusted or eIDAS CA needs the
   new root path and a witnessed key ceremony; your auditor decides
-  ([compliance notes](COMPLIANCE.md)).
+  ([compliance notes](../security/compliance.md)).
 - **Offline becomes online.** The CA server must reach Key Vault over HTTPS and needs an identity
-  (managed identity on an Azure VM, [Azure Arc](TECHNICAL.md#azure-arc-enabled-servers-testers-wanted) on premises, or a
-  [service principal](TECHNICAL.md#service-principal-discouraged)). An offline root is no longer air-gapped:
+  (managed identity on an Azure VM, [Azure Arc](../concepts/authentication.md#azure-arc-enabled-servers-testers-wanted) on premises, or a
+  [service principal](../concepts/authentication.md#service-principal-discouraged)). An offline root is no longer air-gapped:
   the key sits behind Entra ID and Key Vault RBAC instead. Compensate:
   - keep the CA VM deallocated, and start it only to sign CRLs or a subordinate CA;
   - give the CA's identity *Key Vault Crypto User* on its key only, ideally through PIM;
@@ -138,7 +141,7 @@ The output is the key URI with its version; you need it in step 4. A Standard va
 on the vault, for the import only; remove it afterwards.
 
 Give the CA server's identity *Key Vault Crypto User* on this key only (as in the
-[quick start](../README.md#-quick-start-5-steps)):
+[quick start](../get-started/quickstart.md)):
 
 <!-- test: role -->
 ```bash
@@ -153,7 +156,7 @@ as your key policy demands. The backup now contains a key that also lives in Key
 ### 4. Install and configure the provider on the CA server
 
 Install the provider and lock its configuration folder exactly as in quick start steps
-[2 and 3](../README.md#-quick-start-5-steps). The key name in `config.json` is the **key container name**
+[2 and 3](../get-started/quickstart.md). The key name in `config.json` is the **key container name**
 from step 1, and the URI is the one step 3 printed, with its version:
 
 <!-- test: config -->
@@ -240,7 +243,7 @@ Provider" My "C:\CABackup\<CA name>.p12"`, then run the rollback.
 ## 🔁 New root with cross-certification
 
 When the old key cannot move, or you want a key that was **generated inside Key Vault** from day
-one, build a new root CA on a Key Vault key ([quick start](../README.md#-quick-start-5-steps)) and move
+one, build a new root CA on a Key Vault key ([quick start](../get-started/quickstart.md)) and move
 over gradually. Cross-certification makes that move painless.
 
 ### What a cross-certificate is
@@ -283,7 +286,7 @@ day one, even on machines that have never heard of R2.
 
 ### How, in short (not CI-tested yet)
 
-1. Build R2 on a Key Vault key with the [quick start](../README.md#-quick-start-5-steps).
+1. Build R2 on a Key Vault key with the [quick start](../get-started/quickstart.md).
 2. On R2, create a request for R2's **existing** key and name, for the old root to sign:
 
    ```ini
@@ -309,5 +312,5 @@ day one, even on machines that have never heard of R2.
 5. Move issuance to R2, distribute R2 as a trusted root, retire R1 when its last certificates
    expire.
 
-Report how this went for you in a [test report](TESTERS-WANTED.md): we want to move it into the CI
+Report how this went for you in a [test report](../testers-wanted.md): we want to move it into the CI
 suite.

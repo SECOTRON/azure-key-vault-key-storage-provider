@@ -1,4 +1,7 @@
-# 🧪 Testers wanted
+---
+title: "Testers wanted"
+description: "Implemented but not yet validated on real infrastructure: what we would like you to test, and how to report."
+---
 
 Some features are implemented and unit-tested, but we have not yet run them on real
 infrastructure. We only call something **supported** once it has passed on real servers. Until
@@ -11,14 +14,14 @@ host names before you paste logs.
 
 ## ✅ What is tested today
 
-Every scenario below runs on real Azure VMs in our CI ([how it is tested](TECHNICAL.md#-how-it-is-tested)):
+Every scenario below runs on real Azure VMs in our CI ([how it is tested](reference/how-it-is-tested.md)):
 
 | Area | Tested |
 | --- | --- |
 | Vaults | Key Vault **Standard** (software keys) and **Premium** (HSM keys) |
-| Keys | RSA 2048 and 4096 (HSM RSA 4096 through the README quick start), ECDSA P-256 (software and HSM) |
+| Keys | RSA 2048 and 4096 (HSM RSA 4096 through the quick start), ECDSA P-256 (software and HSM) |
 | Identity | System-assigned managed identity of an Azure VM. Service principal (certificate and LSA secret), with a manual script on an Azure VM |
-| AD CS | Standalone root CA, standalone subordinate CA (signed by a test root on the same VM), CA certificate renewal with the same key and with a new key (software keys), in-place migration of an existing software-key CA with rollback ([guide](MIGRATION.md)) |
+| AD CS | Standalone root CA, standalone subordinate CA (signed by a test root on the same VM), CA certificate renewal with the same key and with a new key (software keys), in-place migration of an existing software-key CA with rollback ([guide](setups/adcs-migrate-existing-ca.md)) |
 | OS | Windows Server 2019, 2022 and 2025 Datacenter (Azure images), Desktop Experience and Server Core: all six pass the full VM suite (matrix run 50230553657, 2026-12-18) |
 
 ## 🙋 What we would like you to test
@@ -34,11 +37,11 @@ Every scenario below runs on real Azure VMs in our CI ([how it is tested](TECHNI
 | **Other Windows Server editions** | 2019 / 2022 / 2025 Datacenter (Azure images), Desktop and Core: tested | Results on Standard edition and non-Azure (on-premises, other hypervisors) installations. **2016 is not supported** (and not tested) |
 | **Clustered / failover AD CS** | never run | Both nodes configured with the same key map; failover while signing; CRL publication after failover |
 | **Enterprise CA in a production AD forest, OCSP at scale** | lab-tested quarterly in a throwaway forest | Enterprise CA with templates and auto-enrolment in a real forest; Online Responder with many requests |
-| **AD FS token signing** ([how](TECHNICAL.md#ad-fs-token-signing)) | 🆕 passes in the Enterprise CA lab test (one-node farm, WID, Windows Server 2022) | A real farm (Windows Server 2016 is out of scope; 2019 / 2022 / 2025), several nodes, WAP in front; sign-in volume and latency; does AD FS accept the CNG key on your version? |
-| **DNSSEC key signing key** ([how](TECHNICAL.md#dnssec-key-signing-key)) | ❌ not working yet: the DNS server asks for a new random key name on every attempt | Needs provider support for a name pattern first |
+| **AD FS token signing** ([how](setups/adfs-token-signing.md)) | 🆕 passes in the Enterprise CA lab test (one-node farm, WID, Windows Server 2022) | A real farm (Windows Server 2016 is out of scope; 2019 / 2022 / 2025), several nodes, WAP in front; sign-in volume and latency; does AD FS accept the CNG key on your version? |
+| **DNSSEC key signing key** ([how](setups/dnssec-ksk.md)) | ❌ not working yet: the DNS server asks for a new random key name on every attempt | Needs provider support for a name pattern first |
 | **HSM-backed key, CA renewal with a new key** | new-key renewal is tested with software keys only | Renewal with a new `RSA-HSM` / `EC-HSM` key in a Premium vault or Managed HSM |
-| **Migrating an HSM-held CA key** (vendor BYOK into Key Vault, then the [in-place conversion](MIGRATION.md#-in-place-conversion)) | never run | Which HSM and BYOK tool, whether `certutil -repairstore` and the CA accept the imported key |
-| **New root with cross-certification** ([guide](MIGRATION.md#-new-root-with-cross-certification)) | documented, not run in CI | The cross-certificate request on our provider (`UseExistingKeySet`), chain building on clients that trust only the old root, AD publication |
+| **Migrating an HSM-held CA key** (vendor BYOK into Key Vault, then the [in-place conversion](setups/adcs-migrate-existing-ca.md#-in-place-conversion)) | never run | Which HSM and BYOK tool, whether `certutil -repairstore` and the CA accept the imported key |
+| **New root with cross-certification** ([guide](setups/adcs-migrate-existing-ca.md#-new-root-with-cross-certification)) | documented, not run in CI | The cross-certificate request on our provider (`UseExistingKeySet`), chain building on clients that trust only the old root, AD publication |
 | **Other key sizes and curves** (RSA 3072, ECDSA P-384 / P-521) | unit-tested only | CA install and issuance on such a key |
 | **Very high signing volumes, throttling** | retry logic unit-tested | Peak signatures per second, HTTP 429 (event 201) behaviour, impact on AD CS queues, RSA-4096 HSM keys under load |
 
@@ -47,8 +50,8 @@ Every scenario below runs on real Azure VMs in our CI ([how it is tested](TECHNI
 - Provider version (`secotron-akv-ksp version`) and the output of `secotron-akv-ksp status`
 - Windows Server version and edition, CA type, vault tier, key type and size, authentication
 - What you did, what happened, and whether it matches the docs
-- Relevant events from source `SECOTRON-AKV-KSP` (see [TROUBLESHOOTING](../TROUBLESHOOTING.md)),
+- Relevant events from source `SECOTRON-AKV-KSP` (see [Troubleshooting](operations/troubleshooting.md)),
   with secrets and internal names removed
 
 Thank you! Each report moves a scenario from this page into the
-[support table](../README.md#-what-is-supported).
+[support table](reference/support-matrix.md).

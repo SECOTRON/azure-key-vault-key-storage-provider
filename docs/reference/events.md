@@ -1,0 +1,39 @@
+---
+title: "Events and telemetry"
+description: "Event Log ids, levels and alerts, Application Insights and the Key Vault audit log."
+---
+
+Application log, source **`SECOTRON-AKV-KSP`**. Warnings and errors are limited to one per id per
+minute. Events never contain key material, digests or signatures; key names appear only with
+`audit` (204, 205, 206, 207, 208, 410) or `verbose` (500). Names supplied by callers are stripped of
+control characters and cut at 128 characters.
+
+| Id | Level | Meaning | Alert? |
+| --- | --- | --- | --- |
+| 100 | Info | Provider loaded (number of configured keys, process name) | |
+| 101 | Error | Configuration missing, invalid or not protected (the text includes the icacls fix) | ✅ |
+| 200 | Warning/Error | Key Vault unreachable or transient errors | ✅ if repeated |
+| 201 | Warning | Throttled by Key Vault (retrying) | ✅ if > 10 / 30 min |
+| 202 | Error | Access denied: identity needs *Key Vault Crypto User* | ✅ |
+| 203 | Error | Configured key not found in Key Vault | ✅ |
+| 204 | Warning | A key was requested that is not in `config.json` | |
+| 205 | Warning | A key URI has no version; the current one is pinned until restart | ✅ |
+| 206 | Warning | Key creation refused: the name is not in `config.json` (create the key in Key Vault and add it), or the request does not match the configured key | |
+| 207 | Warning | A process whose identity is not allowed tried to open a key (caller SID, process) | ✅ |
+| 208 | Info | A key creation request was bound to the configured Key Vault key (CA renewal with a new key) | |
+| 300 | Error | Could not get a token (managed identity / service principal) | ✅ |
+| 400 | Error | A signing operation failed | ✅ |
+| 410 | Info | Signature created (`audit` only) | |
+| 500 | Verbose | Trace of each CNG call (`verbose` only) | |
+| 900 | Error | Unexpected internal error, failed safely | ✅ |
+
+**Application Insights** (optional, off by default): set `app_insights_connection_string`; the
+same events plus signing latency go out as `customEvents` from a background thread that can
+never block or fail a signature. **Debugger channel**: events also go to `OutputDebugString`
+(Sysinternals DebugView).
+
+Ready-made: [Datadog agent config + monitors](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/tree/main/samples/monitoring/datadog),
+[Azure Monitor DCR, KQL, alert rules and workbook](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/tree/main/samples/monitoring/azure-monitor).
+Key Vault's own `AuditEvent` log records every `sign` call server-side, **if** the vault's
+diagnostic settings send it somewhere (Log Analytics): it is off by default. That is the audit
+trail the CA server cannot tamper with.

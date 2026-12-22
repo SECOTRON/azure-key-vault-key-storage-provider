@@ -1,0 +1,40 @@
+---
+title: "Support matrix"
+description: "Which AD CS scenarios, vaults, key types, identities, networks and Windows versions are tested, and which need testers."
+---
+
+**✅ tested** means it passes on real Azure infrastructure (see [how it is tested](how-it-is-tested.md)).
+**🧪 testers wanted** means implemented and unit-tested, not yet validated on real
+infrastructure: please [try it and tell us](../testers-wanted.md).
+
+| Feature | Status |
+| --- | --- |
+| Standalone root CA (install, issue, CRL, restart) | ✅ tested on every build ² |
+| CA certificate renewal with the same key, or with a [new Key Vault key](../setups/adcs-ca-renewal.md#new-key) | ✅ tested on every build ² (new key: software keys; new HSM key: [🧪 testers wanted](../testers-wanted.md)) |
+| Standalone subordinate CA | ✅ tested on every build ² |
+| Moving an existing CA (exportable software key) to Key Vault **in place**: [migration guide](../setups/adcs-migrate-existing-ca.md) | ✅ tested on every build ² (HSM import via BYOK, new root with cross-certification: [🧪 testers wanted](../testers-wanted.md)) |
+| RSA 2048 / 4096 — PKCS#1 v1.5, SHA-256/384/512 | ✅ tested |
+| RSA 3072, ECDSA P-384 / P-521 | [🧪 testers wanted](../testers-wanted.md) |
+| ECDSA P-256 | ✅ tested (software and HSM) |
+| Key Vault **Standard** (software) and **Premium** (HSM) | ✅ both tested |
+| **Managed HSM** | [🧪 testers wanted](../testers-wanted.md) (same API, never run) |
+| **Managed identity**, Azure VM, system-assigned | ✅ tested, recommended |
+| Managed identity, user-assigned; **Azure Arc-enabled servers** (new) | [🧪 testers wanted](../testers-wanted.md) |
+| **Service principal** (certificate, or secret in LSA private data) | ✅ tested on an Azure VM, [discouraged](../concepts/authentication.md#service-principal-discouraged); on-premises: [🧪 testers wanted](../testers-wanted.md) |
+| Sovereign clouds (US Government, China) | [🧪 testers wanted](../testers-wanted.md) |
+| **Private endpoints**, firewalled vaults, HTTPS proxy, TLS inspection | [🧪 testers wanted](../testers-wanted.md) |
+| Event Log, optional Application Insights | ✅ |
+| Datadog / Azure Monitor samples | samples, not tested end to end |
+| Windows Server 2019 / 2022 / 2025 Datacenter (Azure images), Desktop Experience and Server Core | ✅ all six tested in the VM matrix ² |
+| Standard edition, non-Azure installations | [🧪 testers wanted](../testers-wanted.md) |
+| Enterprise CA, OCSP responder signing | [🧪 testers wanted](../testers-wanted.md) (lab-tested quarterly; real-forest reports welcome) |
+| **AD FS token signing** ([how](../setups/adfs-token-signing.md)) | [🧪 testers wanted](../testers-wanted.md) (passes the lab test) |
+| **DNSSEC key signing key** ([why](../setups/dnssec-ksk.md)) | ❌ not working yet (random key names) |
+| Clustered / failover AD CS, very high signing volumes | [🧪 testers wanted](../testers-wanted.md) |
+| Windows Server 2016 | ❌ not supported |
+| Creating, importing or exporting private keys | ❌ by design: create (or [import](../setups/adcs-migrate-existing-ca.md)) keys in Key Vault itself (a create request for a configured name [adopts that key](../setups/adcs-ca-renewal.md#new-key)) |
+| Decryption / key archival (KRA) | ❌ sign-only provider |
+
+² Every build is tested on real Azure VMs with the full AD CS suite, see [the test setup](how-it-is-tested.md).
+Implemented but not yet validated on real infrastructure? It says **🧪 testers wanted**: please
+[try it and tell us](../testers-wanted.md).

@@ -1,4 +1,7 @@
-# Troubleshooting
+---
+title: "Troubleshooting"
+description: "Symptoms, event ids, debug tracing and the support bundle."
+---
 
 Run everything in an **elevated** PowerShell on the CA server. Start with the 60-second check.
 
@@ -12,7 +15,7 @@ Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='SECOTRON-AK
   Format-Table TimeCreated, Id, LevelDisplayName, Message -Wrap
 ```
 
-The event id tells you which section below applies ([full list](docs/TECHNICAL.md#-events-and-telemetry)).
+The event id tells you which section below applies ([full list](../reference/events.md)).
 
 ## 🩺 By symptom
 
@@ -48,7 +51,7 @@ icacls "$env:ProgramData\SECOTRON\AKV-KSP"; icacls "$env:ProgramData\SECOTRON\AK
 
 Owner and every entry that can write must be `NT AUTHORITY\SYSTEM`, `BUILTIN\Administrators` or
 `NT SERVICE\TrustedInstaller`. To repair, run the two `icacls` lines from the
-[quick start](README.md#-quick-start-5-steps) (step 3), remove any other entry that grants
+[quick start](../get-started/quickstart.md) (step 3), remove any other entry that grants
 write access, then `Restart-Service certsvc` (the configuration is read once per process).
 
 ### Event 202 — access denied (403)
@@ -96,7 +99,7 @@ asks for a key named after the CA plus the index of the new CA certificate (the 
 `certutil -cainfo certcount`), for example `SECOTRON Root CA R1(1)`, and that name must be in
 `config.json` under `new_keys`, pointing at a key you created in Key Vault. With
 `diagnostics.audit` on, the event names the exact key to add. Follow
-[Renewing the CA certificate](docs/TECHNICAL.md#new-key): create the Key Vault key, grant the
+[Renewing the CA certificate](../setups/adcs-ca-renewal.md#new-key): create the Key Vault key, grant the
 CA identity the signing role on it, add it to `config.json` (keep the old entry), restart
 `certsvc`, renew again. A refused create can leave `certutil -renewCert` waiting on an error dialog in a
 non-interactive session: end it and renew again once `config.json` is fixed.
@@ -141,7 +144,7 @@ Invoke-RestMethod -Headers @{Metadata='true'} -NoProxy `
 
 `Invoke-RestMethod -NoProxy` needs PowerShell 7; on Windows PowerShell 5.1 omit it.
 
-On an **Azure Arc-enabled server** ([testers wanted](docs/TESTERS-WANTED.md)) the token comes
+On an **Azure Arc-enabled server** ([testers wanted](../testers-wanted.md)) the token comes
 from the Connected Machine agent instead. Check the agent and its machine variable (elevated):
 
 ```text
@@ -168,7 +171,7 @@ fails that request or retries the CRL later.
 ### Event 201 — throttled
 
 Key Vault returned 429; the provider retried. Persistent throttling during mass issuance: see
-[limits](docs/TECHNICAL.md#-key-vault-limits-retries-and-queueing). Check whether other workloads
+[limits](../concepts/key-vault-limits.md). Check whether other workloads
 share the vault (the limit is per vault) and consider RSA-2048/EC keys or a dedicated vault.
 
 ### Event 400 — signing failed
@@ -181,7 +184,7 @@ algorithm AD CS asked for and the key type (for example an RSA CA configured on 
 The CA certificate must match the Key Vault key. After rotating the key in Key Vault without
 renewing the CA, the CA signs with a key its certificate does not contain. Pin the key version
 in `config.json`; to change the CA key, [renew the CA certificate with a new
-key](docs/TECHNICAL.md#new-key) instead of pointing the existing entry at another key or version.
+key](../setups/adcs-ca-renewal.md#new-key) instead of pointing the existing entry at another key or version.
 
 ```powershell
 certutil -verify -urlfetch <issued.cer>
@@ -242,4 +245,4 @@ Compress-Archive "$out\*" "$out.zip" -Force; "Bundle: $out.zip"
 
 Then open an [issue](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/issues/new/choose)
 (or mail it, see above).
-Security problems: see [SECURITY.md](SECURITY.md), not a public issue.
+Security problems: see [SECURITY.md](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/blob/main/SECURITY.md), not a public issue.

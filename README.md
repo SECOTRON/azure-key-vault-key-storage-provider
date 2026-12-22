@@ -4,7 +4,7 @@
 
 # SECOTRON Azure Key Vault KSP
 
-**Keep your AD CS certificate authority keys in Azure Key Vault, not on the server.**
+**Keep your Windows private keys in Azure Key Vault, not on the server: AD CS, OCSP, AD FS and more.**
 
 [![CI](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/actions/workflows/ci.yml/badge.svg)](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/actions/workflows/ci.yml)
 [![VM tests](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/actions/workflows/vm-tests.yml/badge.svg)](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/actions/workflows/vm-tests.yml)
@@ -15,15 +15,19 @@
 
 </div>
 
-A Windows **CNG Key Storage Provider** for Active Directory Certificate Services. AD CS signs
-certificates and CRLs as usual; every signature is an Azure Key Vault `sign` call. The private
-key **never leaves Key Vault** (Standard or Premium HSM; Managed HSM [testers wanted](docs/TESTERS-WANTED.md)).
+A Windows **CNG Key Storage Provider** that keeps private keys in **Azure Key Vault** (Standard
+or Premium HSM; Managed HSM [testers wanted](https://docs.secotron.eu/ksp/testers-wanted/)). Windows services sign as
+usual through CNG; every signature is a Key Vault `sign` call, and the private key **never
+leaves Key Vault**. AD CS certificate authorities are the main use; Online Responder, AD FS and
+other signers use the same provider.
+
+📚 **Full documentation: [docs.secotron.eu/ksp](https://docs.secotron.eu/ksp/)** (sources in [`docs/`](docs)).
 
 ![Architecture](docs/diagrams/architecture.png)
 
 ## ✨ Why
 
-| | Key on the CA server | Network HSM appliance | **This KSP + Key Vault** |
+| | Key on the server | Network HSM appliance | **This KSP + Key Vault** |
 | --- | :---: | :---: | :---: |
 | Private key can be copied off the server | ⚠️ yes (admin, backup, malware) | ✅ no | ✅ no |
 | FIPS 140 Level 3 hardware | ❌ | ✅ | ✅ Premium HSM |
@@ -31,138 +35,50 @@ key **never leaves Key Vault** (Standard or Premium HSM; Managed HSM [testers wa
 | Running cost | none | support + rack + people | **≈ $1–$5 per key per month** ¹ |
 | Central RBAC, audit log, private endpoint | ❌ | vendor-specific | ✅ Azure native |
 
-¹ Premium HSM key; Standard keys are cheaper. See [the cost comparison](docs/TECHNICAL.md#-cost-hsm-appliance-vs-key-vault).
+¹ Premium HSM key; Standard keys are cheaper. See [the cost comparison](https://docs.secotron.eu/ksp/concepts/cost/).
 
-![Which vault tier](docs/diagrams/vault-tiers.png)
+## 🧩 What it does
 
-*Which vault tier for a CA key: Standard, Premium or Managed HSM (Managed HSM: [testers wanted](docs/TESTERS-WANTED.md)).*
-
-## 🧩 What is supported
-
-| Feature | Status |
+| Setup | Status |
 | --- | --- |
-| Standalone root CA (install, issue, CRL, restart) | ✅ tested on every build ² |
-| CA certificate renewal with the same key, or with a [new Key Vault key](docs/TECHNICAL.md#-renewing-the-ca-certificate) | ✅ tested on every build ² (new key: software keys; new HSM key: [🧪 testers wanted](docs/TESTERS-WANTED.md)) |
-| Standalone subordinate CA | ✅ tested on every build ² |
-| Moving an existing CA (exportable software key) to Key Vault **in place**: [migration guide](docs/MIGRATION.md) | ✅ tested on every build ² (HSM import via BYOK, new root with cross-certification: [🧪 testers wanted](docs/TESTERS-WANTED.md)) |
-| RSA 2048 / 4096 — PKCS#1 v1.5, SHA-256/384/512 | ✅ tested |
-| RSA 3072, ECDSA P-384 / P-521 | [🧪 testers wanted](docs/TESTERS-WANTED.md) |
-| ECDSA P-256 | ✅ tested (software and HSM) |
-| Key Vault **Standard** (software) and **Premium** (HSM) | ✅ both tested |
-| **Managed HSM** | [🧪 testers wanted](docs/TESTERS-WANTED.md) (same API, never run) |
-| **Managed identity**, Azure VM, system-assigned | ✅ tested, recommended |
-| Managed identity, user-assigned; **Azure Arc-enabled servers** (new) | [🧪 testers wanted](docs/TESTERS-WANTED.md) |
-| **Service principal** (certificate, or secret in LSA private data) | ✅ tested on an Azure VM, [discouraged](docs/TECHNICAL.md#service-principal-discouraged); on-premises: [🧪 testers wanted](docs/TESTERS-WANTED.md) |
-| Sovereign clouds (US Government, China) | [🧪 testers wanted](docs/TESTERS-WANTED.md) |
-| **Private endpoints**, firewalled vaults, HTTPS proxy, TLS inspection | [🧪 testers wanted](docs/TESTERS-WANTED.md) |
-| Event Log, optional Application Insights | ✅ |
-| Datadog / Azure Monitor samples | samples, not tested end to end |
-| Windows Server 2019 / 2022 / 2025 Datacenter (Azure images), Desktop Experience and Server Core | ✅ all six tested in the VM matrix ² |
-| Standard edition, non-Azure installations | [🧪 testers wanted](docs/TESTERS-WANTED.md) |
-| Enterprise CA, OCSP responder signing | [🧪 testers wanted](docs/TESTERS-WANTED.md) (lab-tested quarterly; real-forest reports welcome) |
-| **AD FS token signing** ([how](docs/TECHNICAL.md#ad-fs-token-signing)) | [🧪 testers wanted](docs/TESTERS-WANTED.md) (passes the lab test) |
-| **DNSSEC key signing key** ([why](docs/TECHNICAL.md#dnssec-key-signing-key)) | ❌ not working yet (random key names) |
-| Clustered / failover AD CS, very high signing volumes | [🧪 testers wanted](docs/TESTERS-WANTED.md) |
-| Windows Server 2016 | ❌ not supported |
-| Creating, importing or exporting private keys | ❌ by design: create (or [import](docs/MIGRATION.md)) keys in Key Vault itself (a create request for a configured name [adopts that key](docs/TECHNICAL.md#new-key)) |
-| Decryption / key archival (KRA) | ❌ sign-only provider |
+| [New AD CS root or issuing CA](https://docs.secotron.eu/ksp/setups/adcs-new-ca/) (standalone root and subordinate) | ✅ tested on every build ² |
+| [Moving an existing CA to Key Vault in place](https://docs.secotron.eu/ksp/setups/adcs-migrate-existing-ca/) | ✅ tested on every build ² |
+| [CA certificate renewal](https://docs.secotron.eu/ksp/setups/adcs-ca-renewal/), same key or a new Key Vault key | ✅ tested on every build ² |
+| Enterprise CA, [Online Responder (OCSP)](https://docs.secotron.eu/ksp/setups/online-responder/) | ✅ lab-tested quarterly; production forests: [🧪 testers wanted](https://docs.secotron.eu/ksp/testers-wanted/) |
+| [AD FS token signing](https://docs.secotron.eu/ksp/setups/adfs-token-signing/) | 🧪 passes the lab test, [testers wanted](https://docs.secotron.eu/ksp/testers-wanted/) |
+| [DNSSEC key signing key](https://docs.secotron.eu/ksp/setups/dnssec-ksk/) | ❌ not working yet |
+| [Machine / user certificates](https://docs.secotron.eu/ksp/setups/machine-user-certificates/), [code signing](https://docs.secotron.eu/ksp/setups/code-signing/) | 🔜 coming, testers wanted |
+| Key Vault Standard and Premium; RSA 2048 / 4096, ECDSA P-256; system-assigned managed identity | ✅ tested |
+| Windows Server 2019 / 2022 / 2025 Datacenter, Desktop Experience and Server Core | ✅ all six tested in the VM matrix ² |
+| Managed HSM, Azure Arc, user-assigned identities, private endpoints, sovereign clouds | [🧪 testers wanted](https://docs.secotron.eu/ksp/testers-wanted/) |
+| Creating, exporting keys; decryption | ❌ by design: sign-only, keys are created (or imported) in Key Vault |
 
-² Every build is tested on real Azure VMs with the full AD CS suite, see [the test setup](docs/TECHNICAL.md#-how-it-is-tested).
-Implemented but not yet validated on real infrastructure? It says **🧪 testers wanted**: please
-[try it and tell us](docs/TESTERS-WANTED.md).
+Everything, row by row: the [support matrix](https://docs.secotron.eu/ksp/reference/support-matrix/).
+² Every build is tested on real Azure VMs, see [how it is tested](https://docs.secotron.eu/ksp/reference/how-it-is-tested/).
 
-## 🚀 Quick start (5 steps)
+## 🚀 Quick start
 
-![Quick start](docs/diagrams/setup-quickstart.png)
+Five steps, every command tested on every build: **[quick start](https://docs.secotron.eu/ksp/get-started/quickstart/)**.
 
-**1. Create the key** (HSM-backed, in a Premium vault):
+1. **Create the key** in Key Vault: `az keyvault key create … --kty RSA-HSM --size 4096 --ops sign`.
+2. **Give the server access**: its managed identity gets *Key Vault Crypto User* on **that key**.
+3. **Install** the MSI from the [releases](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/releases)
+   (verify `SHA256SUMS` and `gh attestation verify`) and write `config.json`: CA name → key URI.
+4. **Check** it: `secotron-akv-ksp status` returns 0.
+5. **Install the CA** with `-CryptoProviderName "RSA#SECOTRON Azure Key Vault Key Storage Provider"`.
 
-```bash
-az keyvault key create --vault-name kv-pki --name secotron-root-ca-r1 --kty RSA-HSM --size 4096 --ops sign
-```
-
-**2. Give the CA server access**: its managed identity gets **Key Vault Crypto User** on **that key**
-(never on the vault; for least privilege use the [`CA Key Signer` custom role](samples/roles)).
-
-```bash
-az role assignment create --role "Key Vault Crypto User" --assignee-object-id <vm-identity-principal-id> \
-  --assignee-principal-type ServicePrincipal \
-  --scope "$(az keyvault show -n kv-pki --query id -o tsv)/keys/secotron-root-ca-r1"
-```
-
-**3. Install** the MSI from the [releases](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/releases)
-(winget: `SECOTRON.AzureKeyVaultKSP`, once listed). Verify it first: compare it with `SHA256SUMS`
-and check its build provenance:
-
-```shell
-gh attestation verify secotron-akv-ksp-<version>-x64.msi --repo SECOTRON/azure-key-vault-key-storage-provider \
-  --signer-workflow SECOTRON/azure-key-vault-key-storage-provider/.github/workflows/release.yml
-```
-
-From v0.1.1 on the MSI is also Authenticode-signed by SECOTRON:
-`(Get-AuthenticodeSignature .\secotron-akv-ksp-<version>-x64.msi).Status` is `Valid`, signer
-`CN=SECOTRON`.
-
-The MSI creates the configuration folder so that only SYSTEM and Administrators can change it; the
-provider refuses a `config.json` anyone else could have written. Writing the folder yourself (or
-unsure)? Lock it (elevated):
-
-```powershell
-$dir = "$env:ProgramData\SECOTRON\AKV-KSP"
-New-Item -ItemType Directory -Force $dir | Out-Null
-icacls $dir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F'
-icacls $dir /setowner '*S-1-5-32-544' /T
-```
-
-Then write the config:
-
-```json
-// %ProgramData%\SECOTRON\AKV-KSP\config.json
-{ "keys": { "SECOTRON Root CA R1": "https://kv-pki.vault.azure.net/keys/secotron-root-ca-r1/<version>" } }
-```
-
-**4. Check** it (elevated):
-
-```powershell
-secotron-akv-ksp status     # 0 = healthy
-```
-
-**5. Install the CA** on the Key Vault key:
-
-```powershell
-Install-AdcsCertificationAuthority -CAType StandaloneRootCA `
-  -CryptoProviderName "RSA#SECOTRON Azure Key Vault Key Storage Provider" `
-  -KeyContainerName "SECOTRON Root CA R1" -HashAlgorithmName SHA256 -ValidityPeriod Years -ValidityPeriodUnits 20 -Force
-```
-
-Done. Every certificate and CRL the CA signs is now signed inside Key Vault.
-
-> **Security.** Anything that can run code on the CA server, or Azure roles that can run code on
-> the VM, can sign with the CA key: treat the CA VM, its resource group and its identity as
-> **Tier 0**. Read the [security model](docs/TECHNICAL.md#-security-model) and the
-> [vault checklist](docs/TECHNICAL.md#-vault-setup-for-a-ca-key) before going to production.
->
-> **Upgrades.** `Stop-Service certsvc`, install the new MSI, `Start-Service certsvc`.
-
-> **Naming.** The key container name is the CA name AD CS shows. We use the common
-> `<Org> <Role> CA <Generation>` scheme (**SECOTRON Root CA R1**, **SECOTRON IM SSL CA X1**, …);
-> see [CA naming](docs/TECHNICAL.md#ca-naming-convention).
-
-## 🔄 How a signature flows
-
-![Signing flow](docs/diagrams/signing-flow.png)
+> **Security.** Anything that can run code on the server, or Azure roles that can run code on the
+> VM, can sign with the key: treat the VM, its resource group and its identity as **Tier 0**.
+> Read the [security model](https://docs.secotron.eu/ksp/security/security-model/) before going to production.
 
 ## 📚 Documentation
 
-| Document | For |
+| | |
 | --- | --- |
-| [docs/TECHNICAL.md](docs/TECHNICAL.md) | Requirements, full configuration reference with examples, authentication, private endpoints and proxies, Key Vault limits and retry behaviour, events, security model, cost comparison |
-| [docs/MIGRATION.md](docs/MIGRATION.md) | Moving an existing CA to Key Vault in place, rollback, or a new root with cross-certification |
-| [docs/COMPLIANCE.md](docs/COMPLIANCE.md) | Standard vs Premium vs Managed HSM, and mapping to ISO 27001, NIS2, CIS, CSA CCM, CA/B Forum, PCI DSS, NIST |
-| [TROUBLESHOOTING.md](TROUBLESHOOTING.md) | Symptoms, event IDs, debug tracing, support bundle |
-| [docs/TESTERS-WANTED.md](docs/TESTERS-WANTED.md) | Implemented but not yet validated: what we would like you to test, and how to report |
-| [samples/](samples) | Config examples, Datadog, Azure Monitor workbook / alerts / KQL |
-| [CONTRIBUTING.md](CONTRIBUTING.md) | Build, test, VM tests, release process |
+| [docs.secotron.eu/ksp](https://docs.secotron.eu/ksp/) | Get started, setups, concepts, operations, security, reference |
+| [Troubleshooting](https://docs.secotron.eu/ksp/operations/troubleshooting/) | Symptoms, event IDs, debug tracing, support bundle |
+| [samples/](samples) | Config examples, custom role, Datadog, Azure Monitor workbook / alerts / KQL |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Build, test, VM tests, release process, docs site |
 | [SECURITY.md](SECURITY.md) | Reporting a vulnerability |
 
 Updates: `secotron-akv-ksp check-update` tells you when a newer release exists (exit code 4).
