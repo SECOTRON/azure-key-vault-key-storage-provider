@@ -172,7 +172,8 @@ resource "azurerm_key_vault" "dnssec" {
 }
 
 # "AKV KSP CI Key Creator": the CI copy of samples/roles/key-creator.json (keys create, read,
-# sign, verify, delete; no purge), created by scripts/azure/bootstrap-ci.sh, on this vault only.
+# sign, verify, delete; no purge) plus encrypt/decrypt for the decryption test, created by
+# scripts/azure/bootstrap-ci.sh, on this vault only.
 resource "azurerm_role_assignment" "dc_dnssec_vault" {
   count                = local.dc_count
   scope                = azurerm_key_vault.dnssec[0].id
