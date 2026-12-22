@@ -22,10 +22,11 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Security::Cryptography::{
     BCryptBufferDesc, NCryptAlgorithmName, NCryptKeyName, AT_KEYEXCHANGE, AT_SIGNATURE,
-    BCRYPT_INTERFACE_VERSION, BCRYPT_PAD_PKCS1, BCRYPT_PAD_PSS, BCRYPT_PKCS1_PADDING_INFO,
-    NCRYPT_ASYMMETRIC_ENCRYPTION_INTERFACE, NCRYPT_KEY_HANDLE, NCRYPT_KEY_STORAGE_FUNCTION_TABLE,
-    NCRYPT_MACHINE_KEY_FLAG, NCRYPT_OVERWRITE_KEY_FLAG, NCRYPT_PERSIST_ONLY_FLAG,
-    NCRYPT_PROV_HANDLE, NCRYPT_SECRET_HANDLE, NCRYPT_SIGNATURE_INTERFACE,
+    BCRYPT_INTERFACE_VERSION, BCRYPT_OAEP_PADDING_INFO, BCRYPT_PAD_PKCS1, BCRYPT_PAD_PSS,
+    BCRYPT_PKCS1_PADDING_INFO, NCRYPT_ASYMMETRIC_ENCRYPTION_INTERFACE,
+    NCRYPT_ASYMMETRIC_ENCRYPTION_OPERATION, NCRYPT_KEY_HANDLE, NCRYPT_KEY_STORAGE_FUNCTION_TABLE,
+    NCRYPT_MACHINE_KEY_FLAG, NCRYPT_OVERWRITE_KEY_FLAG, NCRYPT_PAD_OAEP_FLAG,
+    NCRYPT_PERSIST_ONLY_FLAG, NCRYPT_PROV_HANDLE, NCRYPT_SECRET_HANDLE, NCRYPT_SIGNATURE_INTERFACE,
     NCRYPT_SIGNATURE_OPERATION, NCRYPT_SILENT_FLAG,
 };
 
@@ -441,14 +442,26 @@ unsafe extern "system" fn enum_algorithms(
             *pcount = 0;
             *pplist = std::ptr::null_mut();
         }
-        // Signing is the only operation this provider offers.
-        if operations != 0 && operations & NCRYPT_SIGNATURE_OPERATION == 0 {
+        // RSA signs and encrypts/decrypts; ECDSA only signs (no key agreement in Key Vault).
+        let ops_of = |alg: &str| {
+            if alg == "RSA" {
+                NCRYPT_SIGNATURE_OPERATION | NCRYPT_ASYMMETRIC_ENCRYPTION_OPERATION
+            } else {
+                NCRYPT_SIGNATURE_OPERATION
+            }
+        };
+        let algs: Vec<&str> = ALGORITHMS
+            .iter()
+            .copied()
+            .filter(|a| operations == 0 || ops_of(a) & operations != 0)
+            .collect();
+        if algs.is_empty() {
             return Ok(());
         }
         // Report classes the way Microsoft's KSPs do: RSA under asymmetric encryption, ECDSA
         // under signature. Certificate enrollment and AD CS group providers by these classes.
-        let strings: Vec<Vec<u16>> = ALGORITHMS.iter().map(|a| to_wide(a)).collect();
-        let list: Vec<NCryptAlgorithmName> = ALGORITHMS
+        let strings: Vec<Vec<u16>> = algs.iter().map(|a| to_wide(a)).collect();
+        let list: Vec<NCryptAlgorithmName> = algs
             .iter()
             .zip(&strings)
             .map(|(alg, s)| NCryptAlgorithmName {
@@ -458,7 +471,7 @@ unsafe extern "system" fn enum_algorithms(
                 } else {
                     NCRYPT_SIGNATURE_INTERFACE
                 },
-                dwAlgOperations: NCRYPT_SIGNATURE_OPERATION,
+                dwAlgOperations: ops_of(alg),
                 dwFlags: 0,
             })
             .collect();
@@ -624,6 +637,196 @@ unsafe extern "system" fn sign_hash(
         // SAFETY: pointer contract is ncrypt's.
         unsafe { write_out(&sig, pbsig, cbsig, pcb) }
     })
+}
+
+/// `pszAlgId` and `cbLabel` from a `BCRYPT_OAEP_PADDING_INFO`, when the caller asked for OAEP.
+///
+/// # Safety
+/// With NCRYPT_PAD_OAEP_FLAG in `flags`, `padding` must be null or point to a
+/// BCRYPT_OAEP_PADDING_INFO (the NCrypt contract).
+unsafe fn oaep_info(padding: *const c_void, flags: u32) -> (Option<String>, u32) {
+    if flags & NCRYPT_PAD_OAEP_FLAG == 0 || padding.is_null() {
+        return (None, 0);
+    }
+    // SAFETY: per the contract above.
+    unsafe {
+        let p = &*(padding as *const BCRYPT_OAEP_PADDING_INFO);
+        (from_pcwstr(p.pszAlgId), p.cbLabel)
+    }
+}
+
+/// RSA decryption in Key Vault (`keys/decrypt`): OAEP with SHA-1 or SHA-256, or PKCS#1 v1.5.
+/// The plaintext length is only known afterwards, so a size query answers the key length (as
+/// Microsoft's sample KSP does).
+unsafe extern "system" fn decrypt(
+    hprov: NCRYPT_PROV_HANDLE,
+    hkey: NCRYPT_KEY_HANDLE,
+    pbinput: *const u8,
+    cbinput: u32,
+    padding: *const c_void,
+    pboutput: *mut u8,
+    cboutput: u32,
+    pcb: *mut u32,
+    flags: u32,
+) -> i32 {
+    run("Decrypt", || {
+        let entry = key_entry(hprov, hkey)?;
+        if pcb.is_null() {
+            return Err(KspError::InvalidParameter("pcbResult"));
+        }
+        let key = entry.key()?;
+        // SAFETY: NCrypt contract for pPaddingInfo.
+        let (hash, label) = unsafe { oaep_info(padding, flags) };
+        let scheme = crate::provider::decrypt_scheme(flags, hash.as_deref(), label)?;
+        diag::detail(|| format!("key={} scheme={scheme:?} size={cbinput}", entry.label()));
+        if pboutput.is_null() {
+            // SAFETY: checked non-null above.
+            unsafe { *pcb = key.signature_len() as u32 };
+            return Ok(());
+        }
+        if pbinput.is_null() || cbinput == 0 {
+            return Err(KspError::InvalidParameter("pbInput"));
+        }
+        // SAFETY: ncrypt guarantees `pbinput` is valid for `cbinput` bytes.
+        let input = unsafe { std::slice::from_raw_parts(pbinput, cbinput as usize) };
+        let mut plain = key.decrypt(input, scheme)?;
+        // SAFETY: pointer contract is ncrypt's.
+        let r = unsafe { write_out(&plain, pboutput, cboutput, pcb) };
+        plain.fill(0);
+        r
+    })
+}
+
+/// RSA encryption needs only the public key, so it runs locally (BCrypt), like verification.
+unsafe extern "system" fn encrypt(
+    hprov: NCRYPT_PROV_HANDLE,
+    hkey: NCRYPT_KEY_HANDLE,
+    pbinput: *const u8,
+    cbinput: u32,
+    padding: *const c_void,
+    pboutput: *mut u8,
+    cboutput: u32,
+    pcb: *mut u32,
+    flags: u32,
+) -> i32 {
+    run("Encrypt", || {
+        let entry = key_entry(hprov, hkey)?;
+        if pcb.is_null() {
+            return Err(KspError::InvalidParameter("pcbResult"));
+        }
+        let key = entry.key()?;
+        if key.algorithm_group() != "RSA" {
+            return Err(KspError::NotSupported("encryption with an EC key"));
+        }
+        // Same schemes as decryption, so whatever is encrypted here Key Vault can decrypt.
+        // SAFETY: NCrypt contract for pPaddingInfo.
+        let (hash, label) = unsafe { oaep_info(padding, flags) };
+        let scheme = crate::provider::decrypt_scheme(flags, hash.as_deref(), label)?;
+        if pboutput.is_null() {
+            // SAFETY: checked non-null above.
+            unsafe { *pcb = key.signature_len() as u32 };
+            return Ok(());
+        }
+        let input: &[u8] = if pbinput.is_null() || cbinput == 0 {
+            &[]
+        } else {
+            // SAFETY: ncrypt guarantees `pbinput` is valid for `cbinput` bytes.
+            unsafe { std::slice::from_raw_parts(pbinput, cbinput as usize) }
+        };
+        let out = encrypt_local(key, scheme, input)?;
+        // SAFETY: pointer contract is ncrypt's.
+        unsafe { write_out(&out, pboutput, cboutput, pcb) }
+    })
+}
+
+#[cfg(windows)]
+fn encrypt_local(
+    key: &Key,
+    scheme: crate::backend::DecryptScheme,
+    input: &[u8],
+) -> Result<Vec<u8>, KspError> {
+    use crate::backend::DecryptScheme;
+    use windows_sys::Win32::Security::Cryptography::{
+        BCryptCloseAlgorithmProvider, BCryptDestroyKey, BCryptEncrypt, BCryptImportKeyPair,
+        BCryptOpenAlgorithmProvider, BCRYPT_PAD_OAEP,
+    };
+    let blob = key.export_public(crate::provider::BLOB_RSA_PUBLIC)?;
+    let alg = to_wide("RSA");
+    let blob_type = to_wide(crate::provider::BLOB_RSA_PUBLIC);
+    let hash = to_wide(if scheme == DecryptScheme::OaepSha256 {
+        "SHA256"
+    } else {
+        "SHA1"
+    });
+    // Our own padding information: never hand a caller pointer on to BCrypt.
+    let oaep = BCRYPT_OAEP_PADDING_INFO {
+        pszAlgId: hash.as_ptr(),
+        pbLabel: std::ptr::null_mut(),
+        cbLabel: 0,
+    };
+    let (pad, pad_flags) = match scheme {
+        DecryptScheme::Pkcs1 => (std::ptr::null(), BCRYPT_PAD_PKCS1),
+        _ => (&oaep as *const _ as *const c_void, BCRYPT_PAD_OAEP),
+    };
+    // SAFETY: plain BCrypt calls on local buffers; handles are released on every path.
+    unsafe {
+        let mut halg = std::ptr::null_mut();
+        let st = BCryptOpenAlgorithmProvider(&mut halg, alg.as_ptr(), std::ptr::null(), 0);
+        if st != 0 {
+            return Err(KspError::Internal(format!(
+                "BCryptOpenAlgorithmProvider: 0x{st:08X}"
+            )));
+        }
+        let mut hkey = std::ptr::null_mut();
+        let st = BCryptImportKeyPair(
+            halg,
+            std::ptr::null_mut(),
+            blob_type.as_ptr(),
+            &mut hkey,
+            blob.as_ptr(),
+            blob.len() as u32,
+            0,
+        );
+        if st != 0 {
+            BCryptCloseAlgorithmProvider(halg, 0);
+            return Err(KspError::Internal(format!(
+                "BCryptImportKeyPair: 0x{st:08X}"
+            )));
+        }
+        let mut out = vec![0u8; key.signature_len()];
+        let mut n = 0u32;
+        let st = BCryptEncrypt(
+            hkey,
+            input.as_ptr(),
+            input.len() as u32,
+            pad,
+            std::ptr::null_mut(),
+            0,
+            out.as_mut_ptr(),
+            out.len() as u32,
+            &mut n,
+            pad_flags,
+        );
+        BCryptDestroyKey(hkey);
+        BCryptCloseAlgorithmProvider(halg, 0);
+        if st != 0 {
+            // Typically a message too long for the key and padding.
+            return Err(KspError::InvalidParameter(
+                "BCryptEncrypt refused the input (too long for the key and padding?)",
+            ));
+        }
+        out.truncate(n as usize);
+        Ok(out)
+    }
+}
+
+#[cfg(not(windows))]
+fn encrypt_local(
+    _key: &Key,
+    _scheme: crate::backend::DecryptScheme,
+    _input: &[u8],
+) -> Result<Vec<u8>, KspError> {
+    Err(KspError::NotSupported("encryption needs Windows BCrypt"))
 }
 
 /// Verification needs only the public key, so it runs locally (BCrypt), never in Key Vault.
@@ -1070,11 +1273,10 @@ macro_rules! unsupported {
 
 unsupported! {
     set_provider_property(NCRYPT_PROV_HANDLE, PCWSTR, *const u8, u32, u32);
-    encrypt(NCRYPT_PROV_HANDLE, NCRYPT_KEY_HANDLE, *const u8, u32, *const c_void, *mut u8, u32, *mut u32, u32);
-    decrypt(NCRYPT_PROV_HANDLE, NCRYPT_KEY_HANDLE, *const u8, u32, *const c_void, *mut u8, u32, *mut u32, u32);
     import_key(NCRYPT_PROV_HANDLE, NCRYPT_KEY_HANDLE, PCWSTR, *const BCryptBufferDesc, *mut NCRYPT_KEY_HANDLE, *const u8, u32, u32);
     prompt_user(NCRYPT_PROV_HANDLE, NCRYPT_KEY_HANDLE, PCWSTR, u32);
     notify_change_key(NCRYPT_PROV_HANDLE, *mut HANDLE, u32);
+    // Key Vault has no key agreement (ECDH) operation on its keys.
     secret_agreement(NCRYPT_PROV_HANDLE, NCRYPT_KEY_HANDLE, NCRYPT_KEY_HANDLE, *mut NCRYPT_SECRET_HANDLE, u32);
     derive_key(NCRYPT_PROV_HANDLE, NCRYPT_SECRET_HANDLE, PCWSTR, *const BCryptBufferDesc, *mut u8, u32, *mut u32, u32);
     free_secret(NCRYPT_PROV_HANDLE, NCRYPT_SECRET_HANDLE);
@@ -1592,13 +1794,34 @@ mod tests {
             assert_eq!(from_pcwstr(algs[0].pszName).unwrap(), "RSA");
             assert_eq!(algs[0].dwClass, NCRYPT_ASYMMETRIC_ENCRYPTION_INTERFACE);
             assert_eq!(algs[1].dwClass, NCRYPT_SIGNATURE_INTERFACE);
-            assert_eq!((e.t.FreeBuffer.unwrap())(list as *mut c_void), 0);
-            // Encryption-only request: nothing to offer.
             assert_eq!(
-                (e.t.EnumAlgorithms.unwrap())(hp, 1, &mut n, &mut list, 0),
+                algs[0].dwAlgOperations,
+                NCRYPT_SIGNATURE_OPERATION | NCRYPT_ASYMMETRIC_ENCRYPTION_OPERATION
+            );
+            assert_eq!(algs[1].dwAlgOperations, NCRYPT_SIGNATURE_OPERATION);
+            assert_eq!((e.t.FreeBuffer.unwrap())(list as *mut c_void), 0);
+            // Asymmetric encryption: RSA only.
+            assert_eq!(
+                (e.t.EnumAlgorithms.unwrap())(
+                    hp,
+                    NCRYPT_ASYMMETRIC_ENCRYPTION_OPERATION,
+                    &mut n,
+                    &mut list,
+                    0
+                ),
                 0
             );
-            assert_eq!((n, list.is_null()), (0, true));
+            assert_eq!(n, 1);
+            assert_eq!(from_pcwstr((*list).pszName).unwrap(), "RSA");
+            assert_eq!((e.t.FreeBuffer.unwrap())(list as *mut c_void), 0);
+            // Symmetric ciphers and key agreement: nothing to offer.
+            for op in [1, 8] {
+                assert_eq!(
+                    (e.t.EnumAlgorithms.unwrap())(hp, op, &mut n, &mut list, 0),
+                    0
+                );
+                assert_eq!((n, list.is_null()), (0, true));
+            }
             let ok = to_wide("ECDSA_P384");
             let no = to_wide("AES");
             assert_eq!((e.t.IsAlgSupported.unwrap())(hp, ok.as_ptr(), 0), 0);
@@ -2067,5 +2290,146 @@ mod tests {
             unsafe { (e.t.DeleteKey.unwrap())(hp, hca, 0) },
             NTE_NOT_SUPPORTED
         );
+    }
+
+    #[test]
+    fn decrypt_size_query_padding_and_key_vault_call() {
+        let e = env();
+        let (hp, hk) = open(&e, "RsaCA");
+        let sha256 = to_wide("SHA256");
+        let oaep = BCRYPT_OAEP_PADDING_INFO {
+            pszAlgId: sha256.as_ptr(),
+            pbLabel: std::ptr::null_mut(),
+            cbLabel: 0,
+        };
+        let pad = &oaep as *const _ as *const c_void;
+        let ct = [3u8; 256];
+        let mut out = [0u8; 256];
+        let mut n = 0u32;
+        let dec = |input: &[u8], pad: *const c_void, out: *mut u8, cb: u32, n: &mut u32, flags| unsafe {
+            (e.t.Decrypt.unwrap())(
+                hp,
+                hk,
+                input.as_ptr(),
+                input.len() as u32,
+                pad,
+                out,
+                cb,
+                n,
+                flags,
+            )
+        };
+        // Size query: the key length, nothing sent to Key Vault.
+        assert_eq!(
+            dec(
+                &ct,
+                pad,
+                std::ptr::null_mut(),
+                0,
+                &mut n,
+                NCRYPT_PAD_OAEP_FLAG
+            ),
+            0
+        );
+        assert_eq!(n, 256);
+        assert!(e.backend.decrypts.lock().unwrap().is_empty());
+        assert_eq!(
+            dec(
+                &ct,
+                pad,
+                out.as_mut_ptr(),
+                256,
+                &mut n,
+                NCRYPT_PAD_OAEP_FLAG
+            ),
+            0
+        );
+        assert_eq!(&out[..n as usize], crate::fake::PLAINTEXT);
+        let calls = e.backend.decrypts.lock().unwrap().clone();
+        assert_eq!(calls[0].0, "https://v/keys/rsa/1");
+        assert_eq!(calls[0].1, crate::backend::DecryptScheme::OaepSha256);
+        // PKCS#1 v1.5; no padding, a label, or no padding info are refused before Key Vault.
+        assert_eq!(
+            dec(&ct, std::ptr::null(), out.as_mut_ptr(), 256, &mut n, 2),
+            0
+        );
+        assert_eq!(
+            dec(&ct, std::ptr::null(), out.as_mut_ptr(), 256, &mut n, 1),
+            NTE_NOT_SUPPORTED
+        );
+        assert_eq!(
+            dec(
+                &ct,
+                std::ptr::null(),
+                out.as_mut_ptr(),
+                256,
+                &mut n,
+                NCRYPT_PAD_OAEP_FLAG
+            ),
+            NTE_INVALID_PARAMETER
+        );
+        let mut label = [1u8; 4];
+        let labelled = BCRYPT_OAEP_PADDING_INFO {
+            pszAlgId: sha256.as_ptr(),
+            pbLabel: label.as_mut_ptr(),
+            cbLabel: 4,
+        };
+        assert_eq!(
+            dec(
+                &ct,
+                &labelled as *const _ as *const c_void,
+                out.as_mut_ptr(),
+                256,
+                &mut n,
+                NCRYPT_PAD_OAEP_FLAG
+            ),
+            NTE_NOT_SUPPORTED
+        );
+        assert_eq!(e.backend.decrypts.lock().unwrap().len(), 2);
+        // EC keys neither decrypt nor encrypt.
+        let (hp2, hec) = open(&e, "EcCA");
+        let r = unsafe {
+            (e.t.Decrypt.unwrap())(
+                hp2,
+                hec,
+                ct.as_ptr(),
+                64,
+                std::ptr::null(),
+                out.as_mut_ptr(),
+                256,
+                &mut n,
+                2,
+            )
+        };
+        assert_eq!(r, NTE_NOT_SUPPORTED);
+        let r = unsafe {
+            (e.t.Encrypt.unwrap())(
+                hp2,
+                hec,
+                ct.as_ptr(),
+                8,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                0,
+                &mut n,
+                2,
+            )
+        };
+        assert_eq!(r, NTE_NOT_SUPPORTED);
+        // Encryption size query for RSA: the key length.
+        let r = unsafe {
+            (e.t.Encrypt.unwrap())(
+                hp,
+                hk,
+                ct.as_ptr(),
+                8,
+                pad,
+                std::ptr::null_mut(),
+                0,
+                &mut n,
+                NCRYPT_PAD_OAEP_FLAG,
+            )
+        };
+        assert_eq!((r, n), (0, 256));
     }
 }

@@ -1,7 +1,9 @@
 //! Process-wide wiring: which backend to sign with and where the config lives.
 
 use crate::appinsights::AppInsightsSink;
-use crate::backend::{BackendError, NamedKey, NewKeySpec, SigScheme, SignBackend};
+use crate::backend::{
+    BackendError, DecryptScheme, KeyUsage, NamedKey, NewKeySpec, SigScheme, SignBackend,
+};
 use crate::config::Config;
 use crate::config::Diagnostics;
 use crate::diag::{self, id, Event, Level, RateLimited, Sink};
@@ -127,6 +129,17 @@ impl SignBackend for Deferred {
     }
     fn delete_key(&self, kid: &str) -> Result<bool, BackendError> {
         backend(&self.0).delete_key(kid)
+    }
+    fn key_usage(&self, uri: &str) -> KeyUsage {
+        built_backend().map_or(KeyUsage::SIGN, |b| b.key_usage(uri))
+    }
+    fn decrypt(
+        &self,
+        uri: &str,
+        scheme: DecryptScheme,
+        ciphertext: &[u8],
+    ) -> Result<Vec<u8>, BackendError> {
+        backend(&self.0).decrypt(uri, scheme, ciphertext)
     }
 }
 

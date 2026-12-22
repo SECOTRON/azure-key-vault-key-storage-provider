@@ -1,12 +1,15 @@
 //! Azure Key Vault / Managed HSM REST backend.
 //!
-//! Two data-plane calls are used: `GET {kid}` for the public key and `POST {kid}/sign`
-//! for signatures over a pre-computed digest. The private key never leaves Key Vault.
+//! Data-plane calls: `GET {kid}` for the public key and its `key_ops`, `POST {kid}/sign` for
+//! signatures over a pre-computed digest, `POST {kid}/decrypt` for RSA decryption, and for
+//! keys the provider creates (`create` in config.json) `GET`, `POST .../create` and `DELETE`
+//! by name. The private key never leaves Key Vault.
 //! Authentication is a managed identity token (Azure Instance Metadata Service, or the Azure
 //! Arc agent: `arc`) or a service principal (`entra`).
 
 use crate::backend::{
-    BackendError, Deadline, HashAlg, NamedKey, NewKeySpec, SigScheme, SignBackend, OPERATION_BUDGET,
+    BackendError, Deadline, DecryptScheme, HashAlg, KeyUsage, NamedKey, NewKeySpec, SigScheme,
+    SignBackend, OPERATION_BUDGET,
 };
 use crate::der::{self, Curve};
 use crate::diag::{self, id, Event, Level};
@@ -254,6 +257,7 @@ impl TokenSource for ImdsToken {
 
 struct CachedKey {
     spki: Vec<u8>,
+    usage: KeyUsage,
     /// Versioned key id, pinned for the life of the process: signing always uses it, so the
     /// provider signs with the key it reported, even if a new version appears in Key Vault.
     kid: KeyRef,
@@ -682,7 +686,7 @@ impl KeyVaultBackend {
         if status != 200 {
             return Err(self.error_for(status, &body, uri));
         }
-        let (spki, kid) = parse_key_bundle(&body)?;
+        let (spki, kid, usage) = parse_key_bundle(&body)?;
         // Never follow a key id to another host: the bearer token goes wherever we POST.
         let kid = KeyRef::parse(&kid, self.allow_insecure)?;
         if kid.host() != kr.host() {
@@ -719,6 +723,7 @@ impl KeyVaultBackend {
         }
         let cached = std::sync::Arc::new(CachedKey {
             spki,
+            usage,
             kid,
             fetched: Instant::now(),
         });
@@ -742,6 +747,15 @@ pub fn jws_alg(scheme: SigScheme) -> &'static str {
     }
 }
 
+/// JWE algorithm name Key Vault expects for an RSA decryption scheme.
+pub fn jwe_alg(scheme: DecryptScheme) -> &'static str {
+    match scheme {
+        DecryptScheme::OaepSha1 => "RSA-OAEP",
+        DecryptScheme::OaepSha256 => "RSA-OAEP-256",
+        DecryptScheme::Pkcs1 => "RSA1_5",
+    }
+}
+
 #[derive(Deserialize)]
 struct KeyBundle {
     key: Jwk,
@@ -762,9 +776,12 @@ struct Jwk {
     y: Option<String>,
 }
 
-/// Parses a Key Vault key bundle into (SubjectPublicKeyInfo DER, versioned key id).
-fn parse_key_bundle(body: &str) -> Result<(Vec<u8>, String), BackendError> {
-    parse_key_bundle_tags(body).map(|(spki, kid, _)| (spki, kid))
+/// Parses a Key Vault key bundle into (SubjectPublicKeyInfo DER, versioned key id, usage).
+fn parse_key_bundle(body: &str) -> Result<(Vec<u8>, String, KeyUsage), BackendError> {
+    let bundle: KeyBundle = serde_json::from_str(body)
+        .map_err(|e| unavailable(format!("unexpected Key Vault key response: {e}")))?;
+    let usage = KeyUsage::from_ops(bundle.key.key_ops.as_deref());
+    parse_key_bundle_tags(body).map(|(spki, kid, _)| (spki, kid, usage))
 }
 
 type Tags = HashMap<String, String>;
@@ -776,9 +793,9 @@ fn parse_key_bundle_tags(body: &str) -> Result<(Vec<u8>, String, Tags), BackendE
     let tags = bundle.tags.unwrap_or_default();
     let k = bundle.key;
     if let Some(ops) = &k.key_ops {
-        if !ops.iter().any(|o| o == "sign") {
+        if !ops.iter().any(|o| o == "sign" || o == "decrypt") {
             return Err(BackendError::Unsupported(format!(
-                "key {} does not allow the 'sign' operation (key_ops: {ops:?})",
+                "key {} allows neither 'sign' nor 'decrypt' (key_ops: {ops:?})",
                 k.kid
             )));
         }
@@ -881,6 +898,38 @@ impl SignBackend for KeyVaultBackend {
         unb64(&signed.value)
     }
 
+    fn key_usage(&self, key_uri: &str) -> KeyUsage {
+        self.keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key_uri)
+            .map_or(KeyUsage::SIGN, |c| c.usage)
+    }
+
+    fn decrypt(
+        &self,
+        key_uri: &str,
+        scheme: DecryptScheme,
+        ciphertext: &[u8],
+    ) -> Result<Vec<u8>, BackendError> {
+        let deadline = Deadline::after(self.budget);
+        let key = self.resolve(key_uri, deadline)?;
+        let url = format!("{}/decrypt?api-version={API_VERSION}", key.kid.base);
+        let body =
+            serde_json::json!({ "alg": jwe_alg(scheme), "value": b64(ciphertext) }).to_string();
+        let (status, resp) = self.send(&key.kid, &url, &Method::Post(&body), deadline)?;
+        if status != 200 {
+            return Err(self.error_for(status, &resp, key_uri));
+        }
+        #[derive(Deserialize)]
+        struct Decrypted {
+            value: String,
+        }
+        let d: Decrypted = serde_json::from_str(&resp)
+            .map_err(|e| unavailable(format!("unexpected Key Vault decrypt response: {e}")))?;
+        unb64(&d.value)
+    }
+
     fn find_key(&self, vault: &str, name: &str) -> Result<Option<NamedKey>, BackendError> {
         let kr = self.named(vault, name)?;
         let url = format!("{}?api-version={API_VERSION}", kr.base);
@@ -904,7 +953,7 @@ impl SignBackend for KeyVaultBackend {
         let url = format!("{}/create?api-version={API_VERSION}", kr.base);
         let mut body = serde_json::json!({
             "kty": spec.kty,
-            "key_ops": ["sign", "verify"],
+            "key_ops": spec.key_ops,
             "attributes": { "enabled": true },
             "tags": tags.iter().cloned().collect::<HashMap<_, _>>(),
         });
@@ -1112,6 +1161,7 @@ mod tests {
             kty: "RSA-HSM",
             key_size: Some(2048),
             crv: None,
+            key_ops: vec!["sign", "verify"],
         };
         let tags = vec![("cng-name".to_string(), "{X}".to_string())];
         let made = b.create_key(&m.base, "dnssec-x", &spec, &tags).unwrap();
@@ -1157,12 +1207,55 @@ mod tests {
     }
 
     #[test]
+    fn decrypts_through_key_vault_and_reads_key_ops() {
+        let m = Mock::start(|base, r| {
+            if r.method == "POST" {
+                return json(
+                    200,
+                    format!(
+                        r#"{{"kid":"{base}/keys/ca/v1","value":"{}"}}"#,
+                        b64(b"secret")
+                    ),
+                );
+            }
+            let mut b: serde_json::Value =
+                serde_json::from_str(&jwk_rsa(&format!("{base}/keys/ca/v1"))).unwrap();
+            b["key"]["key_ops"] = serde_json::json!(["decrypt", "encrypt"]);
+            json(200, b.to_string())
+        });
+        let b = backend();
+        let uri = format!("{}/keys/ca/v1", m.base);
+        // A decrypt-only key is usable (it used to be refused for lacking 'sign').
+        assert_eq!(b.public_key_spki(&uri).unwrap(), RSA);
+        assert_eq!(
+            b.key_usage(&uri),
+            KeyUsage {
+                sign: false,
+                decrypt: true
+            }
+        );
+        assert_eq!(
+            b.decrypt(&uri, DecryptScheme::OaepSha256, &[9; 256])
+                .unwrap(),
+            b"secret"
+        );
+        let r = m.requests().pop().unwrap();
+        assert_eq!(r.target, "/keys/ca/v1/decrypt?api-version=7.4");
+        let body: serde_json::Value = serde_json::from_str(&r.body).unwrap();
+        assert_eq!(body["alg"], "RSA-OAEP-256");
+        assert_eq!(body["value"], b64(&[9; 256]));
+        assert_eq!(jwe_alg(DecryptScheme::OaepSha1), "RSA-OAEP");
+        assert_eq!(jwe_alg(DecryptScheme::Pkcs1), "RSA1_5");
+    }
+
+    #[test]
     fn a_created_key_on_another_host_is_refused() {
         let m = Mock::start(|_, _| json(200, jwk_rsa("https://evil.vault.azure.net/keys/k/v1")));
         let spec = NewKeySpec {
             kty: "RSA",
             key_size: Some(2048),
             crv: None,
+            key_ops: vec!["sign", "verify"],
         };
         assert!(backend().create_key(&m.base, "k", &spec, &[]).is_err());
         assert!(backend().find_key(&m.base, "k").is_err());
@@ -1566,6 +1659,7 @@ mod tests {
         // Expire the cache: the refresh asks for the pinned version, not the current one.
         if let Some(c) = b.keys.lock().unwrap().get_mut(&uri) {
             *c = Arc::new(CachedKey {
+                usage: KeyUsage::SIGN,
                 spki: c.spki.clone(),
                 kid: c.kid.clone(),
                 fetched: Instant::now() - KEY_CACHE_TTL,

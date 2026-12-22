@@ -1,7 +1,9 @@
 //! In-memory `SignBackend` for tests. Returns well-formed but cryptographically
 //! meaningless signatures; real signatures are verified in the VM integration tests.
 
-use crate::backend::{BackendError, NamedKey, NewKeySpec, SigScheme, SignBackend};
+use crate::backend::{
+    BackendError, DecryptScheme, KeyUsage, NamedKey, NewKeySpec, SigScheme, SignBackend,
+};
 use crate::der::{parse_spki, PublicKey};
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -23,7 +25,14 @@ pub struct FakeBackend {
     pub fail_create: bool,
     /// Answer `delete_key` like an identity without keys/delete.
     pub no_delete: bool,
+    /// Usage per key URI; keys not listed may do everything (key_ops absent).
+    usages: HashMap<String, KeyUsage>,
+    /// Every `decrypt` request: (uri, scheme, ciphertext).
+    pub decrypts: Mutex<Vec<(String, DecryptScheme, Vec<u8>)>>,
 }
+
+/// What the fake "decrypts" any ciphertext to.
+pub const PLAINTEXT: &[u8] = b"fake plaintext";
 
 const RSA2048: &[u8] = include_bytes!("../tests/fixtures/rsa2048.spki.der");
 const P256: &[u8] = include_bytes!("../tests/fixtures/p256.spki.der");
@@ -32,6 +41,12 @@ const P384: &[u8] = include_bytes!("../tests/fixtures/p384.spki.der");
 impl FakeBackend {
     pub fn with_key(mut self, uri: &str, spki: &[u8]) -> Self {
         self.keys.insert(uri.to_string(), spki.to_vec());
+        self
+    }
+
+    /// Give a key a usage other than everything.
+    pub fn with_usage(mut self, uri: &str, usage: KeyUsage) -> Self {
+        self.usages.insert(uri.to_string(), usage);
         self
     }
 
@@ -75,6 +90,37 @@ impl SignBackend for FakeBackend {
             .unwrap()
             .get(&format!("{vault}/keys/{name}"))
             .cloned())
+    }
+
+    fn key_usage(&self, key_uri: &str) -> KeyUsage {
+        if let Some(u) = self.usages.get(key_uri) {
+            return *u;
+        }
+        let created = self
+            .creates
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(v, n, _, _)| key_uri.starts_with(&format!("{v}/keys/{n}/")))
+            .map(|(_, _, spec, _)| KeyUsage {
+                sign: spec.key_ops.contains(&"sign"),
+                decrypt: spec.key_ops.contains(&"decrypt"),
+            });
+        created.unwrap_or(KeyUsage::ALL)
+    }
+
+    fn decrypt(
+        &self,
+        key_uri: &str,
+        scheme: DecryptScheme,
+        ciphertext: &[u8],
+    ) -> Result<Vec<u8>, BackendError> {
+        self.public_key_spki(key_uri)?;
+        self.decrypts
+            .lock()
+            .unwrap()
+            .push((key_uri.to_string(), scheme, ciphertext.to_vec()));
+        Ok(PLAINTEXT.to_vec())
     }
 
     fn delete_key(&self, kid: &str) -> Result<bool, BackendError> {

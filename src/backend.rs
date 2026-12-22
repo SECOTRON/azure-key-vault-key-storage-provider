@@ -25,6 +25,46 @@ pub enum BackendError {
     Unavailable(String),
 }
 
+/// RSA decryption schemes Key Vault offers (JWE `alg`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecryptScheme {
+    /// RSAES-OAEP with SHA-1 and MGF1-SHA-1 (`RSA-OAEP`).
+    OaepSha1,
+    /// RSAES-OAEP with SHA-256 and MGF1-SHA-256 (`RSA-OAEP-256`).
+    OaepSha256,
+    /// RSAES-PKCS1-v1_5 (`RSA1_5`), for old callers only.
+    Pkcs1,
+}
+
+/// What a key may be used for, from its Key Vault `key_ops`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyUsage {
+    pub sign: bool,
+    pub decrypt: bool,
+}
+
+impl KeyUsage {
+    pub const SIGN: Self = Self {
+        sign: true,
+        decrypt: false,
+    };
+    pub const ALL: Self = Self {
+        sign: true,
+        decrypt: true,
+    };
+
+    /// From Key Vault `key_ops` (absent: every operation the key type allows).
+    pub fn from_ops(ops: Option<&[String]>) -> Self {
+        match ops {
+            None => Self::ALL,
+            Some(ops) => Self {
+                sign: ops.iter().any(|o| o == "sign"),
+                decrypt: ops.iter().any(|o| o == "decrypt"),
+            },
+        }
+    }
+}
+
 /// A key the backend created or found by name (key creation, `create` in config.json).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NamedKey {
@@ -44,6 +84,8 @@ pub struct NewKeySpec {
     pub key_size: Option<u32>,
     /// `P-256`, `P-384` or `P-521`.
     pub crv: Option<&'static str>,
+    /// Key Vault `key_ops`, e.g. `["sign", "verify"]`.
+    pub key_ops: Vec<&'static str>,
 }
 
 /// Signing backend. The KSP only ever asks for public key + sign;
@@ -63,6 +105,20 @@ pub trait SignBackend: Send + Sync {
         scheme: SigScheme,
         digest: &[u8],
     ) -> Result<Vec<u8>, BackendError>;
+    /// What the key may be used for; call after `public_key_spki` (which reads it). Default:
+    /// signing only.
+    fn key_usage(&self, _key_uri: &str) -> KeyUsage {
+        KeyUsage::SIGN
+    }
+    /// Decrypts an RSA ciphertext with the private key.
+    fn decrypt(
+        &self,
+        _key_uri: &str,
+        _scheme: DecryptScheme,
+        _ciphertext: &[u8],
+    ) -> Result<Vec<u8>, BackendError> {
+        Err(BackendError::Unsupported("decryption".into()))
+    }
     /// The current version of key `name` in `vault` (`https://<host>`), `None` if there is
     /// no such key.
     fn find_key(&self, _vault: &str, _name: &str) -> Result<Option<NamedKey>, BackendError> {
