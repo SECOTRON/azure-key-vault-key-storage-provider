@@ -338,6 +338,19 @@ function Invoke-MemberPrep {
       }
     }
   }
+  # AD FS (adfs phase) runs on the Windows Internal Database, which, like every SQL Server, fails
+  # on disks that report sectors larger than 4 KB ("misaligned log IOs", error 5173 on
+  # master.mdf; seen on this VM size). Microsoft's workaround: NVMe devices emulate 4 KB sectors
+  # after a reboot; member-join reboots next, before the AD FS role (and WID) is installed.
+  # https://learn.microsoft.com/troubleshoot/sql/database-engine/database-file-operations/troubleshoot-os-4kb-disk-sector-size
+  Step 'Disks report at most 4 KB sectors after the next reboot (Windows Internal Database for AD FS)' {
+    $info = (& fsutil fsinfo sectorinfo C: 2>&1) -join "`n"
+    $phys = if ($info -match 'PhysicalBytesPerSectorForPerformance\s*:\s*(\d+)') { [int]$Matches[1] } else { 0 }
+    $key = 'HKLM:\SYSTEM\CurrentControlSet\Services\stornvme\Parameters\Device'
+    New-Item -Path $key -Force | Out-Null
+    New-ItemProperty -Path $key -Name ForcedPhysicalSectorSizeInBytes -PropertyType MultiString -Value @('* 4095') -Force | Out-Null
+    "C: PhysicalBytesPerSectorForPerformance $phys; stornvme ForcedPhysicalSectorSizeInBytes = * 4095"
+  }
 }
 
 function Invoke-DcConfigure {
@@ -782,7 +795,8 @@ function Invoke-DcDnssec {
   }
   # Sign the zone; returns 'signed', or the key name the provider refused (event 206).
   function Invoke-Sign([datetime]$Since) {
-    try { Invoke-DnsServerZoneSign -ZoneName $zone -Force -ErrorAction Stop } catch { Say "  Invoke-DnsServerZoneSign: $($_.Exception.Message)" }
+    # Say writes to the output stream: keep it out of this function's return value.
+    try { Invoke-DnsServerZoneSign -ZoneName $zone -Force -ErrorAction Stop } catch { Say "  Invoke-DnsServerZoneSign: $($_.Exception.Message)" | Out-Null }
     Wait-Until {
       if ((Get-DnsServerZone -Name $zone).IsSigned) { 'signed' } else { Get-RefusedKeyName $Since }
     } 300 'the zone to be signed or a key creation to be refused (event 206)' 10
@@ -823,18 +837,18 @@ function Invoke-DcDnssec {
       try { Add-SigningKeys } catch {
         $n = Get-RefusedKeyName $t0
         if (-not $n) { throw }
-        $script:KskName = $n
+        $script:KskName = [string]$n
         return "refused already when adding the KSK: the DNS server asked for '$n'"
       }
       $r = Invoke-Sign $t0
       Assert ($r -ne 'signed') 'the zone was signed although new_keys is empty: the DNS server did not create its KSK on this provider'
-      $script:KskName = $r
+      $script:KskName = [string]$r
       "the DNS server asked for '$r'"
     }
 
     Step 'KSK on Key Vault: list that name under new_keys, the provider adopts it; the zone is signed' {
       Assert $script:KskName 'skipped: unknown key name'
-      Write-DnssecConfig @{ $script:KskName = $kskUri }
+      Write-DnssecConfig @{ "$($script:KskName)" = $kskUri }
       $t0 = (Get-Date).AddSeconds(-1)
       Add-SigningKeys
       $r = Invoke-Sign $t0
@@ -930,6 +944,8 @@ function Invoke-Adfs {
       if (-not $configured) {
         # Install-AdfsFarm has timed out on WID ("Time out has expired", 0x80131906) on a fresh
         # VM. Microsoft's AD FS troubleshooting: make sure the Windows Internal Database runs.
+        $si = (& fsutil fsinfo sectorinfo C: 2>&1) -join "`n"
+        if ($si -match 'PhysicalBytesPerSectorForPerformance\s*:\s*(\d+)') { Say "  C: PhysicalBytesPerSectorForPerformance $($Matches[1])" | Out-Null }
         $wid = 'MSSQL$MICROSOFT##WID'
         if (Get-Service $wid -ErrorAction SilentlyContinue) {
           Set-Service $wid -StartupType Automatic
