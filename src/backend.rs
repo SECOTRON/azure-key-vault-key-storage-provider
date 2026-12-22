@@ -79,6 +79,12 @@ pub trait SignBackend: Send + Sync {
     ) -> Result<NamedKey, BackendError> {
         Err(BackendError::Unsupported("key creation".into()))
     }
+    /// Deletes the key a versioned key id names (all its versions; Key Vault keeps it
+    /// soft-deleted for the vault's retention period). `Ok(false)`: the identity may not
+    /// delete keys, nothing changed.
+    fn delete_key(&self, _kid: &str) -> Result<bool, BackendError> {
+        Err(BackendError::Unsupported("key deletion".into()))
+    }
 }
 
 /// How long one CNG operation may spend in total, including token fetches, retries and

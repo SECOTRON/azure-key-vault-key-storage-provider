@@ -29,7 +29,8 @@ pub struct Config {
     #[serde(default)]
     pub allowed_callers: Vec<String>,
     /// Processes that may create new keys in Key Vault, by executable file name (such as
-    /// `dns.exe`, case-insensitive). Off unless listed. See `CreatePolicy`.
+    /// `dns.exe`, case-insensitive), or `"*"` for any process the caller check allows
+    /// (listing processes is recommended). Off unless present. See `CreatePolicy`.
     #[serde(default)]
     pub create: HashMap<String, CreatePolicy>,
 }
@@ -236,7 +237,9 @@ impl Config {
             .collect();
         for (process, p) in &self.create {
             let at = |why: String| format!("create: {process:?}: {why}");
-            if process.is_empty()
+            if process == "*" {
+                // Any process that passes the caller check; listing processes is recommended.
+            } else if process.is_empty()
                 || process.len() > 260
                 || process
                     .chars()
@@ -318,12 +321,14 @@ impl Config {
         out
     }
 
-    /// The create policy for a process (executable file name, case-insensitive).
+    /// The create policy for a process (executable file name, case-insensitive), else the
+    /// `"*"` entry (any process), if there is one.
     pub fn create_policy(&self, process: &str) -> Option<&CreatePolicy> {
         self.create
             .iter()
             .find(|(p, _)| p.eq_ignore_ascii_case(process))
             .map(|(_, c)| c)
+            .or_else(|| self.create.get("*"))
     }
 
     /// Whether a key id is in a vault listed under `create` (keys created there are opened
@@ -653,6 +658,20 @@ mod tests {
         assert!(c.is_create_vault("https://KV-DNSSEC.vault.azure.net/keys/x/123"));
         assert!(!c.is_create_vault("https://kv-ca.vault.azure.net/keys/k/1"));
         assert!(!c.is_create_vault("not a uri"));
+        // "*": any process, used when no entry names the process.
+        let any = Config::load(
+            r#"{"keys":{},"create":{"*":{"vault":"https://kv-a.vault.azure.net","kty":["RSA"]},
+            "dns.exe":{"vault":"https://kv-b.vault.azure.net","kty":["RSA"]}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            any.create_policy("certreq.exe").unwrap().vault,
+            "https://kv-a.vault.azure.net"
+        );
+        assert_eq!(
+            any.create_policy("dns.exe").unwrap().vault,
+            "https://kv-b.vault.azure.net"
+        );
         // Off unless configured.
         assert!(Config::load(r#"{"keys":{}}"#).unwrap().create.is_empty());
 

@@ -21,6 +21,8 @@ pub struct FakeBackend {
     pub creates: Mutex<Vec<CreateCall>>,
     /// Make `create_key` fail like an unreachable vault.
     pub fail_create: bool,
+    /// Answer `delete_key` like an identity without keys/delete.
+    pub no_delete: bool,
 }
 
 const RSA2048: &[u8] = include_bytes!("../tests/fixtures/rsa2048.spki.der");
@@ -30,6 +32,12 @@ const P384: &[u8] = include_bytes!("../tests/fixtures/p384.spki.der");
 impl FakeBackend {
     pub fn with_key(mut self, uri: &str, spki: &[u8]) -> Self {
         self.keys.insert(uri.to_string(), spki.to_vec());
+        self
+    }
+
+    /// Refuse every `delete_key` (no permission).
+    pub fn without_delete(mut self) -> Self {
+        self.no_delete = true;
         self
     }
 
@@ -67,6 +75,14 @@ impl SignBackend for FakeBackend {
             .unwrap()
             .get(&format!("{vault}/keys/{name}"))
             .cloned())
+    }
+
+    fn delete_key(&self, kid: &str) -> Result<bool, BackendError> {
+        if self.no_delete {
+            return Ok(false);
+        }
+        self.named.lock().unwrap().retain(|_, k| k.kid != kid);
+        Ok(true)
     }
 
     /// Creates a key from the fixtures: RSA (always 2048 bits), P-256 or P-384.

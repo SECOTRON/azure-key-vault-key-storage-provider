@@ -1034,18 +1034,20 @@ unsafe extern "system" fn delete_key(
             KeyObj::Template(_) => KEYS.remove(hkey),
             KeyObj::Adopted(_, a) if !lock(a).finalized() => KEYS.remove(hkey),
             KeyObj::Generated(_, k) if k.get().is_none() => KEYS.remove(hkey),
-            // A key this provider created: forget the name, keep the Key Vault key. (DNS
-            // server key rollover and zone unsigning delete their old keys.)
+            // A key this provider created: deleted in Key Vault if the identity may (soft
+            // delete), and its name forgotten. (DNS server key rollover and zone unsigning
+            // delete their old keys.)
             KeyObj::Generated(_, k) => {
                 let name = &k.get().expect("finalized").name;
-                PROVIDERS.get(hprov)?.forget_generated(name)?;
+                PROVIDERS.get(hprov)?.delete_generated(name)?;
                 KEYS.remove(hkey)
             }
             KeyObj::Real(k) if PROVIDERS.get(hprov)?.is_generated(&k.name) => {
-                PROVIDERS.get(hprov)?.forget_generated(&k.name)?;
+                PROVIDERS.get(hprov)?.delete_generated(&k.name)?;
                 KEYS.remove(hkey)
             }
-            // Never delete anything in Key Vault from here.
+            // Keys listed in config.json are managed there and in Key Vault, never deleted
+            // through CNG (config.json would still point at them).
             KeyObj::Real(_) | KeyObj::Adopted(..) => Err(KspError::NotSupported(
                 "keys are deleted in Key Vault, not through CNG",
             )),
@@ -2049,10 +2051,10 @@ mod tests {
         assert_eq!(s, 0);
         assert_eq!(unsafe { (e.t.DeleteKey.unwrap())(hp, h3, 0) }, 0);
         assert_eq!(e.backend.creates.lock().unwrap().len(), 1);
-        // Deleting forgets the name (key rollover, unsigning); Key Vault keeps the key.
+        // Deleting (key rollover, unsigning) deletes it in Key Vault and forgets the name.
         assert_eq!(unsafe { (e.t.DeleteKey.unwrap())(hp, hk2, 0) }, 0);
         assert_eq!(open_name(guid).0, NTE_BAD_KEYSET);
-        assert!(e
+        assert!(!e
             .backend
             .named
             .lock()
