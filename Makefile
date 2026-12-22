@@ -1,4 +1,4 @@
-.PHONY: docs-test migration-test test lint check deny build-windows infra-fmt vm-plan vm-up vm-test vm-down shared-init shared-plan shared-apply
+.PHONY: docs-site docs-test migration-test test lint check deny build-windows infra-fmt vm-plan vm-up vm-test vm-down shared-init shared-plan shared-apply
 
 # OpenTofu's azurerm provider needs the subscription; take it from `az login`.
 export ARM_SUBSCRIPTION_ID ?= $(shell az account show --query id -o tsv 2>/dev/null)
@@ -35,6 +35,10 @@ vm-up:
 
 vm-test:
 	./scripts/azure/test.sh
+
+# Build docs/ as the /ksp section of docs.secotron.eu (checks links, frontmatter, sidebar). Needs Node 24.
+docs-site:
+	cd ci/docs-site && npm ci --no-audit --no-fund && npm run build
 
 docs-test:
 	./scripts/azure/docs-test.sh

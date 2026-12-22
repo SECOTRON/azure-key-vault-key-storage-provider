@@ -1,0 +1,20 @@
+{
+  "name": "ksp-docs-site-check",
+  "private": true,
+  "type": "module",
+  "description": "Builds the KSP section of docs.secotron.eu standalone (base /ksp) as a CI check. The real site is SECOTRON/docs.",
+  "scripts": {
+    "prepare-content": "node scripts/prepare.mjs",
+    "build": "node scripts/prepare.mjs && astro build",
+    "dev": "node scripts/prepare.mjs && astro dev"
+  },
+  "dependencies": {
+    "@astrojs/markdown-remark": "7.4.0",
+    "@astrojs/starlight": "0.43.4",
+    "astro": "7.5.3",
+    "astro-mermaid": "2.2.2",
+    "mermaid": "12.4.1",
+    "sharp": "0.35.6",
+    "starlight-links-validator": "0.27.2"
+  }
+}
