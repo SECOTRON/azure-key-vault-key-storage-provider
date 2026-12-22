@@ -525,11 +525,13 @@ signs every record set of the zone on every DNS server, far too many signatures 
 
 1. Create an RSA 2048 key (`--ops sign`) and give the DNS server's identity **Key Vault Crypto
    User** on it.
-2. Add the KSK with this provider once while `new_keys` is empty. It is refused, and event 206
-   names the key the DNS server tried to create. List that name under `new_keys`, mapped to the
-   Key Vault key, and restart the DNS service.
-3. Add the KSK again, add a software ZSK (default provider) and sign the zone. Disable automatic
-   KSK rollover and roll the KSK by hand with a new Key Vault key.
+2. While `new_keys` is empty, add the KSK with this provider and a software ZSK (default
+   provider), then sign the zone (`Invoke-DnsServerZoneSign`). Adding only records the key
+   settings; the DNS server creates the keys when it signs, so signing is refused and event 206
+   names the key the DNS server tried to create.
+3. List that name under `new_keys`, mapped to the Key Vault key, restart the DNS service and sign
+   the zone again. Disable automatic KSK rollover and roll the KSK by hand with a new Key Vault
+   key.
 
 Use a file-backed zone, or an AD-integrated zone where every DNS server that signs has the
 provider: `StoreKeysInAD` only replicates keys of the Microsoft software provider. Whether the
