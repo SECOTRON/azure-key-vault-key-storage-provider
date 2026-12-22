@@ -105,7 +105,7 @@ function Step([string]$StepTitle, [scriptblock]$StepBody) {
     $msg = $_.Exception.Message
     $ex = if ($_.Exception.InnerException) { $_.Exception.InnerException } else { $_.Exception }
     if ($ex.HResult) { $msg += (' [HRESULT 0x{0:X8}]' -f $ex.HResult) }
-    Say ("FAIL $StepTitle ({0:N1}s) :: $msg" -f $sw.Elapsed.TotalSeconds)
+    Say (("FAIL $StepTitle ({0:N1}s) :: " -f $sw.Elapsed.TotalSeconds) + $msg)   # $msg may hold braces
   }
 }
 
@@ -1012,13 +1012,23 @@ ValidityPeriodUnits = 1
     Step 'AD FS uses it as the primary token-signing certificate (AutoCertificateRollover off)' {
       Assert $script:TokenCert 'skipped: no token-signing certificate'
       $t = $script:TokenCert.Thumbprint
-      Set-AdfsProperties -AutoCertificateRollover $false
-      if (-not (Get-AdfsCertificate -CertificateType Token-Signing | Where-Object Thumbprint -eq $t)) {
-        Add-AdfsCertificate -CertificateType Token-Signing -Thumbprint $t
-      }
-      Set-AdfsCertificate -CertificateType Token-Signing -Thumbprint $t -IsPrimary
-      Get-AdfsCertificate -CertificateType Token-Signing | Where-Object Thumbprint -ne $t |
-        ForEach-Object { Remove-AdfsCertificate -CertificateType Token-Signing -Thumbprint $_.Thumbprint }
+      # Certificate changes go through AD FS's key container in Active Directory (DKM), which
+      # SYSTEM may not read (0x8007200A ERROR_DS_NO_ATTRIBUTE_OR_VALUE): run them as the PKI admin
+      # who installed the farm, as an operator would.
+      $ps1 = Join-Path $work 'adfs-token-signing.ps1'
+      @"
+`$ErrorActionPreference = 'Stop'
+Set-AdfsProperties -AutoCertificateRollover `$false
+if (-not (Get-AdfsCertificate -CertificateType Token-Signing | Where-Object Thumbprint -eq '$t')) {
+  Add-AdfsCertificate -CertificateType Token-Signing -Thumbprint '$t'
+}
+Set-AdfsCertificate -CertificateType Token-Signing -Thumbprint '$t' -IsPrimary
+Get-AdfsCertificate -CertificateType Token-Signing | Where-Object Thumbprint -ne '$t' |
+  ForEach-Object { Remove-AdfsCertificate -CertificateType Token-Signing -Thumbprint `$_.Thumbprint }
+'done'
+"@ | Set-Content -Encoding ASCII $ps1
+      $r = Invoke-NativeAs $cred "$env:windir\System32\WindowsPowerShell\v1.0\powershell.exe" @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $ps1) 300
+      Assert ($r.Code -eq 0 -and $r.Output -match 'done') "AD FS certificate change as $($cred.UserName) failed ($($r.Code)): $($r.Output)"
       Restart-Service adfssrv -Force
       [void](Wait-Until { Get-AdfsProperties -ErrorAction Stop } 300 'the AD FS service after the change' 15)
       $primary = @(Get-AdfsCertificate -CertificateType Token-Signing | Where-Object IsPrimary)
