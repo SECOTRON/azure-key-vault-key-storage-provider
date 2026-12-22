@@ -761,10 +761,31 @@ function Invoke-DcDnssec {
     # The DNS server reads the provider config once per process.
     Restart-Service DNS -Force
     [void](Wait-Until { (Get-Service DNS).Status -eq 'Running' } 120 'the DNS server' 5)
+    # On a domain controller the DNS server waits for AD DS (event 4013) before it serves zones.
+    if (Get-DnsServerZone -Name $zone -ErrorAction SilentlyContinue) {
+      [void](Wait-Until { Resolve-DnsName "www.$zone" -Type A -Server 127.0.0.1 -DnsOnly -ErrorAction Stop } 300 "the DNS server to serve $zone" 10)
+    }
   }
-  function Add-Ksk {
-    Add-DnsServerSigningKey -ZoneName $zone -Type KeySigningKey -CryptoAlgorithm RsaSha256 -KeyLength 2048 `
-      -KeyStorageProvider $ProviderName -PassThru -ErrorAction Stop
+  # Key descriptors only: the DNS server generates the keys when it signs the zone (seen on
+  # Windows Server 2022: Add-DnsServerSigningKey with this provider succeeds while new_keys is
+  # empty, nothing is created yet).
+  function Add-SigningKeys {
+    $have = @(Get-DnsServerSigningKey -ZoneName $zone -ErrorAction SilentlyContinue)
+    if (-not ($have | Where-Object { $_.KeyType -eq 'KeySigningKey' })) {
+      [void](Add-DnsServerSigningKey -ZoneName $zone -Type KeySigningKey -CryptoAlgorithm RsaSha256 -KeyLength 2048 `
+          -KeyStorageProvider $ProviderName -ErrorAction Stop)
+    }
+    if (-not ($have | Where-Object { $_.KeyType -eq 'ZoneSigningKey' })) {
+      [void](Add-DnsServerSigningKey -ZoneName $zone -Type ZoneSigningKey -CryptoAlgorithm RsaSha256 -KeyLength 1024 -ErrorAction Stop)
+    }
+    Get-DnsServerSigningKey -ZoneName $zone | ForEach-Object { Say "  signing key $($_.KeyId) $($_.KeyType) $($_.KeyStorageProvider) state=$($_.CurrentState)" }
+  }
+  # Sign the zone; returns 'signed', or the key name the provider refused (event 206).
+  function Invoke-Sign([datetime]$Since) {
+    try { Invoke-DnsServerZoneSign -ZoneName $zone -Force -ErrorAction Stop } catch { Say "  Invoke-DnsServerZoneSign: $($_.Exception.Message)" }
+    Wait-Until {
+      if ((Get-DnsServerZone -Name $zone).IsSigned) { 'signed' } else { Get-RefusedKeyName $Since }
+    } 300 'the zone to be signed or a key creation to be refused (event 206)' 10
   }
 
   try {
@@ -796,40 +817,36 @@ function Invoke-DcDnssec {
       "zone $zone with test records"
     }
 
-    Step 'Which key name does the DNS server create? (refused while new_keys does not list it)' {
+    Step 'Which key name does the DNS server create? (signing is refused while new_keys does not list it)' {
       Assert-NoEarlierFailure
       $t0 = (Get-Date).AddSeconds(-1)
-      $threw = $false
-      try { [void](Add-Ksk) } catch { $threw = $true; Say "  refused as expected: $($_.Exception.Message)" }
-      Assert $threw 'the DNS server created a KSK on the provider although new_keys is empty'
-      $name = Get-RefusedKeyName $t0
-      Assert $name 'no event 206 naming the key the DNS server tried to create'
-      $script:KskName = $name
-      "the DNS server asked for '$name'"
+      try { Add-SigningKeys } catch {
+        $n = Get-RefusedKeyName $t0
+        if (-not $n) { throw }
+        $script:KskName = $n
+        return "refused already when adding the KSK: the DNS server asked for '$n'"
+      }
+      $r = Invoke-Sign $t0
+      Assert ($r -ne 'signed') 'the zone was signed although new_keys is empty: the DNS server did not create its KSK on this provider'
+      $script:KskName = $r
+      "the DNS server asked for '$r'"
     }
 
-    Step 'KSK on Key Vault: list that name under new_keys, the provider adopts the key' {
+    Step 'KSK on Key Vault: list that name under new_keys, the provider adopts it; the zone is signed' {
       Assert $script:KskName 'skipped: unknown key name'
       Write-DnssecConfig @{ $script:KskName = $kskUri }
       $t0 = (Get-Date).AddSeconds(-1)
-      try { $k = Add-Ksk } catch {
-        $again = Get-RefusedKeyName $t0
-        if ($again -and $again -ne $script:KskName) {
-          throw "the DNS server asks for a new name on every attempt ('$($script:KskName)', then '$again'): adopting needs a name pattern, not a fixed new_keys entry"
+      Add-SigningKeys
+      $r = Invoke-Sign $t0
+      if ($r -ne 'signed') {
+        if ($r -ne $script:KskName) {
+          throw "the DNS server asks for a new name on every attempt ('$($script:KskName)', then '$r'): adopting needs a name pattern, not a fixed new_keys entry"
         }
-        throw
+        throw "still refused for '$r' with it listed under new_keys"
       }
       $ev = @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'SECOTRON-AKV-KSP'; Id = 208; StartTime = $t0 } -MaxEvents 5 -ErrorAction SilentlyContinue)
       Assert ($ev.Count -gt 0) 'no KeyAdopted event (208) for the KSK'
-      "KSK $($k.KeyId) adopted: $($script:KskName) -> $kskUri"
-    }
-
-    Step 'Software ZSK; sign the zone' {
-      Assert-NoEarlierFailure
-      [void](Add-DnsServerSigningKey -ZoneName $zone -Type ZoneSigningKey -CryptoAlgorithm RsaSha256 -KeyLength 1024 -ErrorAction Stop)
-      Invoke-DnsServerZoneSign -ZoneName $zone -Force -ErrorAction Stop
-      $z = Wait-Until { $x = Get-DnsServerZone -Name $zone; if ($x.IsSigned) { $x } } 300 'the zone to be signed' 10
-      "zone signed: $($z.IsSigned)"
+      "KSK adopted ($($script:KskName) -> $kskUri), zone signed"
     }
 
     Step 'The DNSKEY set is signed through Key Vault (audit event 410 for the KSK)' {
@@ -911,8 +928,30 @@ function Invoke-Adfs {
       $configured = $false
       try { [void](Get-AdfsProperties -ErrorAction Stop); $configured = $true } catch { }
       if (-not $configured) {
-        $r = Install-AdfsFarm -CertificateThumbprint $script:SslThumb -FederationServiceName $fsName `
-          -GroupServiceAccountIdentifier "$NetbiosName\$gmsa`$" -Credential $cred -OverwriteConfiguration -ErrorAction Stop -WarningAction SilentlyContinue
+        # Install-AdfsFarm has timed out on WID ("Time out has expired", 0x80131906) on a fresh
+        # VM. Microsoft's AD FS troubleshooting: make sure the Windows Internal Database runs.
+        $wid = 'MSSQL$MICROSOFT##WID'
+        if (Get-Service $wid -ErrorAction SilentlyContinue) {
+          Set-Service $wid -StartupType Automatic
+          if ((Get-Service $wid).Status -ne 'Running') { Start-Service $wid }
+          [void](Wait-Until { (Get-Service $wid).Status -eq 'Running' } 120 'the Windows Internal Database' 5)
+        }
+        $r = $null
+        foreach ($attempt in 1..3) {
+          try {
+            $r = Install-AdfsFarm -CertificateThumbprint $script:SslThumb -FederationServiceName $fsName `
+              -GroupServiceAccountIdentifier "$NetbiosName\$gmsa`$" -Credential $cred -OverwriteConfiguration -ErrorAction Stop -WarningAction SilentlyContinue
+            break
+          } catch {
+            Say "  Install-AdfsFarm attempt $attempt failed: $($_.Exception.Message)"
+            if ($attempt -eq 3) {
+              $log = Join-Path $env:windir 'WID\Log\error.log'
+              if (Test-Path $log) { Get-Content $log -Tail 25 | ForEach-Object { Say "  WID: $_" } }
+              throw
+            }
+            Start-Sleep -Seconds 60
+          }
+        }
         Assert ("$($r.Status)" -eq 'Success') "Install-AdfsFarm: $($r.Status) $($r.Message)"
       }
       if ((Get-Service adfssrv).Status -ne 'Running') { Start-Service adfssrv }
