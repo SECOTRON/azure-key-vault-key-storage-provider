@@ -7,7 +7,7 @@
 #  1. every per-run state blob older than the cutoff: `tofu destroy` with that state
 #  2. any resource still tagged as a CI test resource and older than the cutoff: az delete
 #  3. Key Vault Crypto User assignments on the persistent HSM test keys whose VM is gone
-#     (e.g. the one the README step creates during the docs test)
+#     (e.g. the one the quick start step creates during the docs test)
 # Env: CI_RESOURCE_GROUP, STATE_ACCOUNT, TF_STATE_PASSPHRASE, KEYS_VAULT, KEYS_RESOURCE_GROUP,
 #      ARM_SUBSCRIPTION_ID, MAX_AGE_HOURS (>= 3, default 4)
 set -uo pipefail

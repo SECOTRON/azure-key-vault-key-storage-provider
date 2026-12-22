@@ -9,9 +9,9 @@
 #        RESET_CA=1              remove an existing test CA first
 #        KEEP_VM=1               leave the VM running afterwards
 #        RUN_ID=...              name of this run (default: UTC timestamp)
-#        SUITE=docs              run the README / TROUBLESHOOTING commands instead
+#        SUITE=docs              run the quick start / troubleshooting doc commands instead
 #        SUITE=sp                service principal auth test (set by scripts/azure/sp-test.sh)
-#        SUITE=migration         docs/MIGRATION.md in-place conversion, with PHASE=prepare|convert
+#        SUITE=migration         docs/setups/adcs-migrate-existing-ca.md in-place conversion, with PHASE=prepare|convert
 #                                (set by scripts/azure/migration-test.sh with MIGRATION_BLOB, KEY_URI)
 #                                (set by scripts/azure/docs-test.sh with VAULT_NAME, KEY_VERSION)
 #        PREBUILT_PKG=dir|zip    use these binaries instead of building: secotron_akv_ksp.dll,
@@ -54,7 +54,8 @@ fi
 
 echo "==> packaging"
 cp scripts/windows/integration.ps1 scripts/windows/docs-test.ps1 scripts/windows/sp-test.ps1 scripts/windows/msi.ps1 \
-   scripts/windows/migration-test.ps1 README.md TROUBLESHOOTING.md docs/MIGRATION.md "$PKG/"
+   scripts/windows/migration-test.ps1 docs/get-started/quickstart.md docs/operations/troubleshooting.md \
+   docs/setups/adcs-migrate-existing-ca.md "$PKG/"
 # Extra files for a suite (sp-test.sh: test credential files). Space-separated paths.
 for f in ${EXTRA_FILES:-}; do cp "$f" "$PKG/"; done
 tofu -chdir=infra output -json test_keys 2>/dev/null > "$PKG/keys.json"

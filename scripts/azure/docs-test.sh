@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Documentation test: runs the Azure CLI (bash) blocks of README.md and TROUBLESHOOTING.md as
+# Documentation test: runs the Azure CLI (bash) blocks of docs/get-started/quickstart.md and
+# docs/operations/troubleshooting.md as
 # written, against the Premium vault and VM of the test environment (placeholders replaced),
 # then runs the PowerShell blocks on the VM (scripts/windows/docs-test.ps1 via test.sh).
 # Needs: `make vm-up` applied, az login. Creates the RSA-HSM 4096 key `secotron-root-ca-r1`
@@ -43,17 +44,17 @@ run_block() { # title, code, [check regex]
   fi
 }
 
-echo "==> README bash blocks (vault $VAULT, VM $VM)"
-mapfile -d '' readme < <(blocks README.md bash)
+echo "==> quick start bash blocks (vault $VAULT, VM $VM)"
+mapfile -d '' readme < <(blocks docs/get-started/quickstart.md bash)
 for code in "${readme[@]}"; do
   code="$(subst <<<"$code")"
   if grep -q 'az keyvault key create' <<<"$code" && az keyvault key show --vault-name "$VAULT" -n "$KEY" -o none 2>/dev/null; then
     echo "SKIP key create: $KEY already exists in $VAULT (rerun)"; continue
   fi
   if grep -q 'az role assignment create' <<<"$code"; then
-    run_block "README: $(head -1 <<<"$code" | cut -c1-60)" "$code" '"Key Vault Crypto User"|roleDefinitionId|RoleAssignmentExists'
+    run_block "quick start: $(head -1 <<<"$code" | cut -c1-60)" "$code" '"Key Vault Crypto User"|roleDefinitionId|RoleAssignmentExists'
   else
-    run_block "README: $(head -1 <<<"$code" | cut -c1-60)" "$code" 'sign'
+    run_block "quick start: $(head -1 <<<"$code" | cut -c1-60)" "$code" 'sign'
   fi
 done
 
@@ -61,14 +62,14 @@ KID="$(az keyvault key show --vault-name "$VAULT" -n "$KEY" --query key.kid -o t
 VERSION="${KID##*/}"
 echo "==> key: $KID"
 
-echo "==> TROUBLESHOOTING bash blocks"
-mapfile -d '' trouble < <(blocks TROUBLESHOOTING.md bash)
+echo "==> troubleshooting bash blocks"
+mapfile -d '' trouble < <(blocks docs/operations/troubleshooting.md bash)
 for code in "${trouble[@]}"; do
   code="$(subst <<<"$code")"
   case "$code" in
-    *"role assignment list"*) run_block "TROUBLESHOOTING: role assignments" "$code" 'Key Vault Crypto User' ;;
-    *"keyvault key show"*)    run_block "TROUBLESHOOTING: key show" "$code" '"sign"' ;;
-    *)                        run_block "TROUBLESHOOTING: $(head -1 <<<"$code" | cut -c1-60)" "$code" ;;
+    *"role assignment list"*) run_block "troubleshooting: role assignments" "$code" 'Key Vault Crypto User' ;;
+    *"keyvault key show"*)    run_block "troubleshooting: key show" "$code" '"sign"' ;;
+    *)                        run_block "troubleshooting: $(head -1 <<<"$code" | cut -c1-60)" "$code" ;;
   esac
 done
 echo "local: $((pass + fail)) blocks, $pass passed, $fail failed"

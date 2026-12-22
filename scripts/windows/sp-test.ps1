@@ -99,7 +99,7 @@ public static class AkvPfx {
 
 $script:thumb = $null
 try {
-Step 'Import the certificate into LocalMachine\My (CNG, non-exportable) as TROUBLESHOOTING / TECHNICAL describe' {
+Step 'Import the certificate into LocalMachine\My (CNG, non-exportable) as the authentication docs describe' {
   # Unmanaged copy of the password for PFXImportCertStore, zeroed right after the import.
   $ptr = [Runtime.InteropServices.Marshal]::StringToHGlobalUni((Get-Content "$Root\sp-pfx-password.txt" -Raw).Trim())
   try { $script:thumb = [AkvPfx]::ImportToLocalMachineMy([IO.File]::ReadAllBytes("$Root\sp.pfx"), $ptr) }

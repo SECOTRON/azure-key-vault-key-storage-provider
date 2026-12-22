@@ -1,5 +1,5 @@
 <#
-  Migration test, on the VM: runs the PowerShell blocks of docs/MIGRATION.md marked
+  Migration test, on the VM: runs the PowerShell blocks of docs/setups/adcs-migrate-existing-ca.md marked
   <!-- test: name --> exactly as written (only placeholders replaced) and checks the results with
   Key Vault's own public key. Run by bootstrap.ps1 for the suite "migration", twice:
 
@@ -65,7 +65,7 @@ function Invoke-Native([string]$File, [string[]]$Arguments, [int]$TimeoutSec = 1
 
 # ---- the guide's blocks ----------------------------------------------------------------------
 
-# Blocks marked <!-- test: name --> in docs/MIGRATION.md, by name.
+# Blocks marked <!-- test: name --> in the migration guide, by name.
 function Get-GuideBlocks([string]$File) {
   $text = [IO.File]::ReadAllText($File)
   $blocks = @{}
@@ -83,7 +83,7 @@ function Expand([string]$Code) {
 # Runs one guide block in this session and returns its output and last exit code.
 function Invoke-Guide([string]$Name) {
   $b = $script:Guide[$Name]
-  Assert ($null -ne $b) "docs/MIGRATION.md has no block marked '$Name'"
+  Assert ($null -ne $b) "the migration guide has no block marked '$Name'"
   $code = Expand $b.Code
   Say ('    > ' + (($code -split "`n") -join "`n    > ")) | Out-Host
   $global:LASTEXITCODE = 0
@@ -198,8 +198,8 @@ function Test-LocalKeyExists {
 
 # ---- run -------------------------------------------------------------------------------------
 
-$script:Guide = Get-GuideBlocks "$Root\MIGRATION.md"
-Say "docs/MIGRATION.md: blocks $(($script:Guide.Keys | Sort-Object) -join ', ')"
+$script:Guide = Get-GuideBlocks "$Root\adcs-migrate-existing-ca.md"
+Say "migration guide: blocks $(($script:Guide.Keys | Sort-Object) -join ', ')"
 . "$Root\msi.ps1"
 $dir = $script:KspInstallDir
 if ($env:Path -notlike "*$dir*") { $env:Path += ";$dir" }
