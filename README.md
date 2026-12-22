@@ -52,7 +52,7 @@ other signers use the same provider.
 | Windows Server 2019 / 2022 / 2025 Datacenter, Desktop Experience and Server Core | ✅ all six tested in the VM matrix ² |
 | Managed HSM, Azure Arc, user-assigned identities, private endpoints, sovereign clouds | [🧪 testers wanted](https://docs.secotron.eu/ksp/testers-wanted/) |
 | Creating keys | opt-in for listed processes, in a dedicated vault ([`create`](https://docs.secotron.eu/ksp/reference/configuration/#key-creation)) |
-| RSA decryption | 🧪 through Key Vault when the key's `key_ops` and the role allow it |
+| RSA decryption | 🧪 passes the lab test; through Key Vault when the key's `key_ops` and the role allow it |
 | Exporting keys; key agreement (ECDH) | ❌ by design / not offered by Key Vault |
 
 Everything, row by row: the [support matrix](https://docs.secotron.eu/ksp/reference/support-matrix/).

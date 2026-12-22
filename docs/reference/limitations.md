@@ -13,5 +13,5 @@ description: "What the provider does not do, or does not do yet."
   supported (Arc limitation).
 - One identity per process: all keys in `config.json` use the same authentication.
 - RSA decryption: OAEP with SHA-1 or SHA-256 (no label) and PKCS#1 v1.5 only, as Key Vault
-  offers; not yet run on real infrastructure. Key archival / KRA: not tested.
+  offers; lab-tested with .NET `RSACng` only. Key archival / KRA: not tested.
 - Key agreement (ECDH, `NCryptSecretAgreement`): not supported, Key Vault has no such operation.
