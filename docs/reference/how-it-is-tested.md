@@ -26,7 +26,9 @@ description: "Unit tests, static checks, VM tests, the Enterprise CA lab and the
   folder and lists `S-1-5-20` in `allowed_callers`. It also moves the CA exchange key to the
   Microsoft software provider (`EncryptionCSP`), renews the CA certificate with the same key and enrolls
   under the renewed certificate. Two **experimental** phases follow, reported but not yet
-  blocking: a DNSSEC KSK on a third Key Vault key on the domain controller's DNS server, and an
+  blocking: a DNSSEC KSK that the provider creates for the domain controller's DNS server in a
+  dedicated per-run vault (`create`, with the `KSP Key Creator` role), checked in Key Vault and
+  opened by name from another process, plus a CNG create / sign / delete round trip; and an
   AD FS farm whose token-signing certificate is on a fourth key, with the federation metadata
   signature verified against Key Vault's public key.
 - **Soak test** (quarterly, on demand): 26 hours of .NET signatures from one long-lived process

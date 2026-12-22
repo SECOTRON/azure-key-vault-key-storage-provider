@@ -14,21 +14,23 @@ same outline: prerequisites, Key Vault and roles, configuration, steps, verify, 
 | [CA certificate renewal](adcs-ca-renewal.md) | same key, or a new Key Vault key | ✅ tested on every build (new HSM key: [testers wanted](../testers-wanted.md)) |
 | [Online Responder (OCSP)](online-responder.md) | OCSP response signing key | ✅ lab-tested quarterly (Enterprise CA test) |
 | [AD FS token signing](adfs-token-signing.md) | token-signing key | 🧪 passes in the Enterprise CA lab test (one node), [testers wanted](../testers-wanted.md) |
-| [DNSSEC key signing key](dnssec-ksk.md) | key signing key (KSK) only | ❌ not working yet |
+| [DNSSEC key signing key](dnssec-ksk.md) | key signing key (KSK) only, created by the provider | 🧪 lab test, [testers wanted](../testers-wanted.md) |
 | [Machine and user certificates](machine-user-certificates.md) | TLS, client authentication, S/MIME keys | 🔜 coming, [testers wanted](../testers-wanted.md) |
 | [Code signing](code-signing.md) | Authenticode signing key | 🔜 coming, [testers wanted](../testers-wanted.md) |
 
 ## Rules for every setup
 
-- **The key is created in Key Vault, never by the provider.** Create it (`--ops sign`), or
+- **You create the key in Key Vault.** Create it (`--ops sign`), or
   [import](adcs-migrate-existing-ca.md) it, then name it in
   [`config.json`](../reference/configuration.md). A create request for a configured name
-  *adopts* that key ([how](adcs-ca-renewal.md#new-key)); any other create request is refused.
+  *adopts* that key ([how](adcs-ca-renewal.md#new-key)); any other create request is refused,
+  except from a process listed under [`create`](../reference/configuration.md#key-creation)
+  (software that generates its own keys, such as [DNSSEC](dnssec-ksk.md)).
 - **Role on the key, never the vault.** The server's identity gets **Key Vault Crypto User**, or
   the narrower [`CA Key Signer`](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/tree/main/samples/roles)
   custom role, on the key scope. See [vault setup](../security/vault-setup.md).
 - **Manual key rollover.** Automatic rollover asks the provider to generate a new key, which it
-  never does. Create the next key in Key Vault, then switch to it as each guide describes.
+  only does for processes listed under `create`. Create the next key in Key Vault, then switch to it as each guide describes.
 - **The service account must be allowed.** LocalSystem and elevated Administrators are; anything
   else (NETWORK SERVICE for OCSP, the AD FS gMSA) goes into `allowed_callers` by SID, and needs
   read access to the configuration folder.

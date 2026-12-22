@@ -46,12 +46,13 @@ other signers use the same provider.
 | [CA certificate renewal](https://docs.secotron.eu/ksp/setups/adcs-ca-renewal/), same key or a new Key Vault key | ✅ tested on every build ² |
 | Enterprise CA, [Online Responder (OCSP)](https://docs.secotron.eu/ksp/setups/online-responder/) | ✅ lab-tested quarterly; production forests: [🧪 testers wanted](https://docs.secotron.eu/ksp/testers-wanted/) |
 | [AD FS token signing](https://docs.secotron.eu/ksp/setups/adfs-token-signing/) | 🧪 passes the lab test, [testers wanted](https://docs.secotron.eu/ksp/testers-wanted/) |
-| [DNSSEC key signing key](https://docs.secotron.eu/ksp/setups/dnssec-ksk/) | ❌ not working yet |
+| [DNSSEC key signing key](https://docs.secotron.eu/ksp/setups/dnssec-ksk/) | 🧪 lab test (key created in Key Vault by the provider) |
 | [Machine / user certificates](https://docs.secotron.eu/ksp/setups/machine-user-certificates/), [code signing](https://docs.secotron.eu/ksp/setups/code-signing/) | 🔜 coming, testers wanted |
 | Key Vault Standard and Premium; RSA 2048 / 4096, ECDSA P-256; system-assigned managed identity | ✅ tested |
 | Windows Server 2019 / 2022 / 2025 Datacenter, Desktop Experience and Server Core | ✅ all six tested in the VM matrix ² |
 | Managed HSM, Azure Arc, user-assigned identities, private endpoints, sovereign clouds | [🧪 testers wanted](https://docs.secotron.eu/ksp/testers-wanted/) |
-| Creating, exporting keys; decryption | ❌ by design: sign-only, keys are created (or imported) in Key Vault |
+| Creating keys | opt-in for listed processes, in a dedicated vault ([`create`](https://docs.secotron.eu/ksp/reference/configuration/#key-creation)) |
+| Exporting keys; decryption | ❌ by design: sign-only, keys are created (or imported) in Key Vault |
 
 Everything, row by row: the [support matrix](https://docs.secotron.eu/ksp/reference/support-matrix/).
 ² Every build is tested on real Azure VMs, see [how it is tested](https://docs.secotron.eu/ksp/reference/how-it-is-tested/).

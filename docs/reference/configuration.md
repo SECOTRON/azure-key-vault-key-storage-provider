@@ -41,6 +41,11 @@ a change. Invalid content (unknown key host, malformed ids) is refused as a whol
   // "source": "auto" (default), "imds" (Azure VM) or "arc" (Azure Arc-enabled server).
   "auth": { "method": "managed_identity", "client_id": "<user-assigned identity client id>" },
 
+  // Optional. Processes that may create keys in Key Vault ("*": any allowed process).
+  "create": {
+    "dns.exe": { "vault": "https://kv-dnssec.vault.azure.net", "kty": ["RSA-HSM"], "prefix": "dnssec-" }
+  },
+
   // Optional. Who may open the keys besides LocalSystem and (elevated) Administrators.
   "allowed_callers": [ "S-1-5-21-1004336348-1177238915-682003330-1105" ],
 
@@ -61,6 +66,7 @@ a change. Invalid content (unknown key host, malformed ids) is refused as a whol
 | key URI | `https://<vault>.vault.azure.net/keys/<name>/<version>` or `https://<hsm>.managedhsm.azure.net/keys/...` (sovereign-cloud equivalents allowed). No other hosts, ports or query strings |
 | key version | **Pin it.** Without a version, the version current at first use is pinned for the life of the process (event 205 warns), so a new version in Key Vault never silently becomes the CA key; after a restart, though, the then-current version would be used. A CA renewal with a *new* key uses a new Key Vault key and a new config entry, see [Renewing the CA certificate](../setups/adcs-ca-renewal.md) |
 | `auth` | `managed_identity` (default) or `service_principal`, see [Authentication](../concepts/authentication.md). A managed identity's `source` is `auto` (default: the Azure Arc agent if it is installed, else the Azure VM metadata service), `imds` or `arc`. The older top-level `managed_identity_client_id` still works |
+| `create` | Optional, off by default. Lets the listed processes create new keys in Key Vault, see [Key creation](#key-creation) |
 | `allowed_callers` | SIDs (users, groups, gMSAs) allowed to open keys in addition to LocalSystem and Administrators. Everyone else gets `NTE_PERM` and event 207. See [Security model](../security/security-model.md) |
 | `diagnostics.*` | See [Events and telemetry](events.md) |
 
@@ -68,6 +74,49 @@ More examples in [`samples/config/`](https://github.com/SECOTRON/azure-key-vault
 Managed HSM, a CA renewed with a new key, service principal with certificate or secret,
 sovereign cloud, full telemetry (see [samples/README](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/blob/main/samples/README.md) for which are
 validated on real infrastructure).
+
+## Key creation
+
+Some software generates its keys itself under names it picks, such as the Windows DNS server's
+[DNSSEC key master](../setups/dnssec-ksk.md) (a new random GUID per key). For a process listed
+under `create`, a new key under a name that is not in `keys` / `new_keys` is **created in Key
+Vault** when the caller finalizes it (`NCryptFinalizeKey`).
+
+```json
+"create": {
+  "dns.exe": {
+    "vault": "https://kv-dnssec.vault.azure.net",
+    "kty": ["RSA-HSM", "EC-HSM"],
+    "prefix": "dnssec-",
+    "tags": { "purpose": "dnssec-ksk" }
+  }
+}
+```
+
+| Field | Notes |
+| --- | --- |
+| process (the key) | Executable file name, case-insensitive (`dns.exe`), or `"*"` for any process the caller check allows, used when no entry names the process. Listing processes is recommended. The caller check (LocalSystem, elevated Administrators, `allowed_callers`) applies either way |
+| `vault` | `https://<vault>.vault.azure.net` (or Managed HSM / sovereign cloud host), no path. A vault **dedicated** to created keys: one that holds a `keys` / `new_keys` key is refused, because creating needs a vault-wide role. See [vault setup](../security/vault-setup.md#vault-for-keys-the-provider-creates) |
+| `kty` | Key types the process may create: `RSA`, `RSA-HSM`, `EC`, `EC-HSM` (Managed HSM: `-HSM` only). Algorithm and size come from the caller (RSA 2048 / 3072 / 4096, P-256 / P-384 / P-521); the first allowed type of that family is used |
+| `prefix` | Optional, up to 40 of `a-z A-Z 0-9 -`, in front of every Key Vault key name |
+| `tags` | Optional, up to 11 extra tags on every created key |
+
+- **Name in Key Vault**: the prefix plus the CNG name with every run of other characters replaced
+  by `-`; when that changed the name, the first 8 hex digits of its SHA-256 are appended so
+  different names never collide (`{EE60E711-…}` → `dnssec-EE60E711-…-1a2b3c4d`). Tags `cng-name`,
+  `host`, `process` and `created-by` record where it came from.
+- **Usage**: sign and verify only, never exportable.
+- **Recorded** in `HKLM\SOFTWARE\SECOTRON\AKV-KSP\GeneratedKeys` (value: CNG name, data:
+  versioned key id), so every process opens it by name from then on. Removing the vault from
+  `create` hides its keys again.
+- **Retries are safe**: a Key Vault key of that name created for the same CNG name on the same
+  computer is reused; one created for anything else is never taken over (event 211). An existing
+  CNG name is never replaced (`NTE_EXISTS`, or refused with `NCRYPT_OVERWRITE_KEY_FLAG`).
+- **Deleting** (`NCryptDeleteKey`) a created key deletes it in Key Vault (soft delete,
+  recoverable during the retention period; the provider never purges) and forgets the name. If
+  the role has no `keys/delete`, the delete fails with `NTE_PERM` and nothing changes (event 210).
+  Keys listed under `keys` / `new_keys` are never deleted through CNG.
+- Events 209 (created, deleted), 210 (refused), 211 (failed), see [Events](events.md).
 
 **Why several keys?** One server hosts one CA, but `config.json` can list several key containers:
 

@@ -32,3 +32,30 @@ az lock create -n kv-pki-nodelete -g rg-pki --lock-type CanNotDelete \
   --resource kv-pki --resource-type Microsoft.KeyVault/vaults
 az role definition create --role-definition samples/roles/ca-key-signer.json
 ```
+
+## Vault for keys the provider creates
+
+For software that generates its own keys ([DNSSEC](../setups/dnssec-ksk.md), the
+[`create`](../reference/configuration.md#key-creation) setting), the identity needs to *create*
+keys, a right that can only be granted on a whole vault. So:
+
+- **A vault only for those keys**, one per use case, never shared with CA keys (the provider
+  refuses a `create` vault that also holds configured keys). RBAC, soft delete and **purge
+  protection** on, private endpoint, diagnostic settings, as above.
+- **Role** on that vault: the [`KSP Key Creator`](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/blob/main/samples/roles/key-creator.json)
+  custom role, with only `keys/create/action`, `keys/read`, `keys/sign/action`,
+  `keys/verify/action` and `keys/delete`. No purge, backup, restore, import, update, encrypt or
+  decrypt. Remove `keys/delete` to keep every created key: deleting through CNG then fails and
+  changes nothing. With purge protection on, a deleted key stays recoverable for the retention
+  period.
+- **Cost**: Standard (software keys) only bills operations, about $0.03 per 10,000; a Premium HSM
+  RSA 2048 key costs about $1 per month per key version, and every rollover adds a key. See
+  [Key Vault pricing](https://azure.microsoft.com/pricing/details/key-vault/).
+
+```bash
+az keyvault create -n kv-dnssec -g rg-dns -l westeurope --sku premium --enable-rbac-authorization true \
+  --enable-purge-protection true --retention-days 90 --public-network-access Disabled
+az role definition create --role-definition samples/roles/key-creator.json
+az role assignment create --role "KSP Key Creator" --assignee-object-id <identity principal id> \
+  --assignee-principal-type ServicePrincipal --scope "$(az keyvault show -n kv-dnssec --query id -o tsv)"
+```
