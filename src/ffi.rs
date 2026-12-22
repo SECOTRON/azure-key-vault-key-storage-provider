@@ -1034,9 +1034,9 @@ unsafe extern "system" fn delete_key(
             KeyObj::Template(_) => KEYS.remove(hkey),
             KeyObj::Adopted(_, a) if !lock(a).finalized() => KEYS.remove(hkey),
             KeyObj::Generated(_, k) if k.get().is_none() => KEYS.remove(hkey),
-            // A key this provider created: deleted in Key Vault if the identity may (soft
-            // delete), and its name forgotten. (DNS server key rollover and zone unsigning
-            // delete their old keys.)
+            // A key this provider created: deleted in Key Vault (soft delete) and its name
+            // forgotten; access denied and nothing changed if the identity may not delete.
+            // (DNS server key rollover and zone unsigning delete their old keys.)
             KeyObj::Generated(_, k) => {
                 let name = &k.get().expect("finalized").name;
                 PROVIDERS.get(hprov)?.delete_generated(name)?;
