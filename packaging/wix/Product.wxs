@@ -24,7 +24,7 @@
     <Icon Id="SecotronIcon" SourceFile="packaging\secotron.ico" />
     <Property Id="ARPPRODUCTICON" Value="SecotronIcon" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/secotron/azure-key-vault-key-storage-provider" />
-    <Property Id="ARPHELPLINK" Value="https://github.com/secotron/azure-key-vault-key-storage-provider/blob/main/TROUBLESHOOTING.md" />
+    <Property Id="ARPHELPLINK" Value="https://docs.secotron.eu/ksp/operations/troubleshooting/" />
 
     <StandardDirectory Id="System64Folder">
       <Component Id="KspDll" Bitness="always64">
@@ -51,7 +51,7 @@
             <File Id="Notice" Source="NOTICE" KeyPath="yes" />
           </Component>
           <Component Id="DocTroubleshooting" Bitness="always64">
-            <File Id="Troubleshooting" Source="TROUBLESHOOTING.md" KeyPath="yes" />
+            <File Id="Troubleshooting" Source="docs\operations\troubleshooting.md" Name="TROUBLESHOOTING.md" KeyPath="yes" />
           </Component>
           <Component Id="DocConfigExample" Bitness="always64">
             <File Id="ConfigExample" Source="packaging\config.example.json" KeyPath="yes" />
