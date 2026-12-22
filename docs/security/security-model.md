@@ -5,7 +5,12 @@ description: "What the provider protects, and what it does not."
 
 **What the provider does**
 
-- **Sign-only.** No import, export or decrypt of Key Vault keys. Unnamed
+- **Signing and RSA decryption, as the key allows.** What a key may do follows its Key Vault
+  `key_ops` (`sign`, `decrypt`), and whether the identity may do it is Azure RBAC's decision
+  (`keys/sign/action`, `keys/decrypt/action`): give AD CS a sign-only role. Decryption runs in Key
+  Vault (`RSA-OAEP-256`, `RSA-OAEP`, `RSA1_5`); encryption and verification run locally with the
+  public key. Key agreement (ECDH) is not available: Key Vault has no such operation. No import
+  or export of Key Vault keys. Unnamed
   `CreatePersistedKey` returns a template object (CertEnroll probes with it) that can never be
   finalised. A named `CreatePersistedKey` for a name listed in `config.json` (`keys` or
   `new_keys`) *adopts* that existing Key Vault key: same caller check as opening it; finalising
@@ -15,7 +20,7 @@ description: "What the provider protects, and what it does not."
   `DeleteKey` never deletes a configured key.
 - **Key creation is opt-in.** Any other name is refused (event 206), unless the process is listed
   under [`create`](../reference/configuration.md#key-creation): then finalising creates a
-  sign-only, non-exportable key in that entry's dedicated vault and records it in HKLM. Nothing
+  non-exportable key in that entry's dedicated vault (signing, plus RSA decryption only when the caller asks for it) and records it in HKLM. Nothing
   existing is replaced or taken over. Deleting such a key deletes it in Key Vault (soft delete)
   only if the identity's role allows it. The real boundary is Azure RBAC: give the identity the
   `KSP Key Creator` role on a vault that holds nothing else, see

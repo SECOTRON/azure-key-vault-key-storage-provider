@@ -46,7 +46,8 @@ Prices: see [the cost comparison](concepts/cost.md).
 
 ![Signing flow](diagrams/signing-flow.png)
 
-The provider is **sign-only**: it never imports or exports Key Vault keys, and it never decrypts.
+The provider signs, and decrypts with RSA keys whose Key Vault `key_ops` allow it; it never
+imports or exports Key Vault keys.
 You create (or [import](setups/adcs-migrate-existing-ca.md)) the key in Key Vault, name it in
 `config.json`, and grant the server's identity the signing role on that key. Only for software
 that generates its own keys, and only when you turn it on

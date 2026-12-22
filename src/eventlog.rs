@@ -12,7 +12,7 @@ pub const SOURCE: &str = "SECOTRON-AKV-KSP";
 pub struct EventLogSink {
     #[cfg(windows)]
     handle: usize,
-    /// Per-signature audit events (id 410) are only written when this is set.
+    /// Per-operation audit events (ids 410 and 420) are only written when this is set.
     audit: bool,
 }
 
@@ -48,7 +48,7 @@ impl EventLogSink {
     }
 
     fn wants(&self, e: &Event) -> bool {
-        e.id != id::SIGN_AUDIT || self.audit
+        !matches!(e.id, id::SIGN_AUDIT | id::DECRYPT_AUDIT) || self.audit
     }
 }
 
@@ -197,6 +197,8 @@ mod tests {
             let off = EventLogSink { audit: false };
             let on = EventLogSink { audit: true };
             assert!(!off.wants(&audit) && on.wants(&audit));
+            let decrypted = Event::new(id::DECRYPT_AUDIT, "DecryptCompleted", Level::Info, "ok");
+            assert!(!off.wants(&decrypted) && on.wants(&decrypted));
             assert!(off.wants(&other) && on.wants(&other));
         }
     }
