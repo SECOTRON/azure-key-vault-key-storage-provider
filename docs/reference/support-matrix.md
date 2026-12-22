@@ -29,7 +29,7 @@ infrastructure: please [try it and tell us](../testers-wanted.md).
 | Standard edition, non-Azure installations | [🧪 testers wanted](../testers-wanted.md) |
 | Enterprise CA, OCSP responder signing | [🧪 testers wanted](../testers-wanted.md) (lab-tested quarterly; real-forest reports welcome) |
 | **AD FS token signing** ([how](../setups/adfs-token-signing.md)) | [🧪 testers wanted](../testers-wanted.md) (passes the lab test) |
-| **DNSSEC key signing key** ([how](../setups/dnssec-ksk.md)) | 🧪 lab test: the provider creates the KSK in a dedicated vault (`create`) |
+| **DNSSEC key signing key** ([how](../setups/dnssec-ksk.md)) | 🧪 passes the lab test: the provider creates the KSK in a dedicated vault (`create`) |
 | Clustered / failover AD CS, very high signing volumes | [🧪 testers wanted](../testers-wanted.md) |
 | Windows Server 2016 | ❌ not supported |
 | Creating keys | ✅ opt-in for listed processes ([`create`](configuration.md#key-creation)), in a dedicated vault; otherwise create (or [import](../setups/adcs-migrate-existing-ca.md)) keys in Key Vault itself (a create request for a configured name [adopts that key](../setups/adcs-ca-renewal.md#new-key)) |

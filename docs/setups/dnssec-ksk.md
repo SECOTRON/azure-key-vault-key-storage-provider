@@ -3,7 +3,8 @@ title: "DNSSEC key signing key"
 description: "Keep a Windows DNS server's DNSSEC key signing key (KSK) in Key Vault: the provider creates it there when the DNS server generates it."
 ---
 
-**Status: 🧪 lab test.** The Enterprise CA lab test signs a zone this way on Windows Server 2022.
+**Status: 🧪 passes the lab test.** The Enterprise CA lab test signs a file-backed zone this way
+on Windows Server 2022: the DNSKEY set carries an RRSIG made through Key Vault.
 [Testers wanted](../testers-wanted.md) for real zones, Windows Server 2019 and 2025, and KSK
 rollover.
 
@@ -74,10 +75,13 @@ are recorded.
    Invoke-DnsServerZoneSign -ZoneName contoso.com -Force
    ```
 
-2. Event 209 (*KeyCreated*) names the new Key Vault key, `dnssec-<GUID>-<hash>`, tagged with
-   the CNG name (`cng-name`), the computer and `dns.exe`.
+2. Event 209 (*KeyCreated*) names each new Key Vault key, `dnssec-<GUID>-<hash>`, tagged with
+   the CNG name (`cng-name`), the computer and `dns.exe`. Expect **two** keys per KSK: the DNS
+   server creates the active KSK and a pre-published standby KSK for the next rollover (seen in
+   the lab: 4 DNSKEY records for one KSK and one ZSK).
 3. Publish the DS record at the parent zone. Disable automatic KSK rollover, or roll over while
-   watching events 209-211: each rollover creates one more key in the vault.
+   watching events 209-211: each rollover creates one more key in the vault (and deletes the old
+   one if the role allows `keys/delete`).
 
 ## Verify
 

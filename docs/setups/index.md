@@ -14,7 +14,7 @@ same outline: prerequisites, Key Vault and roles, configuration, steps, verify, 
 | [CA certificate renewal](adcs-ca-renewal.md) | same key, or a new Key Vault key | ✅ tested on every build (new HSM key: [testers wanted](../testers-wanted.md)) |
 | [Online Responder (OCSP)](online-responder.md) | OCSP response signing key | ✅ lab-tested quarterly (Enterprise CA test) |
 | [AD FS token signing](adfs-token-signing.md) | token-signing key | 🧪 passes in the Enterprise CA lab test (one node), [testers wanted](../testers-wanted.md) |
-| [DNSSEC key signing key](dnssec-ksk.md) | key signing key (KSK) only, created by the provider | 🧪 lab test, [testers wanted](../testers-wanted.md) |
+| [DNSSEC key signing key](dnssec-ksk.md) | key signing key (KSK) only, created by the provider | 🧪 passes in the Enterprise CA lab test, [testers wanted](../testers-wanted.md) |
 | [Machine and user certificates](machine-user-certificates.md) | TLS, client authentication, S/MIME keys | 🔜 coming, [testers wanted](../testers-wanted.md) |
 | [Code signing](code-signing.md) | Authenticode signing key | 🔜 coming, [testers wanted](../testers-wanted.md) |
 
