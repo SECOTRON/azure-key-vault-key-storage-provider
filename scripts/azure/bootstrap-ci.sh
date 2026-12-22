@@ -44,8 +44,9 @@ APP_NAME="${APP_NAME:-secotron-akv-ksp-ci}"
 ENVIRONMENTS=(azure-vm-tests azure-vm-tests-pr)
 ALLOWED_VM_SIZES="${ALLOWED_VM_SIZES:-Standard_D2s_v7 Standard_D2s_v6 Standard_D2s_v5 Standard_D2as_v5 Standard_B2ms}"
 ROLE_NAME="AKV KSP CI test resources"
-# samples/roles/key-creator.json, assignable in the test resource group only: the domain
-# controller's identity creates the DNSSEC KSK in the run's dedicated vault with it.
+# samples/roles/key-creator.json plus keys encrypt/decrypt, assignable in the test resource group
+# only: the domain controller's identity creates the DNSSEC KSK (and the decryption test key) in
+# the run's dedicated vault with it.
 KEY_CREATOR_ROLE="AKV KSP CI Key Creator"
 
 say() { printf '==> %s\n' "$*"; }
@@ -176,7 +177,7 @@ fi
 say "custom role '$KEY_CREATOR_ROLE'"
 KC_FILE=$(mktemp); trap 'rm -f "$ROLE_FILE" "$KC_FILE"' EXIT
 jq --arg name "$KEY_CREATOR_ROLE" --arg scope "$RG_ID" \
-  '.Name = $name | .AssignableScopes = [$scope] | .Description = "CI copy of samples/roles/key-creator.json (SECOTRON azure-key-vault-key-storage-provider). " + .Description' \
+  '.Name = $name | .AssignableScopes = [$scope] | .DataActions += ["Microsoft.KeyVault/vaults/keys/encrypt/action", "Microsoft.KeyVault/vaults/keys/decrypt/action"] | .Description = "CI copy of samples/roles/key-creator.json plus encrypt/decrypt for the decryption test (SECOTRON azure-key-vault-key-storage-provider). " + .Description' \
   "$(dirname "$0")/../../samples/roles/key-creator.json" > "$KC_FILE"
 if [ -n "$(az role definition list --custom-role-only true --name "$KEY_CREATOR_ROLE" --scope "$RG_ID" --query '[0].name' -o tsv)" ]; then
   az role definition update --role-definition "$KC_FILE" -o none

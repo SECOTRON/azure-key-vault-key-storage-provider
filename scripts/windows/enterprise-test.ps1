@@ -922,6 +922,41 @@ function Invoke-DcDnssec {
       Assert (-not $reopen) "$name still opens after deletion"
       "created $kid, signed (verified), deleted: soft-deleted in Key Vault, name no longer opens"
     }
+
+    Step 'RSA decryption through Key Vault: a key created for all usages, OAEP-256 / OAEP / PKCS#1 round trips' {
+      Assert-NoEarlierFailure
+      $name = "akvksp-dec-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
+      $t0 = (Get-Date).AddSeconds(-1)
+      $p = [System.Security.Cryptography.CngKeyCreationParameters]::new()
+      $p.Provider = [System.Security.Cryptography.CngProvider]::new($ProviderName)
+      $p.KeyCreationOptions = [System.Security.Cryptography.CngKeyCreationOptions]::MachineKey
+      $p.KeyUsage = [System.Security.Cryptography.CngKeyUsages]::AllUsages
+      $p.Parameters.Add([System.Security.Cryptography.CngProperty]::new('Length', [BitConverter]::GetBytes([int]2048), [System.Security.Cryptography.CngPropertyOptions]::None))
+      $key = [System.Security.Cryptography.CngKey]::Create([System.Security.Cryptography.CngAlgorithm]::Rsa, $name, $p)
+      $done = @()
+      try {
+        Assert (($key.KeyUsage -band [System.Security.Cryptography.CngKeyUsages]::Decryption) -ne 0) "the key does not report decryption usage ($($key.KeyUsage))"
+        $rsa = [System.Security.Cryptography.RSACng]::new($key)
+        $secret = [Text.Encoding]::UTF8.GetBytes("akvksp decrypt check $name")
+        foreach ($pad in @([System.Security.Cryptography.RSAEncryptionPadding]::OaepSHA256, [System.Security.Cryptography.RSAEncryptionPadding]::OaepSHA1, [System.Security.Cryptography.RSAEncryptionPadding]::Pkcs1)) {
+          $ct = $rsa.Encrypt($secret, $pad)
+          Assert ($ct.Length -eq 256) "ciphertext of $($ct.Length) bytes"
+          $pt = $rsa.Decrypt($ct, $pad)
+          Assert ([Convert]::ToBase64String($pt) -eq [Convert]::ToBase64String($secret)) "the $pad round trip returned other data"
+          $done += "$pad"
+        }
+        $created = @(Get-KspEvent @(209) $t0 | Where-Object { $_.Message -match '^Created' -and $_.Message -match [regex]::Escape($name) })
+        Assert ($created.Count -eq 1) "expected one KeyCreated event for $name, found $($created.Count)"
+        [void]($created[0].Message -match 'keyVaultKey: (\S+)'); $kid = $Matches[1]
+        $k = Invoke-RestMethod -Headers @{ Authorization = "Bearer $(Get-MiToken 'https://vault.azure.net')" } -Uri "$($kid)?api-version=7.4" -TimeoutSec 60
+        $ops = (@($k.key.key_ops) | Sort-Object) -join ','
+        Assert ($ops -eq 'decrypt,encrypt,sign,verify') "key_ops are $ops"
+        $audit = @(Get-KspEvent @(420) $t0 | Where-Object { $_.Message -match [regex]::Escape($name) })
+        Assert ($audit.Count -ge 3) "expected 3 decryption audit events (420), found $($audit.Count)"
+        $key.Delete()
+      } finally { $key.Dispose() }
+      "$kid (key_ops $ops): $($done -join ', ') round trips decrypted in Key Vault, $($audit.Count) audit events 420; key deleted"
+    }
   } finally {
     if ($results | Where-Object { -not $_.Ok }) {
       Say '--- recent SECOTRON-AKV-KSP / DNS events ---'
