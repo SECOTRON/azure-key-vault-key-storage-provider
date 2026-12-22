@@ -171,14 +171,12 @@ resource "azurerm_key_vault" "dnssec" {
   soft_delete_retention_days = 7
 }
 
-# Production uses the "KSP Key Creator" custom role (samples/roles/key-creator.json: keys
-# create/read/sign/verify only). The CI identity may only assign built-in Key Vault roles, so
-# the test grants Key Vault Crypto Officer on this throwaway vault; the provider itself never
-# deletes, backs up, restores or purges keys.
+# "AKV KSP CI Key Creator": the CI copy of samples/roles/key-creator.json (keys create, read,
+# sign, verify, delete; no purge), created by scripts/azure/bootstrap-ci.sh, on this vault only.
 resource "azurerm_role_assignment" "dc_dnssec_vault" {
   count                = local.dc_count
   scope                = azurerm_key_vault.dnssec[0].id
-  role_definition_name = "Key Vault Crypto Officer"
+  role_definition_name = "AKV KSP CI Key Creator"
   principal_id         = azurerm_windows_virtual_machine.dc[0].identity[0].principal_id
   principal_type       = "ServicePrincipal"
 }
