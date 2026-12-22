@@ -14,5 +14,6 @@ CNG KEY_STORAGE interface directly after the Microsoft Software KSP (see
 [Troubleshooting](../operations/troubleshooting.md#ad-cs-setup-does-not-list-the-provider) for why the
 position matters on Azure VMs) and registers the Event Log source `SECOTRON-AKV-KSP`.
 
-CLI exit codes: `status` 0 healthy, 1 not registered, 3 hidden behind a failing provider;
+`status` also reports the [`create`](configuration.md#key-creation) section and how many created
+keys are recorded. CLI exit codes: `status` 0 healthy, 1 not registered, 3 hidden behind a failing provider;
 `check-update` 0 up to date, 4 newer release available, 1 check failed.

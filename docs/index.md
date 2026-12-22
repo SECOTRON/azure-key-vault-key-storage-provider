@@ -13,8 +13,8 @@ Vault**.
 
 ## What you can do with it
 
-Any Windows software that signs with a CNG key it does not have to create can use a Key Vault
-key through this provider. Proven setups and the ones in progress:
+Any Windows software that signs with a CNG key can use a Key Vault key through this provider;
+software that generates its own keys can have them created in Key Vault. Proven setups and the ones in progress:
 
 | Setup | Key in Key Vault | Status |
 | --- | --- | --- |
@@ -23,7 +23,7 @@ key through this provider. Proven setups and the ones in progress:
 | [CA certificate renewal](setups/adcs-ca-renewal.md) | same key, or a new Key Vault key | ✅ tested on every build |
 | [Online Responder (OCSP)](setups/online-responder.md) | OCSP response signing key | ✅ lab-tested quarterly |
 | [AD FS token signing](setups/adfs-token-signing.md) | token-signing key | 🧪 passes the lab test, [testers wanted](testers-wanted.md) |
-| [DNSSEC key signing key](setups/dnssec-ksk.md) | KSK | ❌ not working yet |
+| [DNSSEC key signing key](setups/dnssec-ksk.md) | KSK, created in Key Vault by the provider | 🧪 lab test, [testers wanted](testers-wanted.md) |
 | [Machine and user certificates](setups/machine-user-certificates.md) | TLS client / server, S/MIME keys | 🔜 coming, testers wanted |
 | [Code signing](setups/code-signing.md) | Authenticode signing key | 🔜 coming, testers wanted |
 
@@ -46,9 +46,12 @@ Prices: see [the cost comparison](concepts/cost.md).
 
 ![Signing flow](diagrams/signing-flow.png)
 
-The provider is **sign-only**: it never creates, imports, exports or deletes Key Vault keys, and
-it never decrypts. You create (or [import](setups/adcs-migrate-existing-ca.md)) the key in Key
-Vault, name it in `config.json`, and grant the server's identity the signing role on that key.
+The provider is **sign-only**: it never imports or exports Key Vault keys, and it never decrypts.
+You create (or [import](setups/adcs-migrate-existing-ca.md)) the key in Key Vault, name it in
+`config.json`, and grant the server's identity the signing role on that key. Only for software
+that generates its own keys, and only when you turn it on
+([`create`](reference/configuration.md#key-creation)), does the provider create keys, in a
+vault dedicated to them.
 Read the [security model](security/security-model.md) before going to production.
 
 ## Where to start

@@ -5,14 +5,21 @@ description: "What the provider protects, and what it does not."
 
 **What the provider does**
 
-- **Sign-only.** No create, import, export, decrypt or delete of Key Vault keys. Unnamed
+- **Sign-only.** No import, export or decrypt of Key Vault keys. Unnamed
   `CreatePersistedKey` returns a template object (CertEnroll probes with it) that can never be
   finalised. A named `CreatePersistedKey` for a name listed in `config.json` (`keys` or
   `new_keys`) *adopts* that existing Key Vault key: same caller check as opening it; finalising
   only succeeds when the requested algorithm and length match; it is idempotent and
   `NCRYPT_OVERWRITE_KEY_FLAG` changes nothing, as nothing is ever generated or replaced; a
-  `new_keys` adoption is recorded in HKLM (writable by SYSTEM and administrators only). Any
-  other name is refused (event 206), and `DeleteKey` never deletes anything.
+  `new_keys` adoption is recorded in HKLM (writable by SYSTEM and administrators only).
+  `DeleteKey` never deletes a configured key.
+- **Key creation is opt-in.** Any other name is refused (event 206), unless the process is listed
+  under [`create`](../reference/configuration.md#key-creation): then finalising creates a
+  sign-only, non-exportable key in that entry's dedicated vault and records it in HKLM. Nothing
+  existing is replaced or taken over. Deleting such a key deletes it in Key Vault (soft delete)
+  only if the identity's role allows it. The real boundary is Azure RBAC: give the identity the
+  `KSP Key Creator` role on a vault that holds nothing else, see
+  [vault setup](vault-setup.md#vault-for-keys-the-provider-creates).
 - **Who may open a key.** `OpenKey` checks the caller's token (the thread's impersonation token,
   else the process token): LocalSystem, **elevated** members of Administrators and the SIDs in
   `allowed_callers` are allowed; everyone else gets `NTE_PERM` and event 207. Listing the provider

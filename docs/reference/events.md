@@ -5,7 +5,7 @@ description: "Event Log ids, levels and alerts, Application Insights and the Key
 
 Application log, source **`SECOTRON-AKV-KSP`**. Warnings and errors are limited to one per id per
 minute. Events never contain key material, digests or signatures; key names appear only with
-`audit` (204, 205, 206, 207, 208, 410) or `verbose` (500). Names supplied by callers are stripped of
+`audit` (204, 205, 206, 207, 208, 209, 210, 211, 410) or `verbose` (500). Names supplied by callers are stripped of
 control characters and cut at 128 characters.
 
 | Id | Level | Meaning | Alert? |
@@ -18,9 +18,12 @@ control characters and cut at 128 characters.
 | 203 | Error | Configured key not found in Key Vault | ✅ |
 | 204 | Warning | A key was requested that is not in `config.json` | |
 | 205 | Warning | A key URI has no version; the current one is pinned until restart | ✅ |
-| 206 | Warning | Key creation refused: the name is not in `config.json` (create the key in Key Vault and add it), or the request does not match the configured key | |
+| 206 | Warning | Key creation refused: the name is not in `config.json` and the process (named in the event) is not listed under `create`, or the request does not match the configured key | |
 | 207 | Warning | A process whose identity is not allowed tried to open a key (caller SID, process) | ✅ |
 | 208 | Info | A key creation request was bound to the configured Key Vault key (CA renewal with a new key) | |
+| 209 | Info | [Key creation](configuration.md#key-creation): a key was created in Key Vault (*KeyCreated*, with its key id), or a created key was deleted through CNG and in Key Vault (*KeyDeleted*) | |
+| 210 | Warning | A listed process asked for a key its `create` entry does not allow (key type, size, usage, an exportable key, replacing an existing name), or Key Vault refused to delete a created key (no `keys/delete`) | |
+| 211 | Error | Creating a key in Key Vault, recording it, or deleting it failed (Key Vault error, a key of that name made for something else) | ✅ |
 | 300 | Error | Could not get a token (managed identity / service principal) | ✅ |
 | 400 | Error | A signing operation failed | ✅ |
 | 410 | Info | Signature created (`audit` only) | |
