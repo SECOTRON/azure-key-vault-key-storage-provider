@@ -25,6 +25,27 @@ pub enum BackendError {
     Unavailable(String),
 }
 
+/// A key the backend created or found by name (key creation, `create` in config.json).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedKey {
+    /// Versioned key id.
+    pub kid: String,
+    /// DER SubjectPublicKeyInfo.
+    pub spki: Vec<u8>,
+    pub tags: std::collections::HashMap<String, String>,
+}
+
+/// What to create: a Key Vault key type with an RSA size or an EC curve.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewKeySpec {
+    /// `RSA`, `RSA-HSM`, `EC` or `EC-HSM`.
+    pub kty: &'static str,
+    /// RSA modulus bits.
+    pub key_size: Option<u32>,
+    /// `P-256`, `P-384` or `P-521`.
+    pub crv: Option<&'static str>,
+}
+
 /// Signing backend. The KSP only ever asks for public key + sign;
 /// private key material never leaves Key Vault.
 pub trait SignBackend: Send + Sync {
@@ -42,6 +63,22 @@ pub trait SignBackend: Send + Sync {
         scheme: SigScheme,
         digest: &[u8],
     ) -> Result<Vec<u8>, BackendError>;
+    /// The current version of key `name` in `vault` (`https://<host>`), `None` if there is
+    /// no such key.
+    fn find_key(&self, _vault: &str, _name: &str) -> Result<Option<NamedKey>, BackendError> {
+        Err(BackendError::Unsupported("key creation".into()))
+    }
+    /// Creates key `name` in `vault`: sign/verify only, never exportable. Creating a name that
+    /// exists adds a version in Key Vault, so callers check with `find_key` first.
+    fn create_key(
+        &self,
+        _vault: &str,
+        _name: &str,
+        _spec: &NewKeySpec,
+        _tags: &[(String, String)],
+    ) -> Result<NamedKey, BackendError> {
+        Err(BackendError::Unsupported("key creation".into()))
+    }
 }
 
 /// How long one CNG operation may spend in total, including token fetches, retries and

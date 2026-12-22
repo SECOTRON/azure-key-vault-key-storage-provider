@@ -28,7 +28,64 @@ pub struct Config {
     /// group managed service account that runs a signing service.
     #[serde(default)]
     pub allowed_callers: Vec<String>,
+    /// Processes that may create new keys in Key Vault, by executable file name (such as
+    /// `dns.exe`, case-insensitive). Off unless listed. See `CreatePolicy`.
+    #[serde(default)]
+    pub create: HashMap<String, CreatePolicy>,
 }
+
+/// Where and how a listed process creates keys: `NCryptFinalizeKey` of a new persisted key
+/// under a name that is not in `keys` / `new_keys` creates a key in `vault` (`keys/create`),
+/// named after the requested CNG name, and records the binding (see `created`).
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CreatePolicy {
+    /// `https://<vault>.vault.azure.net` (or a Managed HSM / sovereign cloud host). Use a
+    /// vault dedicated to this use: the identity needs vault-wide `keys/create`.
+    pub vault: String,
+    /// Key Vault key types the process may create; the algorithm and size come from the
+    /// caller's request and must fit one of them (RSA -> `RSA`/`RSA-HSM`, ECDSA -> `EC`/`EC-HSM`).
+    pub kty: Vec<Kty>,
+    /// Put in front of every Key Vault key name, e.g. `dnssec-`.
+    #[serde(default)]
+    pub prefix: String,
+    /// Extra tags for every created key (Key Vault allows 15 tags per key; the provider adds 4).
+    #[serde(default)]
+    pub tags: HashMap<String, String>,
+}
+
+/// A Key Vault key type the provider may create.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+pub enum Kty {
+    #[serde(rename = "RSA")]
+    Rsa,
+    #[serde(rename = "RSA-HSM")]
+    RsaHsm,
+    #[serde(rename = "EC")]
+    Ec,
+    #[serde(rename = "EC-HSM")]
+    EcHsm,
+}
+
+impl Kty {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Kty::Rsa => "RSA",
+            Kty::RsaHsm => "RSA-HSM",
+            Kty::Ec => "EC",
+            Kty::EcHsm => "EC-HSM",
+        }
+    }
+
+    pub fn is_rsa(self) -> bool {
+        matches!(self, Kty::Rsa | Kty::RsaHsm)
+    }
+}
+
+/// Longest `create.*.prefix`: leaves room for the CNG name in Key Vault's 127 characters.
+pub const MAX_CREATE_PREFIX: usize = 40;
+/// Tags the provider sets on every key it creates; config tags must not use these names.
+pub const CREATE_TAGS: [&str; 4] = ["cng-name", "host", "process", "created-by"];
 
 /// Where a service principal's client secret is kept.
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -164,7 +221,120 @@ impl Config {
                 "new_keys: {both:?} is also listed under keys; a key is either existing or new"
             ));
         }
+        self.validate_create()
+    }
+
+    fn validate_create(&self) -> Result<(), String> {
+        // Vaults that hold configured (CA) keys: a create vault must never be one of them,
+        // since create rights are vault-wide.
+        let key_vaults: Vec<String> = self
+            .keys
+            .values()
+            .chain(self.new_keys.values())
+            .filter_map(|u| crate::keyvault::KeyRef::parse(u, false).ok())
+            .map(|k| k.host().to_string())
+            .collect();
+        for (process, p) in &self.create {
+            let at = |why: String| format!("create: {process:?}: {why}");
+            if process.is_empty()
+                || process.len() > 260
+                || process
+                    .chars()
+                    .any(|c| c.is_control() || matches!(c, '\\' | '/' | ':' | '*' | '?'))
+            {
+                return Err(at("must be an executable file name such as dns.exe".into()));
+            }
+            let host = create_vault_host(&p.vault).map_err(at)?;
+            if key_vaults.contains(&host) {
+                return Err(at(format!(
+                    "vault {host} also holds keys listed under keys/new_keys; use a vault \
+                     dedicated to created keys (create rights are vault-wide)"
+                )));
+            }
+            if p.kty.is_empty() {
+                return Err(at("kty must list at least one key type".into()));
+            }
+            if host.contains(".managedhsm.")
+                && p.kty.iter().any(|k| matches!(k, Kty::Rsa | Kty::Ec))
+            {
+                return Err(at(
+                    "a Managed HSM only creates RSA-HSM and EC-HSM keys".into()
+                ));
+            }
+            if p.prefix.len() > MAX_CREATE_PREFIX
+                || !p
+                    .prefix
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-')
+            {
+                return Err(at(format!(
+                    "prefix must be at most {MAX_CREATE_PREFIX} letters, digits or '-'"
+                )));
+            }
+            if p.tags.len() + CREATE_TAGS.len() > 15 {
+                return Err(at(format!(
+                    "at most {} tags (Key Vault allows 15, the provider sets {})",
+                    15 - CREATE_TAGS.len(),
+                    CREATE_TAGS.len()
+                )));
+            }
+            for (k, v) in &p.tags {
+                if CREATE_TAGS.contains(&k.as_str()) {
+                    return Err(at(format!("tag {k:?} is set by the provider")));
+                }
+                if k.is_empty() || k.chars().count() > 512 || v.chars().count() > 256 {
+                    return Err(at(format!(
+                        "tag {k:?}: names are 1-512 characters, values at most 256"
+                    )));
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// What `secotron-akv-ksp status` reports about key creation; `created` is the number of
+    /// keys recorded as created by the provider.
+    pub fn create_summary(&self, created: usize) -> String {
+        if self.create.is_empty() {
+            return "Key creation: off (no create section in config.json).".into();
+        }
+        let mut processes: Vec<_> = self.create.iter().collect();
+        processes.sort_by(|a, b| a.0.cmp(b.0));
+        let mut out = format!(
+            "Key creation: on for {} process(es); {created} created key(s) recorded in HKLM\\{}.\n",
+            processes.len(),
+            crate::created::GENERATED_REGISTRY_KEY
+        );
+        for (process, p) in processes {
+            let kty: Vec<&str> = p.kty.iter().map(|k| k.as_str()).collect();
+            out += &format!(
+                "  {process}: vault {}, kty {}, prefix {:?}, {} extra tag(s)\n",
+                p.vault.trim_end_matches('/'),
+                kty.join("/"),
+                p.prefix,
+                p.tags.len()
+            );
+        }
+        out
+    }
+
+    /// The create policy for a process (executable file name, case-insensitive).
+    pub fn create_policy(&self, process: &str) -> Option<&CreatePolicy> {
+        self.create
+            .iter()
+            .find(|(p, _)| p.eq_ignore_ascii_case(process))
+            .map(|(_, c)| c)
+    }
+
+    /// Whether a key id is in a vault listed under `create` (keys created there are opened
+    /// by every process; removing the vault from config.json hides them again).
+    pub fn is_create_vault(&self, key_uri: &str) -> bool {
+        let Ok(k) = crate::keyvault::KeyRef::parse(key_uri, false) else {
+            return false;
+        };
+        self.create
+            .values()
+            .any(|p| create_vault_host(&p.vault).is_ok_and(|h| h == k.host()))
     }
 
     /// The authentication to use, after validation. `managed_identity_client_id` (the older
@@ -245,6 +415,24 @@ impl Config {
     pub fn new_key_uri(&self, name: &str) -> Option<&str> {
         self.new_keys.get(name).map(String::as_str)
     }
+}
+
+/// The host of a `create.*.vault` setting: `https://<vault host>` with nothing after it (a
+/// trailing slash is fine), on a Key Vault or Managed HSM host of the Azure clouds.
+pub fn create_vault_host(vault: &str) -> Result<String, String> {
+    let bad = || {
+        format!(
+            "vault {vault:?} must be https://<name>.vault.azure.net (or a Managed HSM / sovereign \
+             cloud host), without a path"
+        )
+    };
+    let base = vault.strip_suffix('/').unwrap_or(vault);
+    if base.matches('/').count() != 2 {
+        return Err(bad());
+    }
+    crate::keyvault::KeyRef::parse(&format!("{base}/keys/x"), false)
+        .map(|k| k.host().to_string())
+        .map_err(|_| bad())
 }
 
 #[cfg(test)]
@@ -446,6 +634,96 @@ mod tests {
     }
 
     #[test]
+    fn create_section_is_validated() {
+        let ok = r#"{"keys":{"CA":"https://kv-ca.vault.azure.net/keys/k/1"},
+            "create":{"dns.exe":{"vault":"https://kv-dnssec.vault.azure.net/","kty":["RSA-HSM","EC-HSM"],
+            "prefix":"dnssec-","tags":{"purpose":"dnssec"}}}}"#;
+        let c = Config::load(ok).unwrap();
+        let summary = c.create_summary(2);
+        assert!(
+            summary.contains("on for 1 process(es); 2 created key(s)"),
+            "{summary}"
+        );
+        assert!(summary.contains("dns.exe: vault https://kv-dnssec.vault.azure.net, kty RSA-HSM/EC-HSM, prefix \"dnssec-\", 1 extra tag(s)"), "{summary}");
+        assert!(Config::default().create_summary(0).contains("off"));
+        let p = c.create_policy("DNS.EXE").unwrap();
+        assert_eq!(p.kty, [Kty::RsaHsm, Kty::EcHsm]);
+        assert_eq!(p.prefix, "dnssec-");
+        assert!(c.create_policy("certreq.exe").is_none());
+        assert!(c.is_create_vault("https://KV-DNSSEC.vault.azure.net/keys/x/123"));
+        assert!(!c.is_create_vault("https://kv-ca.vault.azure.net/keys/k/1"));
+        assert!(!c.is_create_vault("not a uri"));
+        // Off unless configured.
+        assert!(Config::load(r#"{"keys":{}}"#).unwrap().create.is_empty());
+
+        let with = |entry: &str| {
+            Config::load(&format!(
+                r#"{{"keys":{{"CA":"https://kv-ca.vault.azure.net/keys/k/1"}},"create":{{{entry}}}}}"#
+            ))
+        };
+        for (bad, why) in [
+            (
+                r#""dns.exe":{"vault":"https://kv-ca.vault.azure.net","kty":["RSA"]}"#,
+                "dedicated",
+            ),
+            (
+                r#""dns.exe":{"vault":"https://evil.example","kty":["RSA"]}"#,
+                "vault",
+            ),
+            (
+                r#""dns.exe":{"vault":"http://kv.vault.azure.net","kty":["RSA"]}"#,
+                "vault",
+            ),
+            (
+                r#""dns.exe":{"vault":"https://kv.vault.azure.net/keys","kty":["RSA"]}"#,
+                "without a path",
+            ),
+            (
+                r#""dns.exe":{"vault":"https://kv.vault.azure.net","kty":[]}"#,
+                "kty",
+            ),
+            (
+                r#""dns.exe":{"vault":"https://hsm.managedhsm.azure.net","kty":["RSA"]}"#,
+                "Managed HSM",
+            ),
+            (
+                r#""dns.exe":{"vault":"https://kv.vault.azure.net","kty":["RSA"],"prefix":"a_b"}"#,
+                "prefix",
+            ),
+            (
+                r#""dns.exe":{"vault":"https://kv.vault.azure.net","kty":["RSA"],"tags":{"host":"x"}}"#,
+                "set by the provider",
+            ),
+            (
+                r#""C:/Windows/dns.exe":{"vault":"https://kv.vault.azure.net","kty":["RSA"]}"#,
+                "file name",
+            ),
+            (
+                r#""":{"vault":"https://kv.vault.azure.net","kty":["RSA"]}"#,
+                "file name",
+            ),
+        ] {
+            let e = with(bad).unwrap_err();
+            assert!(e.contains(why) && e.contains("create"), "{bad}: {e}");
+        }
+        let many: String = (0..12)
+            .map(|i| format!(r#""t{i}":"v""#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let e = with(&format!(
+            r#""dns.exe":{{"vault":"https://kv.vault.azure.net","kty":["RSA"],"tags":{{{many}}}}}"#
+        ))
+        .unwrap_err();
+        assert!(e.contains("at most 11 tags"), "{e}");
+        // Unknown key types and settings are parse errors, not silently ignored.
+        assert!(with(r#""dns.exe":{"vault":"https://kv.vault.azure.net","kty":["oct"]}"#).is_err());
+        assert!(with(
+            r#""dns.exe":{"vault":"https://kv.vault.azure.net","kty":["RSA"],"exportable":true}"#
+        )
+        .is_err());
+    }
+
+    #[test]
     fn every_sample_config_is_valid() {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/samples/config");
         let mut n = 0;
@@ -453,7 +731,11 @@ mod tests {
             let p = e.unwrap().path();
             let c = Config::load(&std::fs::read_to_string(&p).unwrap())
                 .unwrap_or_else(|e| panic!("{}: {e}", p.display()));
-            assert!(!c.keys.is_empty(), "{}", p.display());
+            assert!(
+                !c.keys.is_empty() || !c.create.is_empty(),
+                "{}",
+                p.display()
+            );
             n += 1;
         }
         assert!(n >= 8);

@@ -1,10 +1,13 @@
 //! In-memory `SignBackend` for tests. Returns well-formed but cryptographically
 //! meaningless signatures; real signatures are verified in the VM integration tests.
 
-use crate::backend::{BackendError, SigScheme, SignBackend};
+use crate::backend::{BackendError, NamedKey, NewKeySpec, SigScheme, SignBackend};
 use crate::der::{parse_spki, PublicKey};
 use std::collections::HashMap;
 use std::sync::Mutex;
+
+/// One `create_key` request: (vault, name, spec, tags).
+pub type CreateCall = (String, String, NewKeySpec, Vec<(String, String)>);
 
 #[derive(Default)]
 pub struct FakeBackend {
@@ -12,11 +15,27 @@ pub struct FakeBackend {
     /// Whether `cached_public_key_spki` answers (like a backend that fetched them already).
     cached: bool,
     pub calls: Mutex<Vec<(String, SigScheme, Vec<u8>)>>,
+    /// Keys created by name (`create_key`), by `<vault>/keys/<name>`.
+    pub named: Mutex<HashMap<String, NamedKey>>,
+    /// Every `create_key` request: (vault, name, spec, tags).
+    pub creates: Mutex<Vec<CreateCall>>,
+    /// Make `create_key` fail like an unreachable vault.
+    pub fail_create: bool,
 }
+
+const RSA2048: &[u8] = include_bytes!("../tests/fixtures/rsa2048.spki.der");
+const P256: &[u8] = include_bytes!("../tests/fixtures/p256.spki.der");
+const P384: &[u8] = include_bytes!("../tests/fixtures/p384.spki.der");
 
 impl FakeBackend {
     pub fn with_key(mut self, uri: &str, spki: &[u8]) -> Self {
         self.keys.insert(uri.to_string(), spki.to_vec());
+        self
+    }
+
+    /// Make every `create_key` fail.
+    pub fn failing_creates(mut self) -> Self {
+        self.fail_create = true;
         self
     }
 
@@ -29,10 +48,60 @@ impl FakeBackend {
 
 impl SignBackend for FakeBackend {
     fn public_key_spki(&self, key_uri: &str) -> Result<Vec<u8>, BackendError> {
-        self.keys
-            .get(key_uri)
-            .cloned()
+        if let Some(k) = self.keys.get(key_uri) {
+            return Ok(k.clone());
+        }
+        self.named
+            .lock()
+            .unwrap()
+            .values()
+            .find(|k| k.kid == key_uri)
+            .map(|k| k.spki.clone())
             .ok_or_else(|| BackendError::KeyNotFound(key_uri.to_string()))
+    }
+
+    fn find_key(&self, vault: &str, name: &str) -> Result<Option<NamedKey>, BackendError> {
+        Ok(self
+            .named
+            .lock()
+            .unwrap()
+            .get(&format!("{vault}/keys/{name}"))
+            .cloned())
+    }
+
+    /// Creates a key from the fixtures: RSA (always 2048 bits), P-256 or P-384.
+    fn create_key(
+        &self,
+        vault: &str,
+        name: &str,
+        spec: &NewKeySpec,
+        tags: &[(String, String)],
+    ) -> Result<NamedKey, BackendError> {
+        self.creates.lock().unwrap().push((
+            vault.to_string(),
+            name.to_string(),
+            spec.clone(),
+            tags.to_vec(),
+        ));
+        if self.fail_create {
+            return Err(BackendError::Unavailable("vault unreachable".into()));
+        }
+        let spki = match spec.crv {
+            None => RSA2048,
+            Some("P-256") => P256,
+            Some("P-384") => P384,
+            Some(c) => return Err(BackendError::Unsupported(format!("fake: no {c} fixture"))),
+        };
+        let k = NamedKey {
+            kid: format!("{vault}/keys/{name}/v1"),
+            spki: spki.to_vec(),
+            tags: tags.iter().cloned().collect(),
+        };
+        self.named
+            .lock()
+            .unwrap()
+            .insert(format!("{vault}/keys/{name}"), k.clone());
+        Ok(k)
     }
 
     fn cached_public_key_spki(&self, key_uri: &str) -> Option<Vec<u8>> {
