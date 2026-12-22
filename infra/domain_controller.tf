@@ -3,8 +3,9 @@
 # static private IP. scripts/ci/enterprise-test.sh promotes it to the first DC of a new forest,
 # points the CA VM's DNS at it, joins the CA VM, and builds an Enterprise root CA plus an
 # Online Responder on two software keys in the run's Standard vault (no HSM key fees).
-# Two experimental phases use two more software keys: AD FS token signing on the CA VM, and a
-# DNSSEC key signing key (KSK) on the domain controller.
+# Two experimental phases: AD FS token signing on the CA VM (one more software key), and a
+# DNSSEC key signing key (KSK) that the provider creates on the domain controller's behalf in a
+# dedicated per-run vault (config.json "create").
 
 variable "enable_domain_controller" {
   description = "Add a domain controller VM and the Enterprise CA / OCSP test keys (vm-tests-enterprise.yml)"
@@ -54,14 +55,13 @@ resource "random_password" "dc_admin" {
   min_special      = 2
 }
 
-# Software keys (Standard vault): the Enterprise CA key, the OCSP response signing key, the
-# AD FS token signing key and the DNSSEC KSK.
+# Software keys (Standard vault): the Enterprise CA key, the OCSP response signing key and the
+# AD FS token signing key.
 resource "azurerm_key_vault_key" "enterprise" {
   for_each = var.enable_domain_controller ? {
-    ca     = "secotron-test-enterprise-ca-r1"
-    ocsp   = "secotron-test-ocsp-signer-o1"
-    adfs   = "secotron-test-adfs-token-signing-t1"
-    dnssec = "secotron-test-dnssec-ksk-d1"
+    ca   = "secotron-test-enterprise-ca-r1"
+    ocsp = "secotron-test-ocsp-signer-o1"
+    adfs = "secotron-test-adfs-token-signing-t1"
   } : {}
 
   name         = each.value
@@ -155,11 +155,30 @@ resource "azurerm_role_assignment" "dc_blobs" {
   principal_type       = "ServicePrincipal"
 }
 
-# The DNS server on the DC signs with the DNSSEC KSK only (key scope, not the vault).
-resource "azurerm_role_assignment" "dc_dnssec_key" {
+# The DNS server's key master creates its KSK through the provider ("create" in config.json),
+# in a vault of its own that holds nothing else: create rights are vault-wide. Standard SKU
+# (software keys: no per-key fee); destroyed with the run.
+resource "azurerm_key_vault" "dnssec" {
+  count                      = local.dc_count
+  name                       = "${var.name_prefix}d${random_id.suffix.hex}"
+  location                   = local.rg_location
+  resource_group_name        = local.rg_name
+  tags                       = local.tags
+  tenant_id                  = data.azurerm_client_config.current.tenant_id
+  sku_name                   = "standard"
+  rbac_authorization_enabled = true
+  purge_protection_enabled   = false # test vaults must be fully destroyable (production: on)
+  soft_delete_retention_days = 7
+}
+
+# Production uses the "KSP Key Creator" custom role (samples/roles/key-creator.json: keys
+# create/read/sign/verify only). The CI identity may only assign built-in Key Vault roles, so
+# the test grants Key Vault Crypto Officer on this throwaway vault; the provider itself never
+# deletes, backs up, restores or purges keys.
+resource "azurerm_role_assignment" "dc_dnssec_vault" {
   count                = local.dc_count
-  scope                = "${azurerm_key_vault.v["std"].id}/keys/${azurerm_key_vault_key.enterprise["dnssec"].name}"
-  role_definition_name = "Key Vault Crypto User"
+  scope                = azurerm_key_vault.dnssec[0].id
+  role_definition_name = "Key Vault Crypto Officer"
   principal_id         = azurerm_windows_virtual_machine.dc[0].identity[0].principal_id
   principal_type       = "ServicePrincipal"
 }
@@ -188,11 +207,11 @@ output "enterprise" {
       (local.enterprise_names.ocsp) = azurerm_key_vault_key.enterprise["ocsp"].id
       (local.enterprise_names.adfs) = azurerm_key_vault_key.enterprise["adfs"].id
     }
-    # Not under keys: the DNS server creates its signing key, the provider adopts this one.
-    dnssec_key  = azurerm_key_vault_key.enterprise["dnssec"].id
-    ca_name     = local.enterprise_names.ca
-    ocsp_name   = local.enterprise_names.ocsp
-    adfs_name   = local.enterprise_names.adfs
-    dnssec_name = local.enterprise_names.dnssec
+    # Not under keys: the DNS server creates its KSK, the provider creates it in this vault.
+    dnssec_vault = azurerm_key_vault.dnssec[0].vault_uri
+    ca_name      = local.enterprise_names.ca
+    ocsp_name    = local.enterprise_names.ocsp
+    adfs_name    = local.enterprise_names.adfs
+    dnssec_name  = local.enterprise_names.dnssec
   } : null
 }

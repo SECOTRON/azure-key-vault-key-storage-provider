@@ -20,9 +20,10 @@
 
   Experimental (scripts/ci/enterprise-test.sh only warns when they fail):
 
-    dc-dnssec     DC: provider on the DNS server, a DNSSEC key signing key (KSK) on Key Vault
-                  through new_keys (the DNS server creates the key, the provider adopts it), a
-                  software zone signing key, a signed test zone.
+    dc-dnssec     DC: provider on the DNS server, a DNSSEC key signing key (KSK) that the
+                  provider creates in a dedicated vault when the DNS server generates it
+                  (config.json "create" for dns.exe), a software zone signing key, a signed
+                  test zone, the KSK opened by name from another process.
     adfs          CA VM: AD FS farm (WID, gMSA), token-signing certificate on a third Key Vault
                   key (manual rollover), federation metadata signature verified against Key
                   Vault's public key. Deletes the PKI admin credential at its end.
@@ -740,24 +741,17 @@ function Show-RecentEvent([string[]]$Sources, [string[]]$Logs = @()) {
   }
 }
 
-# The name the provider refused to create since $Since, from event 206 ("add '<name>' to config.json").
-function Get-RefusedKeyName([datetime]$Since) {
-  Start-Sleep -Seconds 2
-  $ev = @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'SECOTRON-AKV-KSP'; Id = 206; StartTime = $Since } -MaxEvents 5 -ErrorAction SilentlyContinue)
-  foreach ($e in $ev) { if ($e.Message -match "add '([^']+)' to config\.json") { return $Matches[1] } }
-  $null
-}
-
 # ---- dc-dnssec (experimental) ------------------------------------------------------------
 # The DNS server generates its signing keys itself (Add-DnsServerSigningKey -KeyStorageProvider)
-# and picks the key name. This provider never generates keys: it adopts a key listed under
-# new_keys with exactly the name the caller creates. The phase finds out which name the DNS
-# server asks for, lists it, and signs a file-backed test zone with the KSK on Key Vault and a
-# software ZSK (the ZSK signs every record set: too many signatures for a remote key).
+# under a new random name (a GUID) on every attempt. config.json lists dns.exe under "create":
+# the provider then creates the key in a vault dedicated to it (Key Vault keys/create) and
+# records the name, so the DNS server and every later process open it. The phase signs a
+# file-backed test zone with the KSK on Key Vault and a software ZSK (the ZSK signs every record
+# set: too many signatures for a remote key).
 function Invoke-DcDnssec {
   $pkg = Get-TestPackage 'dnssec-pkg'
   $ent = Get-Content (Join-Path $pkg 'enterprise.json') -Raw | ConvertFrom-Json
-  $kskUri = $ent.dnssec_key
+  $vault = "$($ent.dnssec_vault)".TrimEnd('/')
   . (Join-Path $pkg 'msi.ps1')
   $msis = Get-KspMsi $pkg
   $logDir = Join-Path $work 'logs'; New-Item -ItemType Directory -Force $logDir | Out-Null
@@ -765,41 +759,22 @@ function Invoke-DcDnssec {
   $cfgFile = Join-Path $cfgDir 'config.json'
   $cli = if ($msis.Count) { Join-Path $script:KspInstallDir 'secotron-akv-ksp.exe' } else { Join-Path $pkg 'secotron-akv-ksp.exe' }
   $zone = "dnssec-test.$DomainName"
-  $script:KskName = $null
-  Say "KSK key $kskUri, zone $zone"
+  $script:KskName = $null; $script:KskKid = $null; $script:SignStart = $null
+  Say "dedicated vault $vault, zone $zone"
 
-  function Write-DnssecConfig([hashtable]$NewKeys) {
-    $cfg = @{ keys = @{}; new_keys = $NewKeys; diagnostics = @{ event_log = $true; audit = $true } }
-    $cfg | ConvertTo-Json -Depth 4 | Set-Content -Encoding ASCII $cfgFile
-    # The DNS server reads the provider config once per process.
-    Restart-Service DNS -Force
-    [void](Wait-Until { (Get-Service DNS).Status -eq 'Running' } 120 'the DNS server' 5)
-    # On a domain controller the DNS server waits for AD DS (event 4013) before it serves zones.
-    if (Get-DnsServerZone -Name $zone -ErrorAction SilentlyContinue) {
-      [void](Wait-Until { Resolve-DnsName "www.$zone" -Type A -Server 127.0.0.1 -DnsOnly -ErrorAction Stop } 300 "the DNS server to serve $zone" 10)
-    }
+  # An event of the provider since $Since with one of $Ids, newest first.
+  function Get-KspEvent([int[]]$Ids, [datetime]$Since) {
+    @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'SECOTRON-AKV-KSP'; Id = $Ids; StartTime = $Since } -MaxEvents 200 -ErrorAction SilentlyContinue)
   }
-  # Key descriptors only: the DNS server generates the keys when it signs the zone (seen on
-  # Windows Server 2022: Add-DnsServerSigningKey with this provider succeeds while new_keys is
-  # empty, nothing is created yet).
-  function Add-SigningKeys {
-    $have = @(Get-DnsServerSigningKey -ZoneName $zone -ErrorAction SilentlyContinue)
-    if (-not ($have | Where-Object { $_.KeyType -eq 'KeySigningKey' })) {
-      [void](Add-DnsServerSigningKey -ZoneName $zone -Type KeySigningKey -CryptoAlgorithm RsaSha256 -KeyLength 2048 `
-          -KeyStorageProvider $ProviderName -ErrorAction Stop)
-    }
-    if (-not ($have | Where-Object { $_.KeyType -eq 'ZoneSigningKey' })) {
-      [void](Add-DnsServerSigningKey -ZoneName $zone -Type ZoneSigningKey -CryptoAlgorithm RsaSha256 -KeyLength 1024 -ErrorAction Stop)
-    }
-    Get-DnsServerSigningKey -ZoneName $zone | ForEach-Object { Say "  signing key $($_.KeyId) $($_.KeyType) $($_.KeyStorageProvider) state=$($_.CurrentState)" }
-  }
-  # Sign the zone; returns 'signed', or the key name the provider refused (event 206).
+  # Sign the zone; returns 'signed', or the text of the provider event that refused or failed
+  # the key creation (206 not listed, 210 refused, 211 failed).
   function Invoke-Sign([datetime]$Since) {
     # Say writes to the output stream: keep it out of this function's return value.
     try { Invoke-DnsServerZoneSign -ZoneName $zone -Force -ErrorAction Stop } catch { Say "  Invoke-DnsServerZoneSign: $($_.Exception.Message)" | Out-Null }
     Wait-Until {
-      if ((Get-DnsServerZone -Name $zone).IsSigned) { 'signed' } else { Get-RefusedKeyName $Since }
-    } 300 'the zone to be signed or a key creation to be refused (event 206)' 10
+      if ((Get-DnsServerZone -Name $zone).IsSigned) { 'signed' }
+      else { $e = Get-KspEvent @(206, 210, 211) $Since | Select-Object -First 1; if ($e) { "event $($e.Id): $($e.Message -replace '\s+', ' ')" } }
+    } 300 'the zone to be signed or a key creation to be refused (events 206/210/211)' 10
   }
 
   try {
@@ -813,9 +788,20 @@ function Invoke-DcDnssec {
         $r = Invoke-Native $cli @('install'); Assert ($r.Code -eq 0) "install failed: $($r.Output)"
       }
       Protect-KspConfigFolder $cfgDir
-      Write-DnssecConfig @{}
+      # Only dns.exe may create keys, only RSA (a Standard vault has no HSM keys), only there.
+      $cfg = @{
+        keys        = @{}
+        create      = @{ 'dns.exe' = @{ vault = $vault; kty = @('RSA'); prefix = 'dnssec-'; tags = @{ purpose = 'dnssec-ksk-test' } } }
+        # verbose: one event 500 per provider call, shown when a step fails.
+        diagnostics = @{ event_log = $true; audit = $true; verbose = $true }
+      }
+      $cfg | ConvertTo-Json -Depth 5 | Set-Content -Encoding ASCII $cfgFile
+      # The DNS server reads the provider config once per process.
+      Restart-Service DNS -Force
+      [void](Wait-Until { (Get-Service DNS).Status -eq 'Running' } 120 'the DNS server' 5)
       $r = Invoke-Native $cli @('status')
-      "status exit $($r.Code)"
+      Assert ($r.Output -match 'Key creation: on for 1 process') "status does not report the create section: $($r.Output)"
+      "status exit $($r.Code); create section reported"
     }
 
     Step "File-backed test zone $zone" {
@@ -828,57 +814,88 @@ function Invoke-DcDnssec {
           Add-DnsServerResourceRecordA -ZoneName $zone -Name $n -IPv4Address '192.0.2.10'
         }
       }
+      # On a domain controller the DNS server waits for AD DS (event 4013) before it serves zones.
+      [void](Wait-Until { Resolve-DnsName "www.$zone" -Type A -Server 127.0.0.1 -DnsOnly -ErrorAction Stop } 300 "the DNS server to serve $zone" 10)
       "zone $zone with test records"
     }
 
-    Step 'Which key name does the DNS server create? (signing is refused while new_keys does not list it)' {
+    Step 'KSK on this provider, ZSK in software; signing the zone creates the KSK in Key Vault' {
       Assert-NoEarlierFailure
-      $t0 = (Get-Date).AddSeconds(-1)
-      try { Add-SigningKeys } catch {
-        $n = Get-RefusedKeyName $t0
-        if (-not $n) { throw }
-        $script:KskName = [string]$n
-        return "refused already when adding the KSK: the DNS server asked for '$n'"
+      $script:SignStart = (Get-Date).AddSeconds(-1)
+      $have = @(Get-DnsServerSigningKey -ZoneName $zone -ErrorAction SilentlyContinue)
+      if (-not ($have | Where-Object { $_.KeyType -eq 'KeySigningKey' })) {
+        [void](Add-DnsServerSigningKey -ZoneName $zone -Type KeySigningKey -CryptoAlgorithm RsaSha256 -KeyLength 2048 `
+            -KeyStorageProvider $ProviderName -ErrorAction Stop)
       }
-      $r = Invoke-Sign $t0
-      Assert ($r -ne 'signed') 'the zone was signed although new_keys is empty: the DNS server did not create its KSK on this provider'
-      $script:KskName = [string]$r
-      "the DNS server asked for '$r'"
+      if (-not ($have | Where-Object { $_.KeyType -eq 'ZoneSigningKey' })) {
+        [void](Add-DnsServerSigningKey -ZoneName $zone -Type ZoneSigningKey -CryptoAlgorithm RsaSha256 -KeyLength 1024 -ErrorAction Stop)
+      }
+      Get-DnsServerSigningKey -ZoneName $zone | ForEach-Object { Say "  signing key $($_.KeyId) $($_.KeyType) $($_.KeyStorageProvider) state=$($_.CurrentState)" }
+      $r = Invoke-Sign $script:SignStart
+      Assert ($r -eq 'signed') "the zone was not signed: $r"
+      # KeyCreated (209; also used for a forgotten key, whose message starts differently).
+      $script:Created = @(Get-KspEvent @(209) $script:SignStart | Where-Object { $_.Message -match '^(Created|Used the key)' } | ForEach-Object {
+          $m = $_.Message
+          if ($m -match 'keyVaultKey: (\S+)') { $kid = $Matches[1] } else { $kid = $null }
+          if ($m -match '(?m)^key: (.+?)\s*$') { $n = $Matches[1] } else { $n = $null }
+          [pscustomobject]@{ Name = $n; Kid = $kid }
+        })
+      Assert ($script:Created.Count -gt 0) 'no KeyCreated event (209)'
+      foreach ($c in $script:Created) {
+        Assert $c.Name 'a KeyCreated event names no key (audit is on)'
+        Assert ("$($c.Kid)".StartsWith("$vault/keys/dnssec-", [StringComparison]::OrdinalIgnoreCase)) "a key was created outside the dedicated vault: $($c.Kid)"
+      }
+      "zone signed; $($script:Created.Count) key(s) created: $(($script:Created | ForEach-Object { "'$($_.Name)' -> $($_.Kid)" }) -join ', ')"
     }
 
-    Step 'KSK on Key Vault: list that name under new_keys, the provider adopts it; the zone is signed' {
-      Assert $script:KskName 'skipped: unknown key name'
-      Write-DnssecConfig @{ "$($script:KskName)" = $kskUri }
-      $t0 = (Get-Date).AddSeconds(-1)
-      Add-SigningKeys
-      $r = Invoke-Sign $t0
-      if ($r -ne 'signed') {
-        if ($r -ne $script:KskName) {
-          throw "the DNS server asks for a new name on every attempt ('$($script:KskName)', then '$r'): adopting needs a name pattern, not a fixed new_keys entry"
-        }
-        throw "still refused for '$r' with it listed under new_keys"
-      }
-      $ev = @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'SECOTRON-AKV-KSP'; Id = 208; StartTime = $t0 } -MaxEvents 5 -ErrorAction SilentlyContinue)
-      Assert ($ev.Count -gt 0) 'no KeyAdopted event (208) for the KSK'
-      "KSK adopted ($($script:KskName) -> $kskUri), zone signed"
-    }
-
-    Step 'The DNSKEY set is signed through Key Vault (audit event 410 for the KSK)' {
+    Step 'The DNSKEY set is signed through Key Vault (an RRSIG over DNSKEY, audit event 410 for the KSK)' {
       Assert-NoEarlierFailure
       $keys = @(Get-DnsServerResourceRecord -ZoneName $zone -RRType DnsKey)
       Assert ($keys.Count -ge 2) "expected a KSK and a ZSK DNSKEY, found $($keys.Count)"
       $sigs = @(Get-DnsServerResourceRecord -ZoneName $zone -RRType RRSig | Where-Object { "$($_.RecordData.TypeCovered)" -match 'DnsKey' })
       Assert ($sigs.Count -ge 1) 'no RRSIG over the DNSKEY set'
-      $ev = @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'SECOTRON-AKV-KSP'; Id = 410 } -MaxEvents 200 -ErrorAction SilentlyContinue |
-          Where-Object { $_.Message -match [regex]::Escape($script:KskName) })
-      Assert ($ev.Count -gt 0) "no audit event (410) for the KSK '$($script:KskName)'"
+      # The KSK: the created key that signed (audit event 410 names it).
+      $signed = @(Get-KspEvent @(410) $script:SignStart)
+      $ksk = $script:Created | Where-Object { $n = $_.Name; @($signed | Where-Object { $_.Message -match [regex]::Escape($n) }).Count } | Select-Object -First 1
+      Assert $ksk "no audit event (410) for a created key ($(($script:Created.Name) -join ', '))"
+      $script:KskName = $ksk.Name; $script:KskKid = $ksk.Kid
+      $ev = @($signed | Where-Object { $_.Message -match [regex]::Escape($script:KskName) })
       $r = Resolve-DnsName $zone -Type DNSKEY -Server 127.0.0.1 -DnssecOk -DnsOnly -ErrorAction Stop
+      Assert (@($r | Where-Object { $_.QueryType -eq 'RRSIG' -or $_.Type -eq 'RRSIG' }).Count -ge 1 -or @($r).Count -ge 3) "the resolver returned no signed DNSKEY set ($(@($r).Count) records)"
       "$($keys.Count) DNSKEY, $($sigs.Count) RRSIG over DNSKEY, $($ev.Count) KSK signatures through Key Vault; resolver returned $(@($r).Count) records"
+    }
+
+    Step 'The KSK is in the dedicated vault: sign/verify only, tagged with its CNG name' {
+      Assert-NoEarlierFailure
+      $h = @{ Authorization = "Bearer $(Get-MiToken 'https://vault.azure.net')" }
+      $k = Invoke-RestMethod -Headers $h -Uri "$($script:KskKid)?api-version=7.4" -TimeoutSec 60
+      Assert ($k.tags.'cng-name' -eq $script:KskName) "tag cng-name is '$($k.tags.'cng-name')', expected '$($script:KskName)'"
+      Assert ($k.tags.process -eq 'dns.exe') "tag process is '$($k.tags.process)'"
+      $ops = @($k.key.key_ops) | Sort-Object
+      Assert (($ops -join ',') -eq 'sign,verify') "key_ops are $($ops -join ',')"
+      Assert ($k.key.kty -eq 'RSA') "kty $($k.key.kty)"
+      "$($k.key.kid): kty $($k.key.kty), key_ops $($ops -join ','), tags cng-name/host/process/created-by"
+    }
+
+    Step 'Another process opens the created KSK by name (recorded for every process)' {
+      Assert-NoEarlierFailure
+      $key = [System.Security.Cryptography.CngKey]::Open($script:KskName, [System.Security.Cryptography.CngProvider]::new($ProviderName), [System.Security.Cryptography.CngKeyOpenOptions]::MachineKey)
+      try {
+        Assert ($key.Algorithm.Algorithm -eq 'RSA' -and $key.KeySize -eq 2048) "opened $($key.Algorithm.Algorithm) $($key.KeySize)"
+      } finally { $key.Dispose() }
+      $r = Invoke-Native $cli @('status')
+      Assert ($r.Output -match '([1-9]\d*) created key\(s\) recorded') "status reports no created key: $($r.Output)"
+      "PowerShell opened '$($script:KskName)' (RSA 2048); status: $($Matches[1]) created key(s)"
     }
   } finally {
     if ($results | Where-Object { -not $_.Ok }) {
       Say '--- recent SECOTRON-AKV-KSP / DNS events ---'
       Show-RecentEvent @('SECOTRON-AKV-KSP') @('DNS Server')
+      if ($script:SignStart) {
+        Say '--- provider calls (verbose trace, event 500) since signing started ---'
+        @(Get-KspEvent @(500, 209, 210, 211) $script:SignStart) | Select-Object -First 60 | Sort-Object TimeCreated |
+          ForEach-Object { Say "[$($_.TimeCreated.ToString('HH:mm:ss.fff'))] $($_.Id): $(($_.Message -replace '\s+', ' ').Substring(0, [Math]::Min(240, ($_.Message -replace '\s+', ' ').Length)))" }
+      }
     }
   }
 }
