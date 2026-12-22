@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Migration test: the in-place conversion of docs/MIGRATION.md, as written. Three halves:
+# Migration test: the in-place conversion of docs/setups/adcs-migrate-existing-ca.md, as written. Three halves:
 #   1. on the VM (scripts/windows/migration-test.ps1 -Phase prepare): an existing standalone root CA
 #      on a Microsoft Software KSP key, then the guide's "find-key" and "backup" steps; the backup
 #      .p12 and its random password come back through blob storage;
@@ -34,10 +34,10 @@ cleanup_blobs() {
 cleanup() { rm -rf "$WORK"; cleanup_blobs; }
 trap cleanup EXIT
 
-# One block of docs/MIGRATION.md by its <!-- test: name --> marker.
+# One block of the migration guide by its <!-- test: name --> marker.
 block() { python3 - "$1" <<'PY'
 import re, sys
-text = open("docs/MIGRATION.md", encoding="utf-8").read()
+text = open("docs/setups/adcs-migrate-existing-ca.md", encoding="utf-8").read()
 m = re.search(r"^<!-- test: " + re.escape(sys.argv[1]) + r" -->\n```\w+\n(.*?)^```", text, re.S | re.M)
 sys.stdout.write(m.group(1) if m else "")
 PY

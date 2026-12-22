@@ -1,6 +1,6 @@
 <#
-  Documentation test, on the VM: runs the PowerShell blocks of README.md (quick start) and
-  TROUBLESHOOTING.md exactly as written, with only placeholders replaced, and checks the
+  Documentation test, on the VM: runs the PowerShell blocks of docs/get-started/quickstart.md and
+  docs/operations/troubleshooting.md (packaged flat as quickstart.md, troubleshooting.md) exactly as written, with only placeholders replaced, and checks the
   results. Run by bootstrap.ps1 when the suite is "docs"; scripts/azure/docs-test.sh runs the
   Azure CLI blocks on the workstation first (key, role assignment).
 #>
@@ -75,10 +75,10 @@ function Invoke-Doc([string]$Code) {
   [pscustomobject]@{ Output = $out; ExitCode = $global:LASTEXITCODE }
 }
 
-$readme = Get-DocBlocks "$Root\README.md" 'powershell'
-$readmeJson = Get-DocBlocks "$Root\README.md" 'json'
-$trouble = Get-DocBlocks "$Root\TROUBLESHOOTING.md" 'powershell'
-Say "README: $($readme.Count) PowerShell blocks, TROUBLESHOOTING: $($trouble.Count)"
+$readme = Get-DocBlocks "$Root\quickstart.md" 'powershell'
+$readmeJson = Get-DocBlocks "$Root\quickstart.md" 'json'
+$trouble = Get-DocBlocks "$Root\troubleshooting.md" 'powershell'
+Say "quick start: $($readme.Count) PowerShell blocks, troubleshooting: $($trouble.Count)"
 
 . "$Root\msi.ps1"
 Step 'Clean start: remove any test CA, install the provider (MSI when the package has one)' {
@@ -105,15 +105,15 @@ Step 'Clean start: remove any test CA, install the provider (MSI when the packag
   if ($env:Path -notlike "*$dir*") { $env:Path += ";$dir" }
 }
 
-Step 'README step 3: config.json exactly as documented' {
+Step 'Quick start step 3: config.json exactly as documented' {
   $json = ($readmeJson | Select-Object -First 1).Code
   $json = (($json -split "`n") | Where-Object { $_ -notmatch '^\s*//' }) -join "`n"
   $cfgDir = "$env:ProgramData\SECOTRON\AKV-KSP"
-  # The README locks the folder down before writing the config; run that block as written.
+  # The quick start locks the folder down before writing the config; run that block as written.
   $lock = $readme | Where-Object { $_.Code -match 'icacls' } | Select-Object -First 1
   if ($lock) {
     $r = Invoke-Doc $lock.Code
-    if ($r.ExitCode -ne 0) { throw "README folder lock block exit $($r.ExitCode)" }
+    if ($r.ExitCode -ne 0) { throw "quick start folder lock block exit $($r.ExitCode)" }
   } else {
     Protect-KspConfigFolder $cfgDir
   }
@@ -123,13 +123,13 @@ Step 'README step 3: config.json exactly as documented' {
   Restart-Service certsvc -ErrorAction SilentlyContinue
 }
 
-Step 'README step 4: status returns 0' {
+Step 'Quick start step 4: status returns 0' {
   $b = $readme | Where-Object { $_.Code -match 'secotron-akv-ksp status' } | Select-Object -First 1
   $r = Invoke-Doc $b.Code
   if ($r.ExitCode -ne 0) { throw "status exit $($r.ExitCode)" }
 }
 
-Step 'README step 5: Install-AdcsCertificationAuthority as documented' {
+Step 'Quick start step 5: Install-AdcsCertificationAuthority as documented' {
   $b = $readme | Where-Object { $_.Code -match 'Install-AdcsCertificationAuthority' } | Select-Object -First 1
   $r = Invoke-Doc $b.Code
   if ($r.Output -match 'ErrorId\s*:\s*([1-9]\d*)') { throw "ErrorId $($Matches[1])" }
@@ -148,17 +148,17 @@ Step 'README step 5: Install-AdcsCertificationAuthority as documented' {
   if ($cert.Subject -ne "CN=$CaName") { throw "subject $($cert.Subject)" }
 }
 
-Step 'README: the CA signs a CRL through Key Vault' {
+Step 'Quick start: the CA signs a CRL through Key Vault' {
   certutil -crl | Out-Null
   if ($LASTEXITCODE -ne 0) { throw "certutil -crl exit $LASTEXITCODE" }
 }
 
-# Every TROUBLESHOOTING block, in order. Expectations for the ones with checkable results.
+# Every troubleshooting block, in order. Expectations for the ones with checkable results.
 $i = 0
 foreach ($b in $trouble) {
   $i++
   $first = ($b.Code -split "`n")[0]
-  Step ("TROUBLESHOOTING #{0} [{1}] {2}" -f $i, $b.Heading, $first.Substring(0, [Math]::Min(60, $first.Length))) {
+  Step ("Troubleshooting #{0} [{1}] {2}" -f $i, $b.Heading, $first.Substring(0, [Math]::Min(60, $first.Length))) {
     if ($b.Heading -match 'Debug tracing' -and $b.Code -match 'Id=500') {
       # The section says: turn verbose on, restart, reproduce. Do that first.
       $cfgPath = "$env:ProgramData\SECOTRON\AKV-KSP\config.json"

@@ -13,7 +13,7 @@ param(
   [string]$SkipCa = '0',
   [string]$ResetCa = '0',
   [string]$SubCa = '0',
-  [string]$Suite = 'integration',   # or 'docs' (README / TROUBLESHOOTING commands, docs-test.ps1), 'sp', 'migration'
+  [string]$Suite = 'integration',   # or 'docs' (quick start / troubleshooting commands, docs-test.ps1), 'sp', 'migration'
   [string]$VaultName = '',
   [string]$KeyVersion = '',
   [string]$TenantId = '',

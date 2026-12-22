@@ -34,7 +34,7 @@ locals {
   dc_count = var.enable_domain_controller ? 1 : 0
   # Fixed address inside the test subnet; Azure reserves .0-.3, the CA VM takes a dynamic one.
   dc_private_ip = cidrhost(azurerm_subnet.test.address_prefixes[0], 10)
-  # Names follow the CA naming convention (docs/TECHNICAL.md): the key container is the CA name.
+  # Names follow the CA naming convention (docs/concepts/ca-naming.md): the key container is the CA name.
   enterprise_names = {
     ca     = "SECOTRON Test Enterprise CA R1"
     ocsp   = "SECOTRON Test OCSP Signer O1"

@@ -498,7 +498,7 @@ function Invoke-Ca {
       # AD CS creates the exchange key (key archival, CA exchange certificate) with the provider
       # under EncryptionCSP. Setup copies the signing provider there (seen on Windows Server
       # 2022), and this sign-only provider refuses to create keys: move it to the Microsoft
-      # software provider, as docs/TECHNICAL.md (Enterprise CA notes) tells operators to.
+      # software provider, as docs/setups/adcs-new-ca.md (Enterprise CA) tells operators to.
       $r = Invoke-Native 'certutil' @('-getreg', 'ca\EncryptionCSP\Provider')
       Say "  after setup: EncryptionCSP\Provider = $(if ($r.Output -match 'Provider\s+REG_SZ\s+=\s+(.+)') { $Matches[1].Trim() } else { '?' })"
       if ($r.Output -notmatch 'Microsoft Software Key Storage Provider') {
