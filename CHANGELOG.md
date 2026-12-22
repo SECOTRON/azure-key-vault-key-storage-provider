@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.2.0](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/compare/v0.1.1...v0.2.0) (2026-12-22)
+
+
+### Features
+
+* **ksp/create:** create keys in Key Vault for processes listed under create ([dddf09f](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/commit/dddf09fbb6569aef54aa5af78dbed06c7303f4be))
+* **ksp/create:** delete created keys in Key Vault, "*" for any process ([d3cb0e3](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/commit/d3cb0e323f1ade82596614e42a7026831d9bf6fc))
+* **ksp/create:** explain a refused setting on a key being created (event 210) ([6050fb7](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/commit/6050fb7ad0f3fc6996045f1ae89f10bf1f470899))
+* **ksp/decrypt:** RSA decryption through Key Vault, local encryption ([b8a9414](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/commit/b8a94142e3f1b8105a8c5acc123dbf3e4793b3dc))
+
+
+### Bug Fixes
+
+* **ksp/create:** a refused Key Vault delete fails NCryptDeleteKey, changes nothing ([6996000](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/commit/69960009277ceaf6509feb164a6fc020a21b0597))
+
 ## [0.1.1](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/compare/v0.1.0...v0.1.1) (2026-12-18)
 
 
