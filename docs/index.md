@@ -23,7 +23,7 @@ software that generates its own keys can have them created in Key Vault. Proven 
 | [CA certificate renewal](setups/adcs-ca-renewal.md) | same key, or a new Key Vault key | ✅ tested on every build |
 | [Online Responder (OCSP)](setups/online-responder.md) | OCSP response signing key | ✅ lab-tested quarterly |
 | [AD FS token signing](setups/adfs-token-signing.md) | token-signing key | 🧪 passes the lab test, [testers wanted](testers-wanted.md) |
-| [DNSSEC key signing key](setups/dnssec-ksk.md) | KSK, created in Key Vault by the provider | 🧪 lab test, [testers wanted](testers-wanted.md) |
+| [DNSSEC key signing key](setups/dnssec-ksk.md) | KSK, created in Key Vault by the provider | 🧪 passes the lab test, [testers wanted](testers-wanted.md) |
 | [Machine and user certificates](setups/machine-user-certificates.md) | TLS client / server, S/MIME keys | 🔜 coming, testers wanted |
 | [Code signing](setups/code-signing.md) | Authenticode signing key | 🔜 coming, testers wanted |
 

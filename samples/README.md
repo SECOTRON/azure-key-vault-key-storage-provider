@@ -22,7 +22,7 @@ can change, as the MSI creates it), replace the placeholders and restart `certsv
 | [azure-arc.json](config/azure-arc.json) | 🧪 testers wanted (new) |
 | [managed-hsm.json](config/managed-hsm.json) | 🧪 testers wanted |
 | [sovereign-cloud-us-gov.json](config/sovereign-cloud-us-gov.json) | 🧪 testers wanted |
-| [dnssec-create.json](config/dnssec-create.json) | 🧪 Enterprise CA lab test (Standard vault, `RSA`) |
+| [dnssec-create.json](config/dnssec-create.json) | ✅ Enterprise CA lab test (Standard vault, `RSA`) |
 
 🧪 = implemented, not yet run on real infrastructure. Tried one? Please tell us:
 [Testers wanted](../docs/testers-wanted.md).
