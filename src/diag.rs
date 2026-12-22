@@ -48,9 +48,10 @@ pub mod id {
     /// of a CA certificate with a new key).
     pub const KEY_ADOPTED: u16 = 208;
     /// A listed process (`create` in config.json) created a new key in Key Vault, or a
-    /// created key was forgotten (`NCryptDeleteKey`; the Key Vault key stays).
+    /// created key was deleted (`NCryptDeleteKey`; soft-deleted in Key Vault).
     pub const KEY_CREATED: u16 = 209;
-    /// A listed process asked for a key that its `create` entry does not allow.
+    /// A listed process asked for a key that its `create` entry does not allow, or Key Vault
+    /// refused to delete a created key (no keys/delete).
     pub const KEY_CREATE_REFUSED: u16 = 210;
     /// Creating a key in Key Vault, or recording it, failed.
     pub const KEY_CREATE_FAILED: u16 = 211;

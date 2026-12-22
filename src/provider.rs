@@ -401,10 +401,9 @@ impl Provider {
     }
 
     /// `NCryptDeleteKey` of a created key: deletes it in Key Vault (soft delete: recoverable
-    /// for the vault's retention period, and never purged by this provider) and forgets the
-    /// name. If the identity may not delete keys (the least-privilege role), the Key Vault key
-    /// is kept and only the name is forgotten, so callers that roll keys over still work. A
-    /// Key Vault outage fails the call and keeps everything, so the caller can retry.
+    /// for the vault's retention period, and never purged by this provider), then forgets the
+    /// name. Whether that is allowed is the vault's RBAC decision: without keys/delete the call
+    /// fails with access denied and nothing changes, as does a Key Vault outage.
     pub fn delete_generated(&self, name: &str) -> Result<(), KspError> {
         let uri = self
             .generated_uri(name)
@@ -426,30 +425,27 @@ impl Provider {
                 format!("A created key could not be deleted in Key Vault ({e}); nothing changed."),
             )))
         })?;
-        self.generated.remove(name).map_err(KspError::Internal)?;
-        diag::emit(with_name(if deleted {
-            Event::new(
-                diag::id::KEY_CREATED,
-                "KeyDeleted",
-                Level::Info,
-                format!(
-                    "A created key was deleted through CNG and in Key Vault: {uri} is soft-deleted \
-                     (recoverable during the vault's retention period)."
-                ),
-            )
-        } else {
-            Event::new(
-                diag::id::KEY_CREATED,
-                "KeyForgotten",
+        if !deleted {
+            diag::emit(with_name(Event::new(
+                diag::id::KEY_CREATE_REFUSED,
+                "KeyDeleteRefused",
                 Level::Warning,
-                format!(
-                    "A created key was deleted through CNG: its name no longer opens it. The \
-                     identity may not delete keys in Key Vault, so {uri} was kept; disable or \
-                     delete it there, or grant Microsoft.KeyVault/vaults/keys/delete if CNG \
-                     deletes should remove keys from Key Vault."
-                ),
-            )
-        }));
+                "A created key was not deleted: Key Vault denied the delete (the identity has \
+                 no Microsoft.KeyVault/vaults/keys/delete). Nothing changed; the key still opens. \
+                 Grant keys/delete on the vault if deleting through CNG should remove keys.",
+            )));
+            return Err(KspError::AccessDenied);
+        }
+        self.generated.remove(name).map_err(KspError::Internal)?;
+        diag::emit(with_name(Event::new(
+            diag::id::KEY_CREATED,
+            "KeyDeleted",
+            Level::Info,
+            format!(
+                "A created key was deleted through CNG and in Key Vault: {uri} is soft-deleted \
+                 (recoverable during the vault's retention period)."
+            ),
+        )));
         Ok(())
     }
 
@@ -1731,7 +1727,7 @@ mod tests {
     }
 
     #[test]
-    fn without_delete_rights_the_name_is_forgotten_and_the_key_kept() {
+    fn without_delete_rights_deleting_fails_and_changes_nothing() {
         use crate::diag::testing::Collect;
         let backend = Arc::new(FakeBackend::default().without_delete());
         let config = Config::load(&format!(
@@ -1752,8 +1748,10 @@ mod tests {
             .generate(&p.start_generation(GUID, "RSA", false).unwrap())
             .unwrap();
         let sink = Arc::new(Collect::default());
-        diag::with_local_sinks(vec![sink.clone()], || p.delete_generated(GUID)).unwrap();
-        assert_eq!(generated.uri(GUID), None);
+        let r = diag::with_local_sinks(vec![sink.clone()], || p.delete_generated(GUID));
+        assert!(matches!(r, Err(KspError::AccessDenied)));
+        assert_eq!(generated.uri(GUID).as_deref(), Some(key.uri.as_str()));
+        assert_eq!(p.open_key(GUID).unwrap().uri, key.uri, "still opens");
         assert!(
             backend
                 .named
@@ -1765,7 +1763,7 @@ mod tests {
         );
         let ev = sink.events();
         assert!(
-            ev[0].name == "KeyForgotten"
+            ev[0].name == "KeyDeleteRefused"
                 && ev[0].level == Level::Warning
                 && ev[0].text().contains("keys/delete"),
             "{ev:?}"
