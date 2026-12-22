@@ -421,8 +421,8 @@ are worth it, because their signing key is the one an attacker wants:
 | Service | Key in Key Vault | Status |
 | --- | --- | --- |
 | Online Responder (OCSP) | OCSP response signing key | lab-tested quarterly (Enterprise CA test) |
-| AD FS | token-signing key | 🧪 experimental phase of the Enterprise CA test, [testers wanted](TESTERS-WANTED.md) |
-| Windows DNS (DNSSEC) | key signing key (KSK) only | 🧪 experimental phase of the Enterprise CA test, [testers wanted](TESTERS-WANTED.md) |
+| AD FS | token-signing key | 🧪 passes in the Enterprise CA lab test (one node), [testers wanted](TESTERS-WANTED.md) |
+| Windows DNS (DNSSEC) | key signing key (KSK) only | ❌ not working yet ([why](#dnssec-key-signing-key)) |
 
 Two rules apply to all of them:
 
@@ -538,9 +538,12 @@ signs every record set of the zone on every DNS server, far too many signatures 
    key.
 
 Use a file-backed zone, or an AD-integrated zone where every DNS server that signs has the
-provider: `StoreKeysInAD` only replicates keys of the Microsoft software provider. Whether the
-DNS server asks for the same key name on every attempt is what the experimental test checks; if
-it does not, adopting the key needs provider support for a name pattern.
+provider: `StoreKeysInAD` only replicates keys of the Microsoft software provider.
+
+**Not working yet.** The experimental test shows that the DNS server (Windows Server 2022) asks
+for a new random key name, a GUID such as `{EE60E711-…}`, on every signing attempt, so a
+`new_keys` entry with a fixed name can never match. Adopting a DNSSEC KSK needs provider support
+for a name pattern, which does not exist yet.
 
 ## 📈 Key Vault limits, retries and queueing
 
