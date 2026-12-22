@@ -56,7 +56,7 @@ else
      target/x86_64-pc-windows-gnu/release/secotron-akv-ksp.exe "$PKG/"
 fi
 cp scripts/windows/msi.ps1 "$PKG/"
-jq '{keys, ca_name, ocsp_name, adfs_name, dnssec_name, dnssec_key, domain_name}' <<<"$ENT" > "$PKG/enterprise.json"
+jq '{keys, ca_name, ocsp_name, adfs_name, dnssec_name, dnssec_vault, domain_name}' <<<"$ENT" > "$PKG/enterprise.json"
 (cd "$PKG" && zip -q -r ../enterprise-package.zip .)
 scripts/ci/az-relogin.sh
 az storage blob upload --auth-mode login --account-name "$ACCOUNT" --container-name "$CONTAINER" \
