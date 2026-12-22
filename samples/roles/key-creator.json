@@ -1,0 +1,17 @@
+{
+  "Name": "KSP Key Creator",
+  "IsCustom": true,
+  "Description": "Create sign-only keys in a vault dedicated to keys a Key Storage Provider creates (config.json 'create'), read their public keys and sign with them. No delete, backup, restore, purge, import, update, encrypt or decrypt. Assign at the scope of that dedicated vault only, never on a vault with CA keys.",
+  "Actions": [],
+  "NotActions": [],
+  "DataActions": [
+    "Microsoft.KeyVault/vaults/keys/create/action",
+    "Microsoft.KeyVault/vaults/keys/read",
+    "Microsoft.KeyVault/vaults/keys/sign/action",
+    "Microsoft.KeyVault/vaults/keys/verify/action"
+  ],
+  "NotDataActions": [],
+  "AssignableScopes": [
+    "/subscriptions/00000000-0000-0000-0000-000000000000"
+  ]
+}

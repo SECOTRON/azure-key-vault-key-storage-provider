@@ -1,7 +1,7 @@
 //! Process-wide wiring: which backend to sign with and where the config lives.
 
 use crate::appinsights::AppInsightsSink;
-use crate::backend::{BackendError, SigScheme, SignBackend};
+use crate::backend::{BackendError, NamedKey, NewKeySpec, SigScheme, SignBackend};
 use crate::config::Config;
 use crate::config::Diagnostics;
 use crate::diag::{self, id, Event, Level, RateLimited, Sink};
@@ -32,6 +32,18 @@ impl SignBackend for Failed {
         Err(BackendError::Unavailable(self.0.clone()))
     }
     fn sign_digest(&self, _: &str, _: SigScheme, _: &[u8]) -> Result<Vec<u8>, BackendError> {
+        Err(BackendError::Unavailable(self.0.clone()))
+    }
+    fn find_key(&self, _: &str, _: &str) -> Result<Option<NamedKey>, BackendError> {
+        Err(BackendError::Unavailable(self.0.clone()))
+    }
+    fn create_key(
+        &self,
+        _: &str,
+        _: &str,
+        _: &NewKeySpec,
+        _: &[(String, String)],
+    ) -> Result<NamedKey, BackendError> {
         Err(BackendError::Unavailable(self.0.clone()))
     }
 }
@@ -97,6 +109,18 @@ impl SignBackend for Deferred {
         digest: &[u8],
     ) -> Result<Vec<u8>, BackendError> {
         backend(&self.0).sign_digest(uri, scheme, digest)
+    }
+    fn find_key(&self, vault: &str, name: &str) -> Result<Option<NamedKey>, BackendError> {
+        backend(&self.0).find_key(vault, name)
+    }
+    fn create_key(
+        &self,
+        vault: &str,
+        name: &str,
+        spec: &NewKeySpec,
+        tags: &[(String, String)],
+    ) -> Result<NamedKey, BackendError> {
+        backend(&self.0).create_key(vault, name, spec, tags)
     }
 }
 

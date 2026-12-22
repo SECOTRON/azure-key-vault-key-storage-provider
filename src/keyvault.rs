@@ -5,7 +5,9 @@
 //! Authentication is a managed identity token (Azure Instance Metadata Service, or the Azure
 //! Arc agent: `arc`) or a service principal (`entra`).
 
-use crate::backend::{BackendError, Deadline, HashAlg, SigScheme, SignBackend, OPERATION_BUDGET};
+use crate::backend::{
+    BackendError, Deadline, HashAlg, NamedKey, NewKeySpec, SigScheme, SignBackend, OPERATION_BUDGET,
+};
 use crate::der::{self, Curve};
 use crate::diag::{self, id, Event, Level};
 use crate::token_cache::TokenCache;
@@ -734,6 +736,8 @@ pub fn jws_alg(scheme: SigScheme) -> &'static str {
 #[derive(Deserialize)]
 struct KeyBundle {
     key: Jwk,
+    #[serde(default)]
+    tags: Option<HashMap<String, String>>,
 }
 
 #[derive(Deserialize)]
@@ -751,8 +755,16 @@ struct Jwk {
 
 /// Parses a Key Vault key bundle into (SubjectPublicKeyInfo DER, versioned key id).
 fn parse_key_bundle(body: &str) -> Result<(Vec<u8>, String), BackendError> {
+    parse_key_bundle_tags(body).map(|(spki, kid, _)| (spki, kid))
+}
+
+type Tags = HashMap<String, String>;
+
+/// Like `parse_key_bundle`, with the key's tags.
+fn parse_key_bundle_tags(body: &str) -> Result<(Vec<u8>, String, Tags), BackendError> {
     let bundle: KeyBundle = serde_json::from_str(body)
         .map_err(|e| unavailable(format!("unexpected Key Vault key response: {e}")))?;
+    let tags = bundle.tags.unwrap_or_default();
     let k = bundle.key;
     if let Some(ops) = &k.key_ops {
         if !ops.iter().any(|o| o == "sign") {
@@ -783,7 +795,41 @@ fn parse_key_bundle(body: &str) -> Result<(Vec<u8>, String), BackendError> {
         }
         other => return Err(BackendError::Unsupported(format!("key type {other}"))),
     };
-    Ok((spki, k.kid))
+    Ok((spki, k.kid, tags))
+}
+
+/// Key Vault key names: 1-127 of `[0-9a-zA-Z-]`.
+pub fn is_key_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 127
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+impl KeyVaultBackend {
+    /// `{vault}/keys/{name}` as a validated reference (same host allowlist as config keys).
+    fn named(&self, vault: &str, name: &str) -> Result<KeyRef, BackendError> {
+        if !is_key_name(name) {
+            return Err(BackendError::Unsupported(format!(
+                "{name:?} is not a Key Vault key name"
+            )));
+        }
+        KeyRef::parse(
+            &format!("{}/keys/{name}", vault.trim_end_matches('/')),
+            self.allow_insecure,
+        )
+    }
+
+    /// A returned key on the vault's own host, with a version.
+    fn named_key(&self, kr: &KeyRef, body: &str) -> Result<NamedKey, BackendError> {
+        let (spki, kid, tags) = parse_key_bundle_tags(body)?;
+        let parsed = KeyRef::parse(&kid, self.allow_insecure)?;
+        if parsed.host() != kr.host() || parsed.version.is_none() {
+            return Err(unavailable(format!(
+                "Key Vault returned an unexpected key id {kid:?}, refusing to use it"
+            )));
+        }
+        Ok(NamedKey { kid, spki, tags })
+    }
 }
 
 impl SignBackend for KeyVaultBackend {
@@ -824,6 +870,51 @@ impl SignBackend for KeyVaultBackend {
         let signed: Signed = serde_json::from_str(&resp)
             .map_err(|e| unavailable(format!("unexpected Key Vault sign response: {e}")))?;
         unb64(&signed.value)
+    }
+
+    fn find_key(&self, vault: &str, name: &str) -> Result<Option<NamedKey>, BackendError> {
+        let kr = self.named(vault, name)?;
+        let url = format!("{}?api-version={API_VERSION}", kr.base);
+        let (status, body) = self.send(&kr, &url, &Method::Get, Deadline::after(self.budget))?;
+        match status {
+            200 => self.named_key(&kr, &body).map(Some),
+            // No such key: the normal case before creating one, so no "key not found" event.
+            404 => Ok(None),
+            _ => Err(self.error_for(status, &body, &kr.base)),
+        }
+    }
+
+    fn create_key(
+        &self,
+        vault: &str,
+        name: &str,
+        spec: &NewKeySpec,
+        tags: &[(String, String)],
+    ) -> Result<NamedKey, BackendError> {
+        let kr = self.named(vault, name)?;
+        let url = format!("{}/create?api-version={API_VERSION}", kr.base);
+        let mut body = serde_json::json!({
+            "kty": spec.kty,
+            "key_ops": ["sign", "verify"],
+            "attributes": { "enabled": true },
+            "tags": tags.iter().cloned().collect::<HashMap<_, _>>(),
+        });
+        if let Some(bits) = spec.key_size {
+            body["key_size"] = bits.into();
+        }
+        if let Some(crv) = spec.crv {
+            body["crv"] = crv.into();
+        }
+        let (status, resp) = self.send(
+            &kr,
+            &url,
+            &Method::Post(&body.to_string()),
+            Deadline::after(self.budget),
+        )?;
+        if status != 200 {
+            return Err(self.error_for(status, &resp, &kr.base));
+        }
+        self.named_key(&kr, &resp)
     }
 }
 
@@ -958,6 +1049,68 @@ mod tests {
         assert_eq!(r.method, "GET");
         assert_eq!(r.target, "/keys/ca/v1?api-version=7.4");
         assert_eq!(r.headers["authorization"], "Bearer tok");
+    }
+
+    #[test]
+    fn finds_keys_by_name_and_creates_sign_only_keys() {
+        let m = Mock::start(|base, r| {
+            if r.method == "GET" && r.target.starts_with("/keys/missing?") {
+                return json(404, r#"{"error":{"code":"KeyNotFound","message":"nope"}}"#);
+            }
+            let mut b: serde_json::Value =
+                serde_json::from_str(&jwk_rsa(&format!("{base}/keys/dnssec-x/v9"))).unwrap();
+            b["tags"] = serde_json::json!({"cng-name": "{X}"});
+            json(200, b.to_string())
+        });
+        let b = backend();
+        let (events, missing) = {
+            let (r, ev) = with_events(|| b.find_key(&m.base, "missing"));
+            (ev, r)
+        };
+        assert_eq!(missing.unwrap(), None);
+        assert!(events.is_empty(), "no KeyNotFound noise: {events:?}");
+        let found = b
+            .find_key(&format!("{}/", m.base), "dnssec-x")
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.kid, format!("{}/keys/dnssec-x/v9", m.base));
+        assert_eq!(found.spki, RSA);
+        assert_eq!(found.tags["cng-name"], "{X}");
+
+        let spec = NewKeySpec {
+            kty: "RSA-HSM",
+            key_size: Some(2048),
+            crv: None,
+        };
+        let tags = vec![("cng-name".to_string(), "{X}".to_string())];
+        let made = b.create_key(&m.base, "dnssec-x", &spec, &tags).unwrap();
+        assert_eq!(made.kid, format!("{}/keys/dnssec-x/v9", m.base));
+        let r = m.requests().pop().unwrap();
+        assert_eq!(r.method, "POST");
+        assert_eq!(r.target, "/keys/dnssec-x/create?api-version=7.4");
+        let body: serde_json::Value = serde_json::from_str(&r.body).unwrap();
+        assert_eq!(body["kty"], "RSA-HSM");
+        assert_eq!(body["key_size"], 2048);
+        assert_eq!(body["key_ops"], serde_json::json!(["sign", "verify"]));
+        assert_eq!(body["tags"]["cng-name"], "{X}");
+        assert!(body.get("crv").is_none());
+        // Names Key Vault would reject never reach it.
+        for bad in ["", "a_b", "{X}", &"a".repeat(128)] {
+            assert!(b.find_key(&m.base, bad).is_err(), "{bad:?}");
+            assert!(b.create_key(&m.base, bad, &spec, &tags).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_created_key_on_another_host_is_refused() {
+        let m = Mock::start(|_, _| json(200, jwk_rsa("https://evil.vault.azure.net/keys/k/v1")));
+        let spec = NewKeySpec {
+            kty: "RSA",
+            key_size: Some(2048),
+            crv: None,
+        };
+        assert!(backend().create_key(&m.base, "k", &spec, &[]).is_err());
+        assert!(backend().find_key(&m.base, "k").is_err());
     }
 
     #[test]

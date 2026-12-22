@@ -47,6 +47,13 @@ pub mod id {
     /// A key was "created" under a configured name and bound to that Key Vault key (renewal
     /// of a CA certificate with a new key).
     pub const KEY_ADOPTED: u16 = 208;
+    /// A listed process (`create` in config.json) created a new key in Key Vault, or a
+    /// created key was forgotten (`NCryptDeleteKey`; the Key Vault key stays).
+    pub const KEY_CREATED: u16 = 209;
+    /// A listed process asked for a key that its `create` entry does not allow.
+    pub const KEY_CREATE_REFUSED: u16 = 210;
+    /// Creating a key in Key Vault, or recording it, failed.
+    pub const KEY_CREATE_FAILED: u16 = 211;
     pub const TOKEN_FAILURE: u16 = 300;
     pub const SIGN_FAILED: u16 = 400;
     pub const SIGN_AUDIT: u16 = 410;

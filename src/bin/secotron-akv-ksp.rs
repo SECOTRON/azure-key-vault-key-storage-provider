@@ -148,6 +148,14 @@ mod windows {
         if cmd == "status" {
             let (code, text) = status();
             println!("{text}");
+            // Key creation (config.json `create`); the provider's health does not depend on it.
+            match secotron_akv_ksp::runtime::config() {
+                Ok(c) => println!(
+                    "{}",
+                    c.create_summary(secotron_akv_ksp::created::generated_store().names().len())
+                ),
+                Err(e) => println!("config.json: {e}"),
+            }
             std::process::exit(code);
         }
         let result = if cmd == "install" {

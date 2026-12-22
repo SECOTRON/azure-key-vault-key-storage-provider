@@ -9,18 +9,29 @@
 //! key URI it was bound to. Only SYSTEM and administrators can write there (HKLM\SOFTWARE
 //! default ACL), the same principals that may change config.json. Nothing in Key Vault is
 //! touched; deleting the value makes the key "not created" again.
+//!
+//! Keys the provider generated in Key Vault for a process listed under `create` are recorded
+//! the same way in a sibling key, `...\GeneratedKeys` (value name = CNG key name, data = the
+//! versioned key id of the new Key Vault key). `NCryptDeleteKey` removes that value only: the
+//! Key Vault key stays (the provider never deletes in Key Vault).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Registry path below HKEY_LOCAL_MACHINE.
 pub const REGISTRY_KEY: &str = r"SOFTWARE\SECOTRON\AKV-KSP\CreatedKeys";
+/// Registry path below HKEY_LOCAL_MACHINE of the keys the provider generated in Key Vault.
+pub const GENERATED_REGISTRY_KEY: &str = r"SOFTWARE\SECOTRON\AKV-KSP\GeneratedKeys";
 
 pub trait CreatedKeys: Send + Sync {
     /// The key URI recorded for `name`, if a caller created it.
     fn uri(&self, name: &str) -> Option<String>;
     /// Records that `name` was created, bound to `uri`.
     fn record(&self, name: &str, uri: &str) -> Result<(), String>;
+    /// Forgets `name` (nothing recorded is fine).
+    fn remove(&self, name: &str) -> Result<(), String>;
+    /// Every recorded name, for enumeration.
+    fn names(&self) -> Vec<String>;
 }
 
 /// In-memory record (unit tests, and platforms without a registry).
@@ -43,39 +54,65 @@ impl CreatedKeys for Memory {
             .insert(name.to_string(), uri.to_string());
         Ok(())
     }
+
+    fn remove(&self, name: &str) -> Result<(), String> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(name);
+        Ok(())
+    }
+
+    fn names(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect()
+    }
 }
 
-/// The record this process uses: the registry on Windows, memory in tests.
+/// The record of adopted `new_keys` this process uses: the registry on Windows, memory in tests.
 pub fn store() -> Arc<dyn CreatedKeys> {
     static STORE: OnceLock<Arc<dyn CreatedKeys>> = OnceLock::new();
-    STORE
-        .get_or_init(|| {
-            #[cfg(all(windows, not(test)))]
-            {
-                Arc::new(registry::Registry)
-            }
-            #[cfg(not(all(windows, not(test))))]
-            {
-                Arc::new(Memory::default())
-            }
-        })
-        .clone()
+    STORE.get_or_init(|| open(REGISTRY_KEY)).clone()
+}
+
+/// The record of keys the provider generated in Key Vault.
+pub fn generated_store() -> Arc<dyn CreatedKeys> {
+    static STORE: OnceLock<Arc<dyn CreatedKeys>> = OnceLock::new();
+    STORE.get_or_init(|| open(GENERATED_REGISTRY_KEY)).clone()
+}
+
+fn open(_path: &'static str) -> Arc<dyn CreatedKeys> {
+    #[cfg(all(windows, not(test)))]
+    {
+        Arc::new(registry::Registry(_path))
+    }
+    #[cfg(not(all(windows, not(test))))]
+    {
+        Arc::new(Memory::default())
+    }
 }
 
 #[cfg(all(windows, not(test)))]
 mod registry {
-    use super::{CreatedKeys, REGISTRY_KEY};
+    use super::CreatedKeys;
     use crate::wide::{from_pcwstr, to_wide};
+    use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
     use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegCreateKeyExW, RegGetValueW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE,
-        KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
+        RegCloseKey, RegCreateKeyExW, RegDeleteKeyValueW, RegEnumValueW, RegGetValueW,
+        RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE,
+        REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
     };
 
-    pub struct Registry;
+    /// The registry key (below HKLM) holding the records.
+    pub struct Registry(pub &'static str);
 
     impl CreatedKeys for Registry {
         fn uri(&self, name: &str) -> Option<String> {
-            let (key, value) = (to_wide(REGISTRY_KEY), to_wide(name));
+            let (key, value) = (to_wide(self.0), to_wide(name));
             let mut size = 0u32;
             // SAFETY: size query, then a buffer of at least that size.
             unsafe {
@@ -109,7 +146,7 @@ mod registry {
         }
 
         fn record(&self, name: &str, uri: &str) -> Result<(), String> {
-            let (key, value, data) = (to_wide(REGISTRY_KEY), to_wide(name), to_wide(uri));
+            let (key, value, data) = (to_wide(self.0), to_wide(name), to_wide(uri));
             let mut h: HKEY = std::ptr::null_mut();
             // SAFETY: plain registry calls on local buffers; the key handle is always closed.
             unsafe {
@@ -125,7 +162,7 @@ mod registry {
                     std::ptr::null_mut(),
                 );
                 if r != 0 {
-                    return Err(format!("cannot open HKLM\\{REGISTRY_KEY} (error {r})"));
+                    return Err(format!("cannot open HKLM\\{} (error {r})", self.0));
                 }
                 let r = RegSetValueExW(
                     h,
@@ -137,10 +174,54 @@ mod registry {
                 );
                 RegCloseKey(h);
                 if r != 0 {
-                    return Err(format!("cannot write HKLM\\{REGISTRY_KEY} (error {r})"));
+                    return Err(format!("cannot write HKLM\\{} (error {r})", self.0));
                 }
             }
             Ok(())
+        }
+
+        fn remove(&self, name: &str) -> Result<(), String> {
+            let (key, value) = (to_wide(self.0), to_wide(name));
+            // SAFETY: plain registry call on local NUL-terminated buffers.
+            let r = unsafe { RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), value.as_ptr()) };
+            match r {
+                0 | ERROR_FILE_NOT_FOUND => Ok(()),
+                r => Err(format!("cannot delete from HKLM\\{} (error {r})", self.0)),
+            }
+        }
+
+        fn names(&self) -> Vec<String> {
+            let key = to_wide(self.0);
+            let mut h: HKEY = std::ptr::null_mut();
+            let mut out = Vec::new();
+            // SAFETY: the key handle is closed; each name buffer is large enough for any
+            // value name (16,383 characters) and its length is passed in and out.
+            unsafe {
+                if RegOpenKeyExW(HKEY_LOCAL_MACHINE, key.as_ptr(), 0, KEY_QUERY_VALUE, &mut h) != 0
+                {
+                    return out;
+                }
+                let mut buf = vec![0u16; 16_384];
+                for i in 0.. {
+                    let mut len = buf.len() as u32;
+                    let r = RegEnumValueW(
+                        h,
+                        i,
+                        buf.as_mut_ptr(),
+                        &mut len,
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    );
+                    if r != 0 {
+                        break;
+                    }
+                    out.push(String::from_utf16_lossy(&buf[..len as usize]));
+                }
+                RegCloseKey(h);
+            }
+            out
         }
     }
 }
@@ -156,5 +237,10 @@ mod tests {
         m.record("CA(1)", "https://v/keys/k1/1").unwrap();
         assert_eq!(m.uri("CA(1)").as_deref(), Some("https://v/keys/k1/1"));
         assert_eq!(m.uri("ca(1)"), None, "names are case-sensitive");
+        assert_eq!(m.names(), ["CA(1)"]);
+        m.remove("CA(1)").unwrap();
+        m.remove("never-there").unwrap();
+        assert_eq!(m.uri("CA(1)"), None);
+        assert!(m.names().is_empty());
     }
 }

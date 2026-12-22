@@ -1,0 +1,11 @@
+{
+  "keys": {},
+  "create": {
+    "dns.exe": {
+      "vault": "https://kv-dnssec.vault.azure.net",
+      "kty": ["RSA-HSM"],
+      "prefix": "dnssec-",
+      "tags": { "purpose": "dnssec-ksk" }
+    }
+  }
+}

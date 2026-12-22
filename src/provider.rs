@@ -1,8 +1,8 @@
 //! Platform-neutral provider logic. The FFI layer (`ffi`) is a thin shim over this.
 
 use crate::access;
-use crate::backend::{HashAlg, SigScheme, SignBackend};
-use crate::config::Config;
+use crate::backend::{HashAlg, NewKeySpec, SigScheme, SignBackend};
+use crate::config::{Config, CreatePolicy};
 use crate::created::{self, CreatedKeys};
 use crate::der::{self, Curve, PublicKey};
 use crate::diag::{self, Event, Level};
@@ -61,10 +61,19 @@ pub fn process_name() -> String {
         .unwrap_or_else(|| "unknown".into())
 }
 
+/// Name of this computer, for the tags of created keys.
+pub fn host_name() -> String {
+    std::env::var("COMPUTERNAME").unwrap_or_else(|_| "unknown".into())
+}
+
 pub struct Provider {
     backend: Arc<dyn SignBackend>,
     config: Config,
     created: Arc<dyn CreatedKeys>,
+    /// Keys this provider created in Key Vault (`create`), by CNG name.
+    generated: Arc<dyn CreatedKeys>,
+    /// Executable file name of this process (matched against `create`).
+    process: String,
 }
 
 /// What `CreatePersistedKey` may do with a name.
@@ -74,6 +83,8 @@ pub enum Creation {
     Existing,
     /// Listed under `new_keys`: invisible until created; creating it records the binding.
     New,
+    /// Not in config.json, but this process may create keys in Key Vault (`create`).
+    Generate,
     /// Not in config.json: refused.
     NotConfigured,
 }
@@ -92,16 +103,41 @@ impl Provider {
             backend,
             config,
             created,
+            generated: created::generated_store(),
+            process: process_name(),
         }
     }
 
-    /// The URI a name opens: a `keys` entry, or a `new_keys` entry once a caller created it
-    /// (bound to the same URI that config.json still lists).
-    fn resolve(&self, name: &str) -> Option<&str> {
-        self.config.key_uri(name).or_else(|| {
-            let uri = self.config.new_key_uri(name)?;
-            (self.created.uri(name).as_deref() == Some(uri)).then_some(uri)
-        })
+    /// Replaces the record of created keys (tests).
+    pub fn with_generated(mut self, generated: Arc<dyn CreatedKeys>) -> Self {
+        self.generated = generated;
+        self
+    }
+
+    /// Acts as if loaded into `process` (tests).
+    pub fn as_process(mut self, process: &str) -> Self {
+        self.process = process.to_string();
+        self
+    }
+
+    /// The URI a name opens: a `keys` entry, a `new_keys` entry once a caller created it
+    /// (bound to the same URI that config.json still lists), or a key this provider created in
+    /// a vault that is still listed under `create`.
+    fn resolve(&self, name: &str) -> Option<String> {
+        if let Some(uri) = self.config.key_uri(name) {
+            return Some(uri.to_string());
+        }
+        if let Some(uri) = self.config.new_key_uri(name) {
+            return (self.created.uri(name).as_deref() == Some(uri)).then(|| uri.to_string());
+        }
+        self.generated_uri(name)
+    }
+
+    /// The key id of a key this provider created under `name`, if its vault is still listed.
+    fn generated_uri(&self, name: &str) -> Option<String> {
+        self.generated
+            .uri(name)
+            .filter(|uri| self.config.is_create_vault(uri))
     }
 
     /// Refuses callers outside the policy (event 207).
@@ -164,7 +200,7 @@ impl Provider {
             diag::emit(ev);
             return Err(KspError::BadKeyset(name.to_string()));
         };
-        self.fetch(name, uri)
+        self.fetch(name, &uri)
     }
 
     /// Whether `CreatePersistedKey` may bind `name`, and how.
@@ -173,9 +209,221 @@ impl Provider {
             Creation::Existing
         } else if self.config.new_key_uri(name).is_some() {
             Creation::New
+        } else if self.config.create_policy(&self.process).is_some() {
+            Creation::Generate
         } else {
             Creation::NotConfigured
         }
+    }
+
+    /// Starts creating a new key `name` in Key Vault for this process (`create`). Same caller
+    /// check as `open_key`. A name that exists already is refused: nothing is ever replaced.
+    pub fn start_generation(
+        &self,
+        name: &str,
+        algorithm: &str,
+        overwrite: bool,
+    ) -> Result<Generation, KspError> {
+        let policy = self
+            .config
+            .create_policy(&self.process)
+            .ok_or(KspError::NotSupported("key creation"))?;
+        self.check_caller(name)?;
+        if self.resolve(name).is_some() {
+            if overwrite {
+                return Err(self.refuse_generation(
+                    name,
+                    "it would replace an existing key with the same name; this provider never \
+                     replaces or deletes keys in Key Vault",
+                ));
+            }
+            return Err(KspError::Exists);
+        }
+        let template = Template::new(algorithm).map_err(|_| {
+            self.refuse_generation(
+                name,
+                &format!(
+                    "algorithm {} is not supported (RSA, ECDSA_P256, ECDSA_P384, ECDSA_P521)",
+                    diag::sanitize(algorithm)
+                ),
+            )
+        })?;
+        let family_ok = policy
+            .kty
+            .iter()
+            .any(|k| k.is_rsa() == (algorithm == "RSA"));
+        if !family_ok {
+            return Err(self.refuse_generation(
+                name,
+                &format!(
+                    "{algorithm} keys are not allowed: kty for this process lists {}",
+                    kty_list(policy)
+                ),
+            ));
+        }
+        Ok(Generation {
+            name: name.to_string(),
+            policy: policy.clone(),
+            template,
+        })
+    }
+
+    /// Reports a creation request a listed process may not make (event 210).
+    pub fn refuse_generation(&self, name: &str, why: &str) -> KspError {
+        let mut ev = Event::new(
+            diag::id::KEY_CREATE_REFUSED,
+            "KeyCreateRefused",
+            Level::Warning,
+            format!("A new key was not created in Key Vault: {why}."),
+        )
+        .prop("process", diag::sanitize(&self.process));
+        if diag::audit_enabled() {
+            ev = ev.prop("key", diag::sanitize(name));
+        }
+        diag::emit(ev);
+        KspError::NotSupported("key creation")
+    }
+
+    /// Creates the key in Key Vault (or finds the one an earlier, interrupted attempt for the
+    /// same name created there) and records the binding for every process.
+    pub fn generate(&self, g: &Generation) -> Result<Key, KspError> {
+        let spec = g
+            .spec()
+            .map_err(|why| self.refuse_generation(&g.name, &why))?;
+        let kv_name = key_vault_name(&g.policy.prefix, &g.name);
+        let vault = g.policy.vault.trim_end_matches('/');
+        let host = host_name();
+        let fail = |what: String| {
+            let mut ev = Event::new(
+                diag::id::KEY_CREATE_FAILED,
+                "KeyCreateFailed",
+                Level::Error,
+                format!("A new key could not be created in Key Vault {vault}: {what}"),
+            )
+            .prop("process", diag::sanitize(&self.process))
+            .prop("keyVaultKey", kv_name.clone());
+            if diag::audit_enabled() {
+                ev = ev.prop("key", diag::sanitize(&g.name));
+            }
+            diag::emit(ev);
+        };
+        let existing = self
+            .backend
+            .find_key(vault, &kv_name)
+            .inspect_err(|e| fail(format!("looking up {kv_name} failed: {e}")))?;
+        let (made, reused) = match existing {
+            // An earlier attempt for this name on this computer created it: use it.
+            Some(k)
+                if k.tags.get("cng-name") == Some(&g.name) && k.tags.get("host") == Some(&host) =>
+            {
+                (k, true)
+            }
+            Some(_) => {
+                fail(format!(
+                    "a key named {kv_name} exists already for another key name or computer; \
+                     nothing was changed"
+                ));
+                return Err(KspError::Exists);
+            }
+            None => {
+                let mut tags: Vec<(String, String)> = g
+                    .policy
+                    .tags
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                tags.extend([
+                    ("cng-name".into(), g.name.clone()),
+                    ("host".into(), host.clone()),
+                    ("process".into(), self.process.clone()),
+                    (
+                        "created-by".into(),
+                        format!("{PROVIDER_NAME} {}", env!("CARGO_PKG_VERSION")),
+                    ),
+                ]);
+                let k = self
+                    .backend
+                    .create_key(vault, &kv_name, &spec, &tags)
+                    .inspect_err(|e| fail(format!("creating {kv_name} failed: {e}")))?;
+                (k, false)
+            }
+        };
+        let public = der::parse_spki(&made.spki)?;
+        let key = Key {
+            backend: Arc::clone(&self.backend),
+            name: g.name.clone(),
+            uri: made.kid.clone(),
+            public,
+        };
+        if let Err(why) = g.matches(&key) {
+            fail(format!("{kv_name} is {why}, not what was requested"));
+            return Err(KspError::Internal(format!(
+                "{kv_name} does not match the request"
+            )));
+        }
+        if let Err(e) = self.generated.record(&g.name, &made.kid) {
+            fail(format!(
+                "{kv_name} was created but could not be recorded ({e}); retrying with the same \
+                 key name uses it"
+            ));
+            return Err(KspError::Internal(e));
+        }
+        let mut ev = Event::new(
+            diag::id::KEY_CREATED,
+            "KeyCreated",
+            Level::Info,
+            format!(
+                "{} a {} {}-bit key in Key Vault: {} (sign and verify only, not exportable).",
+                if reused {
+                    "Used the key an earlier attempt created,"
+                } else {
+                    "Created"
+                },
+                spec.kty,
+                key.bits(),
+                made.kid
+            ),
+        )
+        .prop("process", diag::sanitize(&self.process))
+        .prop("keyVaultKey", made.kid.clone());
+        if diag::audit_enabled() {
+            ev = ev.prop("key", diag::sanitize(&g.name));
+        }
+        diag::emit(ev);
+        Ok(key)
+    }
+
+    /// Whether `name` is a key this provider created in Key Vault.
+    pub fn is_generated(&self, name: &str) -> bool {
+        self.config.key_uri(name).is_none()
+            && self.config.new_key_uri(name).is_none()
+            && self.generated_uri(name).is_some()
+    }
+
+    /// `NCryptDeleteKey` of a created key: forgets the name (no process finds it any more);
+    /// the Key Vault key stays, since this provider never deletes in Key Vault.
+    pub fn forget_generated(&self, name: &str) -> Result<(), KspError> {
+        let uri = self
+            .generated_uri(name)
+            .ok_or_else(|| KspError::BadKeyset(name.to_string()))?;
+        self.generated.remove(name).map_err(KspError::Internal)?;
+        let mut ev = Event::new(
+            diag::id::KEY_CREATED,
+            "KeyForgotten",
+            Level::Info,
+            format!(
+                "A created key was deleted through CNG: its name no longer opens it. The Key \
+                 Vault key {uri} was kept (this provider never deletes in Key Vault); disable or \
+                 delete it there when it is no longer needed."
+            ),
+        )
+        .prop("process", diag::sanitize(&self.process))
+        .prop("keyVaultKey", uri);
+        if diag::audit_enabled() {
+            ev = ev.prop("key", diag::sanitize(name));
+        }
+        diag::emit(ev);
+        Ok(())
     }
 
     /// The configured key a creation request binds to: same caller check as `open_key`,
@@ -200,24 +448,31 @@ impl Provider {
             .map_err(KspError::Internal)
     }
 
-    /// Key names that exist (`keys`, and `new_keys` that were created), sorted for stable
-    /// enumeration.
+    /// Key names that exist (`keys`, `new_keys` that were created, and keys this provider
+    /// created), sorted for stable enumeration.
     pub fn key_names(&self) -> Vec<String> {
+        let generated = if self.config.create.is_empty() {
+            Vec::new()
+        } else {
+            self.generated.names()
+        };
         let mut v: Vec<String> = self
             .config
             .keys
             .keys()
             .chain(self.config.new_keys.keys())
-            .filter(|n| self.resolve(n).is_some())
             .cloned()
+            .chain(generated)
+            .filter(|n| self.resolve(n).is_some())
             .collect();
         v.sort();
+        v.dedup();
         v
     }
 
     /// A configured key's algorithm id if its public key is already cached; no network.
     pub fn cached_algorithm(&self, name: &str) -> Option<&'static str> {
-        let spki = self.backend.cached_public_key_spki(self.resolve(name)?)?;
+        let spki = self.backend.cached_public_key_spki(&self.resolve(name)?)?;
         Some(algorithm_of(&der::parse_spki(&spki).ok()?))
     }
 
@@ -238,6 +493,123 @@ impl Provider {
             Ok(())
         } else {
             Err(KspError::NotSupported("algorithm"))
+        }
+    }
+}
+
+fn kty_list(policy: &CreatePolicy) -> String {
+    policy
+        .kty
+        .iter()
+        .map(|k| k.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The Key Vault key name for a created key: `prefix` + the CNG name with every run of
+/// characters Key Vault does not allow (`[0-9a-zA-Z-]` only) replaced by `-`. If that changed
+/// the name, or it had to be shortened to 127 characters, the first 8 hex digits of the
+/// SHA-256 of the exact CNG name are appended, so different CNG names never share a key name.
+/// `{EE60E711-...}` becomes `<prefix>EE60E711-...-<hash>`.
+pub fn key_vault_name(prefix: &str, cng_name: &str) -> String {
+    use sha2::{Digest, Sha256};
+    const MAX: usize = 127;
+    let mut core = String::with_capacity(cng_name.len());
+    for c in cng_name.chars() {
+        if c.is_ascii_alphanumeric() {
+            core.push(c);
+        } else if !core.ends_with('-') {
+            core.push('-');
+        }
+    }
+    let core = core.trim_matches('-');
+    if core == cng_name && prefix.len() + core.len() <= MAX {
+        return format!("{prefix}{core}");
+    }
+    let hash: String = Sha256::digest(cng_name.as_bytes())[..4]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let room = MAX - prefix.len() - hash.len() - 1;
+    let core = core[..core.len().min(room)].trim_end_matches('-');
+    if core.is_empty() {
+        format!("{prefix}{hash}")
+    } else {
+        format!("{prefix}{core}-{hash}")
+    }
+}
+
+/// A new key a listed process (`create`) is creating: the caller's settings until
+/// `NCryptFinalizeKey` creates it in Key Vault.
+pub struct Generation {
+    pub name: String,
+    policy: CreatePolicy,
+    template: Template,
+}
+
+impl Generation {
+    pub fn algorithm(&self) -> &'static str {
+        self.template.algorithm
+    }
+
+    /// Properties before finalizing: the caller's settings.
+    pub fn property(&self, name: &str) -> Result<Vec<u8>, KspError> {
+        match name {
+            PROP_NAME | PROP_UNIQUE_NAME => Ok(to_wide_bytes(&self.name)),
+            _ => self.template.property(name),
+        }
+    }
+
+    /// Settings between create and finalize (length checked against Key Vault's sizes;
+    /// never exportable).
+    pub fn set_property(&mut self, name: &str, value: &[u8]) -> Result<(), KspError> {
+        self.template.set_property(name, value)
+    }
+
+    /// What to ask Key Vault for: the first allowed key type of the requested family.
+    pub fn spec(&self) -> Result<NewKeySpec, String> {
+        let rsa = self.template.algorithm == "RSA";
+        let kty = self
+            .policy
+            .kty
+            .iter()
+            .copied()
+            .find(|k| k.is_rsa() == rsa)
+            .ok_or_else(|| {
+                format!(
+                    "{} keys are not allowed: kty lists {}",
+                    self.template.algorithm,
+                    kty_list(&self.policy)
+                )
+            })?;
+        let bits = self.template.length.unwrap_or(self.template.lengths().3);
+        let kty = kty.as_str();
+        Ok(if rsa {
+            NewKeySpec {
+                kty,
+                key_size: Some(bits),
+                crv: None,
+            }
+        } else {
+            NewKeySpec {
+                kty,
+                key_size: None,
+                crv: Some(match self.template.algorithm {
+                    "ECDSA_P256" => "P-256",
+                    "ECDSA_P384" => "P-384",
+                    _ => "P-521",
+                }),
+            }
+        })
+    }
+
+    /// Whether a Key Vault key is what was requested; `Err` describes it if not.
+    fn matches(&self, key: &Key) -> Result<(), String> {
+        let bits = self.template.length.unwrap_or(self.template.lengths().3);
+        if key.algorithm() == self.template.algorithm && key.bits() == bits {
+            Ok(())
+        } else {
+            Err(format!("{} {} bits", key.algorithm(), key.bits()))
         }
     }
 }
@@ -1041,6 +1413,298 @@ mod tests {
         let r =
             access::testing::as_caller(&["S-1-5-21-7-7-7-1001"], || p.key_for_creation("RsaCA"));
         assert!(matches!(r, Err(KspError::AccessDenied)));
+    }
+
+    const VAULT: &str = "https://kv-dnssec.vault.azure.net";
+
+    fn creating(extra: &str) -> (Arc<FakeBackend>, Arc<crate::created::Memory>, Provider) {
+        let backend = Arc::new(
+            FakeBackend::default().with_key("https://kv-ca.vault.azure.net/keys/ca/1", RSA),
+        );
+        let config = Config::load(&format!(
+            r#"{{"keys":{{"CA":"https://kv-ca.vault.azure.net/keys/ca/1"}},
+                "create":{{"dns.exe":{{"vault":"{VAULT}","kty":["RSA-HSM","EC"],"prefix":"dnssec-"{extra}}}}}}}"#
+        ))
+        .unwrap();
+        let generated = Arc::new(crate::created::Memory::default());
+        let p = Provider::with_created(
+            backend.clone(),
+            config,
+            Arc::new(crate::created::Memory::default()),
+        )
+        .with_generated(generated.clone())
+        .as_process("dns.exe");
+        (backend, generated, p)
+    }
+
+    const GUID: &str = "{EE60E711-1C3B-4F6B-9D0A-1234567890AB}";
+
+    #[test]
+    fn key_vault_names_are_valid_deterministic_and_distinct() {
+        let n = key_vault_name("dnssec-", GUID);
+        assert!(
+            n.starts_with("dnssec-EE60E711-1C3B-4F6B-9D0A-1234567890AB-"),
+            "{n}"
+        );
+        assert_eq!(n, key_vault_name("dnssec-", GUID), "deterministic");
+        assert!(crate::keyvault::is_key_name(&n), "{n}");
+        // Already valid: kept as is.
+        assert_eq!(key_vault_name("", "dns-ksk-1"), "dns-ksk-1");
+        // Names that sanitise alike still differ.
+        assert_ne!(key_vault_name("", "a b"), key_vault_name("", "a_b"));
+        assert_ne!(key_vault_name("", "a b"), "a-b");
+        for name in [
+            "{}",
+            "___",
+            &"x".repeat(255),
+            &"é".repeat(200),
+            "CA(1)",
+            "-a-",
+        ] {
+            let k = key_vault_name("dnssec-", name);
+            assert!(crate::keyvault::is_key_name(&k), "{name:?} -> {k:?}");
+            assert!(k.len() <= 127);
+        }
+        let long = key_vault_name(&"p".repeat(40), &"x".repeat(255));
+        assert_eq!(long.len(), 127);
+    }
+
+    #[test]
+    fn a_listed_process_creates_a_tagged_key_in_its_vault_and_records_it() {
+        use crate::diag::testing::Collect;
+        let (backend, generated, p) = creating(r#","tags":{"purpose":"dnssec"}"#);
+        assert_eq!(p.creation(GUID), Creation::Generate);
+        assert_eq!(p.creation("CA"), Creation::Existing);
+        let sink = Arc::new(Collect::default());
+        let key = diag::with_local_sinks(vec![sink.clone()], || {
+            let mut g = p.start_generation(GUID, "RSA", false).unwrap();
+            g.set_property(PROP_LENGTH, &2048u32.to_le_bytes()).unwrap();
+            assert_eq!(g.property(PROP_NAME).unwrap(), to_wide_bytes(GUID));
+            p.generate(&g).unwrap()
+        });
+        let kv = key_vault_name("dnssec-", GUID);
+        assert_eq!(key.uri, format!("{VAULT}/keys/{kv}/v1"));
+        assert_eq!((key.algorithm(), key.bits()), ("RSA", 2048));
+        let creates = backend.creates.lock().unwrap();
+        let (vault, name, spec, tags) = &creates[0];
+        assert_eq!((vault.as_str(), name.as_str()), (VAULT, kv.as_str()));
+        assert_eq!(
+            spec,
+            &NewKeySpec {
+                kty: "RSA-HSM",
+                key_size: Some(2048),
+                crv: None
+            }
+        );
+        let tag = |k: &str| tags.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(tag("cng-name"), Some(GUID));
+        assert_eq!(tag("process"), Some("dns.exe"));
+        assert_eq!(tag("purpose"), Some("dnssec"));
+        assert!(tag("host").is_some() && tag("created-by").is_some());
+        drop(creates);
+        // Recorded for every process: another process opens it by name.
+        assert_eq!(generated.uri(GUID), Some(key.uri.clone()));
+        let other = Provider::with_created(
+            backend.clone(),
+            p.config.clone(),
+            Arc::new(crate::created::Memory::default()),
+        )
+        .with_generated(generated.clone())
+        .as_process("lsass.exe");
+        assert_eq!(other.open_key(GUID).unwrap().uri, key.uri);
+        assert_eq!(other.key_names(), ["CA", GUID]);
+        let ev = sink.events();
+        assert!(
+            ev.iter()
+                .any(|e| e.id == diag::id::KEY_CREATED && e.level == Level::Info),
+            "{ev:?}"
+        );
+        assert!(
+            !ev.iter()
+                .any(|e| e.text().contains("EE60E711-1C3B-4F6B-9D0A-1234567890AB}")),
+            "no CNG name without audit"
+        );
+        // Creating the same name again is refused: nothing is replaced.
+        assert!(matches!(
+            p.start_generation(GUID, "RSA", false),
+            Err(KspError::Exists)
+        ));
+        assert!(matches!(
+            p.start_generation(GUID, "RSA", true),
+            Err(KspError::NotSupported(_))
+        ));
+        // A vault no longer listed under create hides the key again.
+        let gone = Provider::with_created(
+            backend,
+            Config::default(),
+            Arc::new(crate::created::Memory::default()),
+        )
+        .with_generated(generated);
+        assert!(gone.open_key(GUID).is_err());
+        assert!(gone.key_names().is_empty());
+    }
+
+    #[test]
+    fn only_listed_processes_create_and_only_allowed_key_types() {
+        use crate::diag::testing::Collect;
+        let (backend, _, p) = creating("");
+        let certreq = Provider::with_created(
+            backend.clone(),
+            p.config.clone(),
+            Arc::new(crate::created::Memory::default()),
+        )
+        .as_process("certreq.exe");
+        assert_eq!(certreq.creation(GUID), Creation::NotConfigured);
+        assert!(certreq.start_generation(GUID, "RSA", false).is_err());
+        // EC: P-256 from the curve in the algorithm id, with the EC type allowed.
+        let g = p.start_generation("{P256}", "ECDSA_P256", false).unwrap();
+        assert_eq!(
+            g.spec().unwrap(),
+            NewKeySpec {
+                kty: "EC",
+                key_size: None,
+                crv: Some("P-256")
+            }
+        );
+        // Not an allowed family, or not a signing algorithm: event 210.
+        let (_, _, rsa_only) = {
+            let backend = Arc::new(FakeBackend::default());
+            let config = Config::load(&format!(
+                r#"{{"keys":{{}},"create":{{"dns.exe":{{"vault":"{VAULT}","kty":["RSA"]}}}}}}"#
+            ))
+            .unwrap();
+            let generated = Arc::new(crate::created::Memory::default());
+            (
+                backend.clone(),
+                generated.clone(),
+                Provider::with_created(
+                    backend,
+                    config,
+                    Arc::new(crate::created::Memory::default()),
+                )
+                .with_generated(generated)
+                .as_process("dns.exe"),
+            )
+        };
+        let sink = Arc::new(Collect::default());
+        diag::with_local_sinks(vec![sink.clone()], || {
+            assert!(rsa_only
+                .start_generation("{E}", "ECDSA_P384", false)
+                .is_err());
+            assert!(rsa_only.start_generation("{E}", "DH", false).is_err());
+        });
+        let ev = sink.events();
+        assert_eq!(ev.len(), 2, "{ev:?}");
+        assert!(ev
+            .iter()
+            .all(|e| e.id == diag::id::KEY_CREATE_REFUSED && e.level == Level::Warning));
+        assert!(ev[0].text().contains("kty"), "{}", ev[0].text());
+        // Lengths Key Vault does not create are refused before anything is sent.
+        let mut g = p.start_generation("{R}", "RSA", false).unwrap();
+        assert!(g.set_property(PROP_LENGTH, &1024u32.to_le_bytes()).is_err());
+        assert!(g
+            .set_property(PROP_EXPORT_POLICY, &1u32.to_le_bytes())
+            .is_err());
+        assert!(backend.creates.lock().unwrap().is_empty());
+        // The caller check applies as for opening keys.
+        let r = access::testing::as_caller(&["S-1-5-21-7-7-7-1001"], || {
+            p.start_generation("{X}", "RSA", false)
+        });
+        assert!(matches!(r, Err(KspError::AccessDenied)));
+    }
+
+    #[test]
+    fn creation_is_idempotent_and_never_takes_over_another_key() {
+        use crate::diag::testing::Collect;
+        let (backend, generated, p) = creating("");
+        let g = p.start_generation(GUID, "RSA", false).unwrap();
+        let first = p.generate(&g).unwrap();
+        // The record was lost (say the first attempt failed to write it): a retry for the
+        // same name on the same computer finds the key it created instead of making another.
+        generated.remove(GUID).unwrap();
+        let g = p.start_generation(GUID, "RSA", false).unwrap();
+        let again = p.generate(&g).unwrap();
+        assert_eq!(again.uri, first.uri);
+        assert_eq!(backend.creates.lock().unwrap().len(), 1);
+        // A Key Vault key of that name created for another CNG name is never used.
+        let kv = key_vault_name("dnssec-", "{OTHER}");
+        backend.named.lock().unwrap().insert(
+            format!("{VAULT}/keys/{kv}"),
+            crate::backend::NamedKey {
+                kid: format!("{VAULT}/keys/{kv}/v7"),
+                spki: RSA.to_vec(),
+                tags: [("cng-name".to_string(), "{SOMETHING-ELSE}".to_string())].into(),
+            },
+        );
+        let sink = Arc::new(Collect::default());
+        let r = diag::with_local_sinks(vec![sink.clone()], || {
+            p.generate(&p.start_generation("{OTHER}", "RSA", false).unwrap())
+        });
+        assert!(matches!(r, Err(KspError::Exists)));
+        assert_eq!(sink.events()[0].id, diag::id::KEY_CREATE_FAILED);
+        assert_eq!(generated.uri("{OTHER}"), None);
+    }
+
+    #[test]
+    fn a_failed_creation_reports_and_records_nothing() {
+        use crate::diag::testing::Collect;
+        let backend = Arc::new(FakeBackend::default().failing_creates());
+        let config = Config::load(&format!(
+            r#"{{"keys":{{}},"create":{{"dns.exe":{{"vault":"{VAULT}","kty":["RSA"]}}}}}}"#
+        ))
+        .unwrap();
+        let generated = Arc::new(crate::created::Memory::default());
+        let p =
+            Provider::with_created(backend, config, Arc::new(crate::created::Memory::default()))
+                .with_generated(generated.clone())
+                .as_process("dns.exe");
+        let sink = Arc::new(Collect::default());
+        let r = diag::with_local_sinks(vec![sink.clone()], || {
+            p.generate(&p.start_generation(GUID, "RSA", false).unwrap())
+        });
+        assert!(r.is_err());
+        assert!(sink
+            .events()
+            .iter()
+            .any(|e| e.id == diag::id::KEY_CREATE_FAILED && e.level == Level::Error));
+        assert!(generated.names().is_empty());
+    }
+
+    #[test]
+    fn deleting_a_created_key_forgets_the_name_and_keeps_the_key_vault_key() {
+        use crate::diag::testing::Collect;
+        let (backend, generated, p) = creating("");
+        let key = p
+            .generate(&p.start_generation(GUID, "RSA", false).unwrap())
+            .unwrap();
+        assert!(p.is_generated(GUID));
+        assert!(!p.is_generated("CA"));
+        let sink = Arc::new(Collect::default());
+        diag::with_local_sinks(vec![sink.clone()], || p.forget_generated(GUID)).unwrap();
+        assert_eq!(generated.uri(GUID), None);
+        assert!(p.open_key(GUID).is_err());
+        assert!(
+            backend
+                .named
+                .lock()
+                .unwrap()
+                .values()
+                .any(|k| k.kid == key.uri),
+            "kept in Key Vault"
+        );
+        let ev = sink.events();
+        assert!(
+            ev[0].id == diag::id::KEY_CREATED && ev[0].text().contains(&key.uri),
+            "{ev:?}"
+        );
+        assert!(matches!(
+            p.forget_generated(GUID),
+            Err(KspError::BadKeyset(_))
+        ));
+        assert!(matches!(
+            p.forget_generated("CA"),
+            Err(KspError::BadKeyset(_))
+        ));
     }
 
     #[test]
