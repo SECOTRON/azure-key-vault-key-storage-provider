@@ -1800,6 +1800,7 @@ mod tests {
             );
             assert_eq!(algs[1].dwAlgOperations, NCRYPT_SIGNATURE_OPERATION);
             assert_eq!((e.t.FreeBuffer.unwrap())(list as *mut c_void), 0);
+            list = std::ptr::null_mut();
             // Asymmetric encryption: RSA only.
             assert_eq!(
                 (e.t.EnumAlgorithms.unwrap())(
@@ -1811,9 +1812,11 @@ mod tests {
                 ),
                 0
             );
-            assert_eq!(n, 1);
-            assert_eq!(from_pcwstr((*list).pszName).unwrap(), "RSA");
+            assert!(n == 1 && !list.is_null());
+            let rsa_only = std::slice::from_raw_parts(list, n as usize);
+            assert_eq!(from_pcwstr(rsa_only[0].pszName).unwrap(), "RSA");
             assert_eq!((e.t.FreeBuffer.unwrap())(list as *mut c_void), 0);
+            list = std::ptr::null_mut();
             // Symmetric ciphers and key agreement: nothing to offer.
             for op in [1, 8] {
                 assert_eq!(
