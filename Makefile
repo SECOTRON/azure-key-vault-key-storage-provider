@@ -1,4 +1,4 @@
-.PHONY: docs-site docs-test migration-test test lint check deny build-windows infra-fmt vm-plan vm-up vm-test vm-down shared-init shared-plan shared-apply
+.PHONY: diagrams diagrams-check docs-site docs-test migration-test test lint check deny build-windows infra-fmt vm-plan vm-up vm-test vm-down shared-init shared-plan shared-apply
 
 # OpenTofu's azurerm provider needs the subscription; take it from `az login`.
 export ARM_SUBSCRIPTION_ID ?= $(shell az account show --query id -o tsv 2>/dev/null)
@@ -35,6 +35,15 @@ vm-up:
 
 vm-test:
 	./scripts/azure/test.sh
+
+# docs/diagrams/*.drawio: sync the light page from the dark page, export <name>.dark.svg and
+# <name>.light.svg with Inter embedded (needs the draw.io desktop CLI). diagrams-check needs only Python.
+DRAWIO ?= drawio
+diagrams:
+	DRAWIO="$(DRAWIO)" python3 scripts/diagrams.py export
+
+diagrams-check:
+	python3 scripts/diagrams.py check
 
 # Build docs/ as the /ksp section of docs.secotron.eu (checks links, frontmatter, sidebar). Needs Node 24.
 docs-site:

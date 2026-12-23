@@ -353,6 +353,9 @@ jobs:
           node-version: 24
           cache: npm
           cache-dependency-path: ci/docs-site/package-lock.json
+      - name: Diagrams exported (dark + light SVG match their .drawio)
+        id: diagrams
+        run: python3 scripts/diagrams.py check 2>&1 | tee diagrams.log
       - name: Build the KSP section standalone (frontmatter, sidebar, links)
         id: build
         working-directory: ci/docs-site
@@ -365,12 +368,15 @@ jobs:
         if: always()
         env:
           BUILD: ${{ steps.build.outcome }}
+          DIAGRAMS: ${{ steps.diagrams.outcome }}
         run: |
           . scripts/ci/summary.sh
           {
             printf '## Docs site\n\n| Check | Result |\n| --- | --- |\n'
+            check_row "Diagrams: $(find docs/diagrams -name '*.drawio' | wc -l | tr -d ' ') draw.io sources, dark + light SVG exports up to date" "$DIAGRAMS"
             check_row "Starlight build of docs/ under /ksp ($(find docs -name '*.md' ! -name '[A-Z]*' | wc -l | tr -d ' ') pages; links, frontmatter, sidebar.json)" "$BUILD"
           } | summary
+          failed_details "$DIAGRAMS" 'diagram check' diagrams.log 40
           failed_details "$BUILD" 'build log' ci/docs-site/build.log 120
 
   workflows:
