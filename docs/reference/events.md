@@ -10,6 +10,11 @@ delete, 211) always include the Key Vault key id (`keyVaultKey`), whose name is 
 CNG name. Names supplied by callers are stripped of
 control characters and cut at 128 characters.
 
+![From event to alert: the KSP writes the Event Log (warnings and errors at most once per id per 60 seconds, 410 and 420 only with audit); the Datadog agent feeds monitors, the Azure Monitor agent and a DCR feed Log Analytics with KQL alerts and a workbook, Application Insights optionally gets every event; Key Vault AuditEvent goes to Log Analytics through diagnostic settings, off by default; OutputDebugString for DebugView](../diagrams/events-pipeline.light.svg#gh-light-mode-only)
+![From event to alert: the KSP writes the Event Log (warnings and errors at most once per id per 60 seconds, 410 and 420 only with audit); the Datadog agent feeds monitors, the Azure Monitor agent and a DCR feed Log Analytics with KQL alerts and a workbook, Application Insights optionally gets every event; Key Vault AuditEvent goes to Log Analytics through diagnostic settings, off by default; OutputDebugString for DebugView](../diagrams/events-pipeline.dark.svg#gh-dark-mode-only)
+
+*From the Event Log and Key Vault's own audit log to alerts.*
+
 | Id | Level | Meaning | Alert? |
 | --- | --- | --- | --- |
 | 100 | Info | Provider loaded (number of configured keys, process name) | |

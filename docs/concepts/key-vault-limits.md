@@ -3,7 +3,8 @@ title: "Key Vault limits, retries and queueing"
 description: "Key Vault service limits, what happens on throttling or failure, and whether your workload fits."
 ---
 
-![Retries and throttling](../diagrams/retry-throttling.png)
+![Retries and throttling: a sign call that gets 200 returns the signature; 401 refreshes the token once and retries; 429, 5xx or network errors retry with backoff up to 4 attempts, then the signature fails with event 201 or 200; Key Vault limits per vault per 10 seconds: 2,000 / 4,000 for RSA 2048 and EC, 500 / 1,000 for RSA 3072, 250 / 500 for RSA 4096 (HSM / software)](../diagrams/retry-throttling.light.svg#gh-light-mode-only)
+![Retries and throttling: a sign call that gets 200 returns the signature; 401 refreshes the token once and retries; 429, 5xx or network errors retry with backoff up to 4 attempts, then the signature fails with event 201 or 200; Key Vault limits per vault per 10 seconds: 2,000 / 4,000 for RSA 2048 and EC, 500 / 1,000 for RSA 3072, 250 / 500 for RSA 4096 (HSM / software)](../diagrams/retry-throttling.dark.svg#gh-dark-mode-only)
 
 *What happens to one signature on 200, 401, 429, 5xx or a network error.*
 

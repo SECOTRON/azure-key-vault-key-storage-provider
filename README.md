@@ -23,7 +23,8 @@ other signers use the same provider.
 
 📚 **Full documentation: [docs.secotron.eu/ksp](https://docs.secotron.eu/ksp/)** (sources in [`docs/`](docs)).
 
-![Architecture](docs/diagrams/architecture.png)
+![Architecture: AD CS and other CNG callers call Windows CNG (NCryptSignHash, NCryptDecrypt), which routes to the SECOTRON KSP; the KSP reads config.json once, records created keys in HKLM and writes the Event Log; it gets a token from the managed identity (IMDS), sends sign or decrypt to Azure Key Vault kv-pki (CA Key Signer, sign-only, on the key) and gets the signature or plaintext back; optionally it creates keys in a dedicated kv-dnssec vault (KSP Key Creator) and sends events to Application Insights. The private key never leaves Key Vault](docs/diagrams/architecture.light.svg#gh-light-mode-only)
+![Architecture: AD CS and other CNG callers call Windows CNG (NCryptSignHash, NCryptDecrypt), which routes to the SECOTRON KSP; the KSP reads config.json once, records created keys in HKLM and writes the Event Log; it gets a token from the managed identity (IMDS), sends sign or decrypt to Azure Key Vault kv-pki (CA Key Signer, sign-only, on the key) and gets the signature or plaintext back; optionally it creates keys in a dedicated kv-dnssec vault (KSP Key Creator) and sends events to Application Insights. The private key never leaves Key Vault](docs/diagrams/architecture.dark.svg#gh-dark-mode-only)
 
 ## ✨ Why
 

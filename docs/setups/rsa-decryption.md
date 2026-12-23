@@ -7,6 +7,11 @@ description: "Decrypt with an RSA key that stays in Key Vault: key operations, r
 (OAEP-SHA256, OAEP-SHA1 and PKCS#1 v1.5 round trips). Real applications (S/MIME, CMS, AD FS
 token decryption): [testers wanted](../testers-wanted.md).
 
+![RSA decryption: an application calls NCryptDecrypt with a padding; the KSP checks that the key is RSA and its key_ops include decrypt, then POSTs to Key Vault decrypt with RSA-OAEP-256, RSA-OAEP or RSA1_5 and returns the plaintext, logging event 420 with audit; encryption and verification run locally with the public key; no ECDH key agreement and no key import or export](../diagrams/rsa-decryption.light.svg#gh-light-mode-only)
+![RSA decryption: an application calls NCryptDecrypt with a padding; the KSP checks that the key is RSA and its key_ops include decrypt, then POSTs to Key Vault decrypt with RSA-OAEP-256, RSA-OAEP or RSA1_5 and returns the plaintext, logging event 420 with audit; encryption and verification run locally with the public key; no ECDH key agreement and no key import or export](../diagrams/rsa-decryption.dark.svg#gh-dark-mode-only)
+
+*Decryption runs in Key Vault; encryption and verification run locally.*
+
 `NCryptDecrypt` on a key of this provider becomes a Key Vault `decrypt` call: the ciphertext goes
 to Key Vault, the plaintext comes back, the private key stays there. `NCryptEncrypt` needs only
 the public key, so it runs locally (BCrypt), with the same paddings, so Key Vault can always

@@ -12,7 +12,8 @@ description: "Standard vs Premium vs Managed HSM, and mapping to ISO 27001, NIS2
 
 ## 🏷️ Which vault tier for which CA?
 
-![Vault tiers: Standard vs Premium vs Managed HSM](../diagrams/vault-tiers.png)
+![Key Vault tiers: Standard (software, FIPS 140 Level 1, cents per year), Premium (multi-tenant HSM, Level 3, about $12 to $60 per key per year, recommended for production CAs) and Managed HSM (single-tenant HSM pool, Level 3, your security domain, about $28k per pool); publicly trusted or exclusive HSM control leads to Managed HSM, other production CAs to Premium, the rest to Standard](../diagrams/vault-tiers.light.svg#gh-light-mode-only)
+![Key Vault tiers: Standard (software, FIPS 140 Level 1, cents per year), Premium (multi-tenant HSM, Level 3, about $12 to $60 per key per year, recommended for production CAs) and Managed HSM (single-tenant HSM pool, Level 3, your security domain, about $28k per pool); publicly trusted or exclusive HSM control leads to Managed HSM, other production CAs to Premium, the rest to Standard](../diagrams/vault-tiers.dark.svg#gh-dark-mode-only)
 
 *Standard, Premium or Managed HSM at a glance, with a two-question decision flow.*
 
@@ -39,7 +40,8 @@ requirements expect for publicly trusted roots) stays on an offline HSM.
 
 ## 🗺️ Framework mapping
 
-![Compliance map: frameworks by capability](../diagrams/compliance-map.png)
+![Compliance map: ISO 27001, NIS2, CIS, CSA CCM, CA/B Forum, ETSI EN 319 411, PCI DSS v4.0.1 and NIST controls by capability (key protection, access control, authentication, logging, backup, supply chain), each marked met, helps, or check the tier](../diagrams/compliance-map.light.svg#gh-light-mode-only)
+![Compliance map: ISO 27001, NIS2, CIS, CSA CCM, CA/B Forum, ETSI EN 319 411, PCI DSS v4.0.1 and NIST controls by capability (key protection, access control, authentication, logging, backup, supply chain), each marked met, helps, or check the tier](../diagrams/compliance-map.dark.svg#gh-dark-mode-only)
 
 *Frameworks × capabilities at a glance, with the shared-responsibility split. Not legal or audit advice.*
 

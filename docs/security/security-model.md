@@ -18,6 +18,11 @@ description: "What the provider protects, and what it does not."
   `NCRYPT_OVERWRITE_KEY_FLAG` changes nothing, as nothing is ever generated or replaced; a
   `new_keys` adoption is recorded in HKLM (writable by SYSTEM and administrators only).
   `DeleteKey` never deletes a configured key.
+
+  ![RSA decryption: an application calls NCryptDecrypt with a padding; the KSP checks that the key is RSA and its key_ops include decrypt, then POSTs to Key Vault decrypt with RSA-OAEP-256, RSA-OAEP or RSA1_5 and returns the plaintext, logging event 420 with audit; encryption and verification run locally with the public key; no ECDH key agreement and no key import or export](../diagrams/rsa-decryption.light.svg#gh-light-mode-only)
+  ![RSA decryption: an application calls NCryptDecrypt with a padding; the KSP checks that the key is RSA and its key_ops include decrypt, then POSTs to Key Vault decrypt with RSA-OAEP-256, RSA-OAEP or RSA1_5 and returns the plaintext, logging event 420 with audit; encryption and verification run locally with the public key; no ECDH key agreement and no key import or export](../diagrams/rsa-decryption.dark.svg#gh-dark-mode-only)
+
+  *RSA decryption through Key Vault.*
 - **Key creation is opt-in.** Any other name is refused (event 206), unless the process is listed
   under [`create`](../reference/configuration.md#key-creation): then finalising creates a
   non-exportable key in that entry's dedicated vault (signing, plus RSA decryption only when the caller asks for it) and records it in HKLM. Nothing

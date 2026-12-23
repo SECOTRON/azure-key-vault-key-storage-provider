@@ -3,7 +3,8 @@ title: "Network: private endpoints, firewalls, proxies"
 description: "Private endpoints, vault firewalls, HTTPS proxies and TLS inspection."
 ---
 
-![Private endpoint network](../diagrams/private-endpoint.png)
+![Private endpoint: the CA VM in the PKI subnet signs through a private endpoint to Key Vault, whose public endpoint is closed; the private DNS zone privatelink.vaultcore.azure.net resolves the vault; an on-premises CA comes in over VPN or ExpressRoute with its DNS forwarded to a DNS Private Resolver; an optional HTTPS proxy reaches Entra ID](../diagrams/private-endpoint.light.svg#gh-light-mode-only)
+![Private endpoint: the CA VM in the PKI subnet signs through a private endpoint to Key Vault, whose public endpoint is closed; the private DNS zone privatelink.vaultcore.azure.net resolves the vault; an on-premises CA comes in over VPN or ExpressRoute with its DNS forwarded to a DNS Private Resolver; an optional HTTPS proxy reaches Entra ID](../diagrams/private-endpoint.dark.svg#gh-dark-mode-only)
 
 *Private endpoint, private DNS zone, optional on-premises CA and HTTPS proxy.*
 

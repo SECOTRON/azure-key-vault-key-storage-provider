@@ -8,7 +8,8 @@ Every block on this page runs on every VM test build, exactly as written (only t
 key version replaced). Other setups, such as AD FS or an Online Responder, start the same way: see
 [Setups](../setups/index.md).
 
-![Quick start](../diagrams/setup-quickstart.png)
+![Quick start: 1 create the key in Key Vault, 2 grant the CA server's identity CA Key Signer on the key, 3 install the KSP and map the key name to the key URI, 4 verify with secotron-akv-ksp status, 5 build the CA on the SECOTRON provider](../diagrams/setup-quickstart.light.svg#gh-light-mode-only)
+![Quick start: 1 create the key in Key Vault, 2 grant the CA server's identity CA Key Signer on the key, 3 install the KSP and map the key name to the key URI, 4 verify with secotron-akv-ksp status, 5 build the CA on the SECOTRON provider](../diagrams/setup-quickstart.dark.svg#gh-dark-mode-only)
 
 **1. Create the key** (HSM-backed, in a Premium vault):
 

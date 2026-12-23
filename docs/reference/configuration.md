@@ -82,6 +82,11 @@ Some software generates its keys itself under names it picks, such as the Window
 under `create`, a new key under a name that is not in `keys` / `new_keys` is **created in Key
 Vault** when the caller finalizes it (`NCryptFinalizeKey`).
 
+![Key creation decision flow: a caller that is not allowed gets NTE_PERM and event 207; a name in keys opens the configured key; a name in new_keys is adopted on create (event 208); a name recorded in GeneratedKeys opens the created key; a process listed under create or "*" gets a new key in the dedicated vault on NCryptFinalizeKey (event 209); anything else is refused (event 206). The Key Vault name is the prefix, the sanitised CNG name and, if sanitising changed it, 8 hex digits of its SHA-256](../diagrams/key-creation.light.svg#gh-light-mode-only)
+![Key creation decision flow: a caller that is not allowed gets NTE_PERM and event 207; a name in keys opens the configured key; a name in new_keys is adopted on create (event 208); a name recorded in GeneratedKeys opens the created key; a process listed under create or "*" gets a new key in the dedicated vault on NCryptFinalizeKey (event 209); anything else is refused (event 206). The Key Vault name is the prefix, the sanitised CNG name and, if sanitising changed it, 8 hex digits of its SHA-256](../diagrams/key-creation.dark.svg#gh-dark-mode-only)
+
+*Which key a CNG name opens, when one is created, and its name in Key Vault.*
+
 ```json
 "create": {
   "dns.exe": {
@@ -127,6 +132,11 @@ Vault** when the caller finalizes it (`NCryptFinalizeKey`).
   instead of failing with event 206. Keep CA keys on `new_keys` and list only the processes that
   need creation.
 - Events 209 (created, deleted), 210 (refused), 211 (failed), see [Events](events.md).
+
+![NCryptDeleteKey: a template or unfinished create is discarded without a Key Vault call; a configured key returns NTE_NOT_SUPPORTED and nothing is deleted; a created key is deleted in Key Vault: 200 or 404 soft-deletes it, forgets the name and logs event 209 KeyDeleted; 403 (no keys/delete) returns NTE_PERM, changes nothing and logs event 210; an outage or error changes nothing and logs event 211](../diagrams/key-deletion.light.svg#gh-light-mode-only)
+![NCryptDeleteKey: a template or unfinished create is discarded without a Key Vault call; a configured key returns NTE_NOT_SUPPORTED and nothing is deleted; a created key is deleted in Key Vault: 200 or 404 soft-deletes it, forgets the name and logs event 209 KeyDeleted; 403 (no keys/delete) returns NTE_PERM, changes nothing and logs event 210; an outage or error changes nothing and logs event 211](../diagrams/key-deletion.dark.svg#gh-dark-mode-only)
+
+*What NCryptDeleteKey does to each kind of key.*
 
 **Why several keys?** One server hosts one CA, but `config.json` can list several key containers:
 
