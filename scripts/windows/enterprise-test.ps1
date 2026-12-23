@@ -18,12 +18,16 @@
                   it, OCSP good / revoked answers verified against Key Vault's public key, CA
                   certificate renewal with the same key and enrollment under the renewed CA.
 
-  Experimental (scripts/ci/enterprise-test.sh only warns when they fail):
-
     dc-dnssec     DC: provider on the DNS server, a DNSSEC key signing key (KSK) that the
                   provider creates in a dedicated vault when the DNS server generates it
                   (config.json "create" for dns.exe), a software zone signing key, a signed
-                  test zone, the KSK opened by name from another process.
+                  test zone, the KSK opened by name from another process; keys created through
+                  CNG from PowerShell (RSA, ECDSA P-256 / P-384, RSA decryption), deleted
+                  through CNG; the sign-only KSK refuses to decrypt; a delete without
+                  keys/delete is refused (NTE_PERM, event 210).
+
+  Experimental (scripts/ci/enterprise-test.sh only warns when it fails):
+
     adfs          CA VM: AD FS farm (WID, gMSA), token-signing certificate on a third Key Vault
                   key (manual rollover), federation metadata signature verified against Key
                   Vault's public key. Deletes the PKI admin credential at its end.
@@ -202,6 +206,35 @@ function ConvertFrom-B64Url([string]$s) {
 }
 function Same-Bytes([byte[]]$a, [byte[]]$b) { [Convert]::ToBase64String($a) -eq [Convert]::ToBase64String($b) }
 
+# HTTP status of a failed Invoke-RestMethod / Invoke-WebRequest; 0 when there was no HTTP
+# response (DNS, TLS, timeout). Never match the message text: it is localized and varies.
+function Get-HttpStatus($ErrorRecord) {
+  $resp = $ErrorRecord.Exception.Response
+  if ($null -eq $resp -or $null -eq $resp.StatusCode) { return 0 }
+  [int]$resp.StatusCode
+}
+# Whether a Key Vault key id answers 404 (deleted: soft-deleted keys are not found). Any other
+# failure is thrown, so an outage or a missing role never reads as "gone".
+function Test-VaultKeyGone([string]$Kid) {
+  try {
+    [void](Invoke-RestMethod -Headers @{ Authorization = "Bearer $(Get-MiToken 'https://vault.azure.net')" } -Uri "$($Kid)?api-version=7.4" -TimeoutSec 60)
+    $false
+  } catch {
+    $status = Get-HttpStatus $_
+    if ($status -eq 404) { return $true }
+    throw "GET $Kid failed with HTTP $status`: $($_.Exception.Message)"
+  }
+}
+# The NTE_* code of a failed CNG call, as 8 hex digits ('' when there is none).
+function Get-CngErrorCode($ErrorRecord) {
+  $ex = $ErrorRecord.Exception
+  while ($ex) {
+    if ($ex -is [System.Security.Cryptography.CryptographicException] -and $ex.HResult) { return ('{0:X8}' -f $ex.HResult) }
+    $ex = $ex.InnerException
+  }
+  ''
+}
+
 # Public key as Key Vault reports it: the independent reference for every signature check.
 function Get-VaultRsa([string]$KeyUri) {
   $jwk = (Invoke-RestMethod -Headers @{ Authorization = "Bearer $(Get-MiToken 'https://vault.azure.net')" } -Uri "${KeyUri}?api-version=7.4").key
@@ -272,8 +305,12 @@ function Invoke-OcspQuery($Leaf, $Issuer, [string]$Url) {
   $req = New-Tlv 0x30 (New-Tlv 0x30 (New-Tlv 0x30 (New-Tlv 0x30 $certId)))
   $wc = New-Object Net.WebClient
   $wc.Headers.Add('Content-Type', 'application/ocsp-request')
-  [byte[]]$b = $wc.UploadData($Url, 'POST', $req)
+  ConvertFrom-OcspResponse ([byte[]]$wc.UploadData($Url, 'POST', $req))
+}
 
+# Parses a DER OCSPResponse (RFC 6960): response status, and for a successful one the signed
+# part, signature algorithm, signature, embedded certificates and the first certificate status.
+function ConvertFrom-OcspResponse([byte[]]$b) {
   $top = Get-TlvChildren $b (Read-Tlv $b 0)
   $r = [pscustomobject]@{ Status = [int]$b[$top[0].Start]; CertStatus = $null; SignatureAlgorithm = ''; Tbs = $null; Signature = $null; Certs = @() }
   if ($r.Status -ne 0) { return $r }
@@ -741,7 +778,7 @@ function Show-RecentEvent([string[]]$Sources, [string[]]$Logs = @()) {
   }
 }
 
-# ---- dc-dnssec (experimental) ------------------------------------------------------------
+# ---- dc-dnssec ------------------------------------------------------------------------
 # The DNS server generates its signing keys itself (Add-DnsServerSigningKey -KeyStorageProvider)
 # under a new random name (a GUID) on every attempt. config.json lists dns.exe under "create":
 # the provider then creates the key in a vault dedicated to it (Key Vault keys/create) and
@@ -788,14 +825,21 @@ function Invoke-DcDnssec {
         $r = Invoke-Native $cli @('install'); Assert ($r.Code -eq 0) "install failed: $($r.Output)"
       }
       Protect-KspConfigFolder $cfgDir
-      # dns.exe and this PowerShell (the create/delete check) may create keys, only RSA (a
-      # Standard vault has no HSM keys), only in the dedicated vault.
+      # dns.exe may create RSA keys (a Standard vault has no HSM keys), this PowerShell (the
+      # create/delete, ECDSA and decryption checks) RSA and EC keys, only in the dedicated vault.
+      $create = @{
+        'dns.exe'        = @{ vault = $vault; kty = @('RSA'); prefix = 'dnssec-'; tags = @{ purpose = 'dnssec-ksk-test' } }
+        'powershell.exe' = @{ vault = $vault; kty = @('RSA', 'EC'); prefix = 'pwsh-' }
+      }
+      # The refused-delete check: the run's Standard vault, where this computer may only use
+      # one key (Key Vault Crypto User at key scope, no keys/delete). Listed for a process that
+      # never runs, so that a key recorded there opens; nothing is ever created in it.
+      if ($ent.no_delete_key) {
+        $create['akvksp-no-such-process.exe'] = @{ vault = ("$($ent.no_delete_key)" -replace '/keys/.*$', ''); kty = @('RSA') }
+      }
       $cfg = @{
         keys        = @{}
-        create      = @{
-          'dns.exe'        = @{ vault = $vault; kty = @('RSA'); prefix = 'dnssec-'; tags = @{ purpose = 'dnssec-ksk-test' } }
-          'powershell.exe' = @{ vault = $vault; kty = @('RSA'); prefix = 'pwsh-' }
-        }
+        create      = $create
         # verbose: one event 500 per provider call, shown when a step fails.
         diagnostics = @{ event_log = $true; audit = $true; verbose = $true }
       }
@@ -804,7 +848,7 @@ function Invoke-DcDnssec {
       Restart-Service DNS -Force
       [void](Wait-Until { (Get-Service DNS).Status -eq 'Running' } 120 'the DNS server' 5)
       $r = Invoke-Native $cli @('status')
-      Assert ($r.Output -match 'Key creation: on for 2 process') "status does not report the create section: $($r.Output)"
+      Assert ($r.Output -match "Key creation: on for $($create.Count) process") "status does not report the create section: $($r.Output)"
       "status exit $($r.Code); create section reported"
     }
 
@@ -864,9 +908,11 @@ function Invoke-DcDnssec {
       Assert $ksk "no audit event (410) for a created key ($(($script:Created.Name) -join ', '))"
       $script:KskName = $ksk.Name; $script:KskKid = $ksk.Kid
       $ev = @($signed | Where-Object { $_.Message -match [regex]::Escape($script:KskName) })
-      $r = Resolve-DnsName $zone -Type DNSKEY -Server 127.0.0.1 -DnssecOk -DnsOnly -ErrorAction Stop
-      Assert (@($r | Where-Object { $_.QueryType -eq 'RRSIG' -or $_.Type -eq 'RRSIG' }).Count -ge 1 -or @($r).Count -ge 3) "the resolver returned no signed DNSKEY set ($(@($r).Count) records)"
-      "$($keys.Count) DNSKEY, $($sigs.Count) RRSIG over DNSKEY, $($ev.Count) KSK signatures through Key Vault; resolver returned $(@($r).Count) records"
+      $r = @(Resolve-DnsName $zone -Type DNSKEY -Server 127.0.0.1 -DnssecOk -DnsOnly -ErrorAction Stop)
+      # The answer itself must carry an RRSIG covering DNSKEY (a bare record count proves nothing).
+      $rrsig = @($r | Where-Object { "$($_.Type)" -eq 'RRSIG' -and "$($_.TypeCovered)" -eq 'DNSKEY' })
+      Assert ($rrsig.Count -ge 1) "the resolver returned no RRSIG over the DNSKEY set (record types: $(($r | ForEach-Object { "$($_.Type)" }) -join ', '))"
+      "$($keys.Count) DNSKEY, $($sigs.Count) RRSIG over DNSKEY, $($ev.Count) KSK signatures through Key Vault; resolver returned $($r.Count) records, $($rrsig.Count) RRSIG over DNSKEY"
     }
 
     Step 'The KSK is in the dedicated vault: sign/verify only, tagged with its CNG name' {
@@ -892,49 +938,97 @@ function Invoke-DcDnssec {
       "PowerShell opened '$($script:KskName)' (RSA 2048); status: $($Matches[1]) created key(s)"
     }
 
+    # A key this PowerShell creates through CNG; returns the key and its Key Vault key id
+    # (from the KeyCreated event 209). $Usage: CngKeyUsages, $null for the default (signing).
+    function New-CreatedKey([string]$KeyName, [System.Security.Cryptography.CngAlgorithm]$Algorithm, [int]$Bits, $Usage, [datetime]$Since) {
+      $p = [System.Security.Cryptography.CngKeyCreationParameters]::new()
+      $p.Provider = [System.Security.Cryptography.CngProvider]::new($ProviderName)
+      $p.KeyCreationOptions = [System.Security.Cryptography.CngKeyCreationOptions]::MachineKey
+      if ($null -ne $Usage) { $p.KeyUsage = $Usage }
+      if ($Bits) { $p.Parameters.Add([System.Security.Cryptography.CngProperty]::new('Length', [BitConverter]::GetBytes([int]$Bits), [System.Security.Cryptography.CngPropertyOptions]::None)) }
+      $k = [System.Security.Cryptography.CngKey]::Create($Algorithm, $KeyName, $p)
+      $created = @(Get-KspEvent @(209) $Since | Where-Object { $_.Message -match '^Created' -and $_.Message -match [regex]::Escape($KeyName) })
+      $kid = if ($created.Count -eq 1 -and $created[0].Message -match 'keyVaultKey: (\S+)') { $Matches[1] } else { $null }
+      [pscustomobject]@{ Key = $k; Kid = $kid; Events = $created.Count }
+    }
+    # Cleanup for a step that failed half-way: the Key Vault key and the HKLM record go away
+    # whatever the assertions said (a second delete of a deleted key is harmless).
+    function Remove-CreatedKey($Made, [ref]$Deleted) {
+      if (-not $Deleted.Value) { try { $Made.Key.Delete(); $Deleted.Value = $true } catch { Say "  cleanup: delete failed: $($_.Exception.Message)" | Out-Null } }
+      $Made.Key.Dispose()
+    }
+
     Step 'Create, sign with and delete a key through CNG (deleted in Key Vault: the role has keys/delete)' {
       Assert-NoEarlierFailure
       $name = "akvksp-cng-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
       $t0 = (Get-Date).AddSeconds(-1)
-      $p = [System.Security.Cryptography.CngKeyCreationParameters]::new()
-      $p.Provider = [System.Security.Cryptography.CngProvider]::new($ProviderName)
-      $p.KeyCreationOptions = [System.Security.Cryptography.CngKeyCreationOptions]::MachineKey
-      $p.Parameters.Add([System.Security.Cryptography.CngProperty]::new('Length', [BitConverter]::GetBytes([int]2048), [System.Security.Cryptography.CngPropertyOptions]::None))
-      $key = [System.Security.Cryptography.CngKey]::Create([System.Security.Cryptography.CngAlgorithm]::Rsa, $name, $p)
+      $made = New-CreatedKey $name ([System.Security.Cryptography.CngAlgorithm]::Rsa) 2048 $null $t0
+      $deleted = $false
       try {
-        $rsa = [System.Security.Cryptography.RSACng]::new($key)
+        $rsa = [System.Security.Cryptography.RSACng]::new($made.Key)
         $data = [Text.Encoding]::UTF8.GetBytes('akvksp create/delete check')
         $sig = $rsa.SignData($data, [System.Security.Cryptography.HashAlgorithmName]::SHA256, [System.Security.Cryptography.RSASignaturePadding]::Pkcs1)
         Assert $rsa.VerifyData($data, $sig, [System.Security.Cryptography.HashAlgorithmName]::SHA256, [System.Security.Cryptography.RSASignaturePadding]::Pkcs1) 'the signature does not verify with the public key'
-        $created = @(Get-KspEvent @(209) $t0 | Where-Object { $_.Message -match '^Created' -and $_.Message -match [regex]::Escape($name) })
-        Assert ($created.Count -eq 1) "expected one KeyCreated event for $name, found $($created.Count)"
-        [void]($created[0].Message -match 'keyVaultKey: (\S+)'); $kid = $Matches[1]
-        $key.Delete()
-      } finally { $key.Dispose() }
-      $deleted = @(Get-KspEvent @(209) $t0 | Where-Object { $_.Message -match 'deleted through CNG and in Key Vault' -and $_.Message -match [regex]::Escape($name) })
-      Assert ($deleted.Count -eq 1) "no KeyDeleted event for $name"
-      $gone = $false
-      try { [void](Invoke-RestMethod -Headers @{ Authorization = "Bearer $(Get-MiToken 'https://vault.azure.net')" } -Uri "$($kid)?api-version=7.4" -TimeoutSec 60) }
-      catch { $gone = ("$($_.Exception.Message)" -match '404|Not Found') }
-      Assert $gone "$kid is still in Key Vault"
+        Assert ($made.Events -eq 1 -and $made.Kid) "expected one KeyCreated event for $name, found $($made.Events)"
+        $made.Key.Delete(); $deleted = $true
+      } finally { Remove-CreatedKey $made ([ref]$deleted) }
+      $kid = $made.Kid
+      $ev = @(Get-KspEvent @(209) $t0 | Where-Object { $_.Message -match 'deleted through CNG and in Key Vault' -and $_.Message -match [regex]::Escape($name) })
+      Assert ($ev.Count -eq 1) "no KeyDeleted event for $name"
+      Assert (Test-VaultKeyGone $kid) "$kid is still in Key Vault"
       $reopen = $null
       try { $reopen = [System.Security.Cryptography.CngKey]::Open($name, [System.Security.Cryptography.CngProvider]::new($ProviderName), [System.Security.Cryptography.CngKeyOpenOptions]::MachineKey) } catch { }
       Assert (-not $reopen) "$name still opens after deletion"
-      "created $kid, signed (verified), deleted: soft-deleted in Key Vault, name no longer opens"
+      "created $kid, signed (verified), deleted: soft-deleted in Key Vault (404), name no longer opens"
+    }
+
+    Step 'ECDSA keys created through CNG: P-256 and P-384 sign, verify against Key Vault, delete' {
+      Assert-NoEarlierFailure
+      $out = @()
+      foreach ($c in @(@{ Alg = [System.Security.Cryptography.CngAlgorithm]::ECDsaP256; Crv = 'P-256'; Size = 256; Hash = 'SHA256'; Curve = 'nistP256' },
+                       @{ Alg = [System.Security.Cryptography.CngAlgorithm]::ECDsaP384; Crv = 'P-384'; Size = 384; Hash = 'SHA384'; Curve = 'nistP384' })) {
+        $name = "akvksp-ec-$($c.Size)-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
+        $t0 = (Get-Date).AddSeconds(-1)
+        $made = New-CreatedKey $name $c.Alg 0 $null $t0
+        $deleted = $false
+        try {
+          Assert ($made.Events -eq 1 -and $made.Kid) "expected one KeyCreated event for $name, found $($made.Events)"
+          $k = Invoke-RestMethod -Headers @{ Authorization = "Bearer $(Get-MiToken 'https://vault.azure.net')" } -Uri "$($made.Kid)?api-version=7.4" -TimeoutSec 60
+          Assert ($k.key.kty -eq 'EC' -and $k.key.crv -eq $c.Crv) "Key Vault reports $($k.key.kty) $($k.key.crv), expected EC $($c.Crv)"
+          $ops = (@($k.key.key_ops) | Sort-Object) -join ','
+          Assert ($ops -eq 'sign,verify') "key_ops are $ops"
+          $ec = [System.Security.Cryptography.ECDsaCng]::new($made.Key)
+          Assert ($ec.KeySize -eq $c.Size) "key size $($ec.KeySize)"
+          # Verifier from Key Vault's JWK, not from anything the provider returned.
+          $q = New-Object System.Security.Cryptography.ECPoint
+          $q.X = ConvertFrom-B64Url $k.key.x; $q.Y = ConvertFrom-B64Url $k.key.y
+          $prm = New-Object System.Security.Cryptography.ECParameters
+          $prm.Curve = [System.Security.Cryptography.ECCurve]::CreateFromFriendlyName($c.Curve); $prm.Q = $q
+          $ref = [System.Security.Cryptography.ECDsa]::Create($prm)
+          $alg = [System.Security.Cryptography.HashAlgorithmName]::new($c.Hash)
+          $data = [Text.Encoding]::UTF8.GetBytes("akvksp ecdsa check $name")
+          $sig = $ec.SignData($data, $alg)
+          Assert ($sig.Length -eq 2 * $c.Size / 8) "signature of $($sig.Length) bytes"
+          Assert $ref.VerifyData($data, $sig, $alg) "Key Vault's public key does not verify the $($c.Crv) signature"
+          $bad = [byte[]]$data.Clone(); $bad[0] = $bad[0] -bxor 1
+          Assert (-not $ref.VerifyData($bad, $sig, $alg)) "the $($c.Crv) signature verifies over tampered data"
+          $made.Key.Delete(); $deleted = $true
+        } finally { Remove-CreatedKey $made ([ref]$deleted) }
+        Assert (Test-VaultKeyGone $made.Kid) "$($made.Kid) is still in Key Vault"
+        $out += "$($c.Crv) $($made.Kid)"
+      }
+      "created, signed (verified with Key Vault's key), deleted: $($out -join '; ')"
     }
 
     Step 'RSA decryption through Key Vault: a key created for all usages, OAEP-256 / OAEP / PKCS#1 round trips' {
       Assert-NoEarlierFailure
       $name = "akvksp-dec-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
       $t0 = (Get-Date).AddSeconds(-1)
-      $p = [System.Security.Cryptography.CngKeyCreationParameters]::new()
-      $p.Provider = [System.Security.Cryptography.CngProvider]::new($ProviderName)
-      $p.KeyCreationOptions = [System.Security.Cryptography.CngKeyCreationOptions]::MachineKey
-      $p.KeyUsage = [System.Security.Cryptography.CngKeyUsages]::AllUsages
-      $p.Parameters.Add([System.Security.Cryptography.CngProperty]::new('Length', [BitConverter]::GetBytes([int]2048), [System.Security.Cryptography.CngPropertyOptions]::None))
-      $key = [System.Security.Cryptography.CngKey]::Create([System.Security.Cryptography.CngAlgorithm]::Rsa, $name, $p)
+      $made = New-CreatedKey $name ([System.Security.Cryptography.CngAlgorithm]::Rsa) 2048 ([System.Security.Cryptography.CngKeyUsages]::AllUsages) $t0
+      $deleted = $false
       $done = @()
       try {
+        $key = $made.Key
         Assert (($key.KeyUsage -band [System.Security.Cryptography.CngKeyUsages]::Decryption) -ne 0) "the key does not report decryption usage ($($key.KeyUsage))"
         $rsa = [System.Security.Cryptography.RSACng]::new($key)
         $secret = [Text.Encoding]::UTF8.GetBytes("akvksp decrypt check $name")
@@ -945,17 +1039,66 @@ function Invoke-DcDnssec {
           Assert ([Convert]::ToBase64String($pt) -eq [Convert]::ToBase64String($secret)) "the $pad round trip returned other data"
           $done += "$pad"
         }
-        $created = @(Get-KspEvent @(209) $t0 | Where-Object { $_.Message -match '^Created' -and $_.Message -match [regex]::Escape($name) })
-        Assert ($created.Count -eq 1) "expected one KeyCreated event for $name, found $($created.Count)"
-        [void]($created[0].Message -match 'keyVaultKey: (\S+)'); $kid = $Matches[1]
-        $k = Invoke-RestMethod -Headers @{ Authorization = "Bearer $(Get-MiToken 'https://vault.azure.net')" } -Uri "$($kid)?api-version=7.4" -TimeoutSec 60
+        Assert ($made.Events -eq 1 -and $made.Kid) "expected one KeyCreated event for $name, found $($made.Events)"
+        $k = Invoke-RestMethod -Headers @{ Authorization = "Bearer $(Get-MiToken 'https://vault.azure.net')" } -Uri "$($made.Kid)?api-version=7.4" -TimeoutSec 60
         $ops = (@($k.key.key_ops) | Sort-Object) -join ','
         Assert ($ops -eq 'decrypt,encrypt,sign,verify') "key_ops are $ops"
         $audit = @(Get-KspEvent @(420) $t0 | Where-Object { $_.Message -match [regex]::Escape($name) })
         Assert ($audit.Count -ge 3) "expected 3 decryption audit events (420), found $($audit.Count)"
-        $key.Delete()
+        $key.Delete(); $deleted = $true
+      } finally { Remove-CreatedKey $made ([ref]$deleted) }
+      Assert (Test-VaultKeyGone $made.Kid) "$($made.Kid) is still in Key Vault"
+      "$($made.Kid) (key_ops $ops): $($done -join ', ') round trips decrypted in Key Vault, $($audit.Count) audit events 420; key deleted"
+    }
+
+    Step 'The sign-only KSK refuses to decrypt (no Key Vault decrypt, no audit event 420)' {
+      Assert-NoEarlierFailure
+      $t0 = (Get-Date).AddSeconds(-1)
+      $key = [System.Security.Cryptography.CngKey]::Open($script:KskName, [System.Security.Cryptography.CngProvider]::new($ProviderName), [System.Security.Cryptography.CngKeyOpenOptions]::MachineKey)
+      try {
+        $rsa = [System.Security.Cryptography.RSACng]::new($key)
+        # Ciphertext made in software from the public key: only the decryption touches the provider.
+        $pub = [System.Security.Cryptography.RSACng]::new()
+        $pub.ImportParameters($rsa.ExportParameters($false))
+        $ct = $pub.Encrypt([Text.Encoding]::UTF8.GetBytes('akvksp negative decrypt'), [System.Security.Cryptography.RSAEncryptionPadding]::OaepSHA256)
+        $plain = $null; $err = ''
+        try { $plain = $rsa.Decrypt($ct, [System.Security.Cryptography.RSAEncryptionPadding]::OaepSHA256) }
+        catch { $err = "$($_.Exception.Message) [$(Get-CngErrorCode $_)]" }
+        Assert ($null -eq $plain) "the sign-only KSK '$($script:KskName)' decrypted"
       } finally { $key.Dispose() }
-      "$kid (key_ops $ops): $($done -join ', ') round trips decrypted in Key Vault, $($audit.Count) audit events 420; key deleted"
+      Start-Sleep -Seconds 2
+      $audit = @(Get-KspEvent @(420) $t0)
+      Assert ($audit.Count -eq 0) "$($audit.Count) decryption audit event(s) 420 after a refused decryption"
+      "Decrypt with '$($script:KskName)' failed as expected: $err; no event 420"
+    }
+
+    Step 'A created key whose role has no keys/delete: CNG delete fails with NTE_PERM, nothing changes (event 210)' {
+      Assert-NoEarlierFailure
+      if (-not $ent.no_delete_key) { return 'skipped: this environment has no no_delete_key (older infra)' }
+      $kid = "$($ent.no_delete_key)"
+      $name = "akvksp-nodel-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
+      $reg = 'HKLM:\SOFTWARE\SECOTRON\AKV-KSP\GeneratedKeys'
+      # The record the provider writes for a key it created (value: CNG name, data: versioned
+      # key id), here for a key in the run's Standard vault that this computer may use but not
+      # delete. Removed again whatever happens.
+      if (-not (Test-Path $reg)) { New-Item $reg -Force | Out-Null }
+      New-ItemProperty $reg -Name $name -Value $kid -PropertyType String -Force | Out-Null
+      try {
+        $t0 = (Get-Date).AddSeconds(-1)
+        $key = [System.Security.Cryptography.CngKey]::Open($name, [System.Security.Cryptography.CngProvider]::new($ProviderName), [System.Security.Cryptography.CngKeyOpenOptions]::MachineKey)
+        $code = ''; $gone = $false
+        try { $key.Delete(); $gone = $true } catch { $code = Get-CngErrorCode $_ } finally { $key.Dispose() }
+        Assert (-not $gone) "the delete of $name succeeded although the role has no keys/delete"
+        Assert ($code -eq '80090010') "the delete failed with '$code', expected NTE_PERM (80090010)"
+        Start-Sleep -Seconds 2
+        $ev = @(Get-KspEvent @(210) $t0 | Where-Object { $_.Message -match 'not deleted' -and $_.Message -match [regex]::Escape($name) })
+        Assert ($ev.Count -ge 1) "no KeyDeleteRefused event (210) for $name"
+        Assert ((Get-ItemProperty $reg -ErrorAction SilentlyContinue).$name -eq $kid) "the record of $name changed after the refused delete"
+        Assert (-not (Test-VaultKeyGone $kid)) "$kid was deleted in Key Vault"
+        $again = [System.Security.Cryptography.CngKey]::Open($name, [System.Security.Cryptography.CngProvider]::new($ProviderName), [System.Security.Cryptography.CngKeyOpenOptions]::MachineKey)
+        $again.Dispose()
+        "delete refused with NTE_PERM, event 210, $kid still in Key Vault and '$name' still opens"
+      } finally { Remove-ItemProperty $reg -Name $name -ErrorAction SilentlyContinue }
     }
   } finally {
     if ($results | Where-Object { -not $_.Ok }) {
@@ -1191,9 +1334,10 @@ try {
 
 $failed = @($results | Where-Object { -not $_.Ok })
 Say ("{0} steps, {1} passed, {2} failed" -f $results.Count, ($results.Count - $failed.Count), $failed.Count)
-Say $(if ($failed.Count -eq 0) { 'AKVKSP-RESULT: PASS' } else { 'AKVKSP-RESULT: FAIL' })
+# A phase that ran no step proves nothing: never PASS.
+Say $(if ($results.Count -gt 0 -and $failed.Count -eq 0) { 'AKVKSP-RESULT: PASS' } else { 'AKVKSP-RESULT: FAIL' })
 try { Send-Blob "results/enterprise-$RunId-$Phase.log" ([Text.Encoding]::UTF8.GetBytes(($script:LogLines -join "`r`n") + "`r`n")) } catch { Write-Output "log upload failed: $($_.Exception.Message)" }
-if ($script:Reboot -and $failed.Count -eq 0) {
+if ($script:Reboot -and $results.Count -gt 0 -and $failed.Count -eq 0) {
   # Delayed, so that run-command reports this phase before the VM goes down.
   & shutdown.exe /r /t 30 /d p:4:2 /c "AKV KSP enterprise test: $Phase" | Out-Null
   Write-Output 'AKVKSP-REBOOT: scheduled in 30 s'

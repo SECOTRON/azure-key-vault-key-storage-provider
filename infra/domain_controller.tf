@@ -3,9 +3,9 @@
 # static private IP. scripts/ci/enterprise-test.sh promotes it to the first DC of a new forest,
 # points the CA VM's DNS at it, joins the CA VM, and builds an Enterprise root CA plus an
 # Online Responder on two software keys in the run's Standard vault (no HSM key fees).
-# Two experimental phases: AD FS token signing on the CA VM (one more software key), and a
-# DNSSEC key signing key (KSK) that the provider creates on the domain controller's behalf in a
-# dedicated per-run vault (config.json "create").
+# Two more phases: a DNSSEC key signing key (KSK) that the provider creates on the domain
+# controller's behalf in a dedicated per-run vault (config.json "create"), and the experimental
+# AD FS token signing on the CA VM (one more software key).
 
 variable "enable_domain_controller" {
   description = "Add a domain controller VM and the Enterprise CA / OCSP test keys (vm-tests-enterprise.yml)"
@@ -182,6 +182,29 @@ resource "azurerm_role_assignment" "dc_dnssec_vault" {
   principal_type       = "ServicePrincipal"
 }
 
+# The refused-delete check (dc-dnssec): a software key in the run's Standard vault that the
+# domain controller may use but not delete (Key Vault Crypto User at key scope: get, sign,
+# verify, no keys/delete). The test records it as a created key and deletes it through CNG:
+# the provider must report NTE_PERM and leave the key in place.
+resource "azurerm_key_vault_key" "dc_no_delete" {
+  count        = local.dc_count
+  name         = "secotron-test-dc-no-delete"
+  key_vault_id = azurerm_key_vault.v["std"].id
+  key_type     = "RSA"
+  key_size     = 2048
+  key_opts     = ["sign", "verify"]
+
+  depends_on = [time_sleep.rbac]
+}
+
+resource "azurerm_role_assignment" "dc_no_delete" {
+  count                = local.dc_count
+  scope                = azurerm_key_vault_key.dc_no_delete[0].resource_versionless_id
+  role_definition_name = "Key Vault Crypto User"
+  principal_id         = azurerm_windows_virtual_machine.dc[0].identity[0].principal_id
+  principal_type       = "ServicePrincipal"
+}
+
 resource "azurerm_dev_test_global_vm_shutdown_schedule" "dc" {
   count                 = local.dc_count
   virtual_machine_id    = azurerm_windows_virtual_machine.dc[0].id
@@ -208,9 +231,11 @@ output "enterprise" {
     }
     # Not under keys: the DNS server creates its KSK, the provider creates it in this vault.
     dnssec_vault = azurerm_key_vault.dnssec[0].vault_uri
-    ca_name      = local.enterprise_names.ca
-    ocsp_name    = local.enterprise_names.ocsp
-    adfs_name    = local.enterprise_names.adfs
-    dnssec_name  = local.enterprise_names.dnssec
+    # Versioned key id of the key the domain controller may use but not delete.
+    no_delete_key = azurerm_key_vault_key.dc_no_delete[0].id
+    ca_name       = local.enterprise_names.ca
+    ocsp_name     = local.enterprise_names.ocsp
+    adfs_name     = local.enterprise_names.adfs
+    dnssec_name   = local.enterprise_names.dnssec
   } : null
 }

@@ -7,8 +7,9 @@
 # scripts/windows/enterprise-test.ps1 on the two VMs, waits for their reboots in between, and
 # writes a job summary. Takes about 60 minutes.
 #
-# The adfs (CA VM) and dnssec (DC) phases are experimental: they run after the ca phase and are
-# reported in the summary, but a failure only warns until they have passed on real runs.
+# The dc-dnssec phase (DC) runs after the ca phase and fails the run like the others (it passed
+# on real runs). The adfs phase (CA VM) is experimental: reported in the summary, a failure only
+# warns until it has passed on real runs.
 #
 # Env: PREBUILT_PKG  directory with the CI-built binaries and MSIs (default: build with mingw)
 #      RUN_ID        label for the blobs of this run (default: UTC timestamp)
@@ -56,7 +57,7 @@ else
      target/x86_64-pc-windows-gnu/release/secotron-akv-ksp.exe "$PKG/"
 fi
 cp scripts/windows/msi.ps1 "$PKG/"
-jq '{keys, ca_name, ocsp_name, adfs_name, dnssec_name, dnssec_vault, domain_name}' <<<"$ENT" > "$PKG/enterprise.json"
+jq '{keys, ca_name, ocsp_name, adfs_name, dnssec_name, dnssec_vault, no_delete_key, domain_name}' <<<"$ENT" > "$PKG/enterprise.json"
 (cd "$PKG" && zip -q -r ../enterprise-package.zip .)
 scripts/ci/az-relogin.sh
 az storage blob upload --auth-mode login --account-name "$ACCOUNT" --container-name "$CONTAINER" \
@@ -77,8 +78,14 @@ phase() {
   sed "s/^/    $name| /" "target/enterprise-$name.out"
   az storage blob download --auth-mode login --account-name "$ACCOUNT" --container-name "$CONTAINER" \
     --name "results/enterprise-$LABEL-$name.log" --file "target/enterprise-$name.log" -o none 2>/dev/null || true
-  if [ $rc -eq 0 ] && grep -q 'AKVKSP-RESULT: PASS' "target/enterprise-$name.out"; then res=success; else res=failure; fi
   steps=$(grep -hE '^[0-9]+ steps, [0-9]+ passed, [0-9]+ failed' "target/enterprise-$name.out" | tail -1)
+  # PASS needs the marker and a step count: at least one step ran and none failed.
+  res=failure
+  if [ $rc -eq 0 ] && grep -q 'AKVKSP-RESULT: PASS' "target/enterprise-$name.out" &&
+     [[ "$steps" =~ ^([0-9]+)\ steps,\ [0-9]+\ passed,\ ([0-9]+)\ failed ]] &&
+     [ "${BASH_REMATCH[1]}" -gt 0 ] && [ "${BASH_REMATCH[2]}" -eq 0 ]; then
+    res=success
+  fi
   printf '%s\t%s\t%s\t%s\t%s\n' "$name" "$vm" "$res" "${steps:-no result}" "$(( $(date +%s) - start ))" >> "$RESULTS"
   [ "$res" = success ]
 }
@@ -123,8 +130,8 @@ if [ $dc_rc -eq 0 ] && [ $prep_rc -eq 0 ] &&
    wait_vm "$CA_VM" &&
    phase "$CA_VM" ca; then
   overall=0
+  phase "$DC_VM" dc-dnssec || overall=1
   # Experimental: reported, a failure warns instead of failing the run.
-  phase "$DC_VM" dc-dnssec || echo "::warning::experimental phase dc-dnssec failed (see the summary)"
   phase "$CA_VM" adfs || echo "::warning::experimental phase adfs failed (see the summary)"
 fi
 # The adfs phase deletes the PKI admin credential; make sure it is gone whatever ran.
