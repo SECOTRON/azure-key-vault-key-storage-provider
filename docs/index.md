@@ -18,12 +18,12 @@ software that generates its own keys can have them created in Key Vault. Proven 
 
 | Setup | Key in Key Vault | Status |
 | --- | --- | --- |
-| [New AD CS root or issuing CA](setups/adcs-new-ca.md) | CA signing key | ✅ tested on every build |
-| [Migrate an existing CA](setups/adcs-migrate-existing-ca.md) | existing CA key, moved in place | ✅ tested on every build |
-| [CA certificate renewal](setups/adcs-ca-renewal.md) | same key, or a new Key Vault key | ✅ tested on every build |
+| [New AD CS root or issuing CA](setups/adcs-new-ca.md) | CA signing key | ✅ tested in the VM matrix |
+| [Migrate an existing CA](setups/adcs-migrate-existing-ca.md) | existing CA key, moved in place | ✅ tested in the VM matrix |
+| [CA certificate renewal](setups/adcs-ca-renewal.md) | same key, or a new Key Vault key | ✅ tested in the VM matrix |
 | [Online Responder (OCSP)](setups/online-responder.md) | OCSP response signing key | ✅ lab-tested quarterly |
-| [AD FS token signing](setups/adfs-token-signing.md) | token-signing key | 🧪 passes the lab test, [testers wanted](testers-wanted.md) |
-| [DNSSEC key signing key](setups/dnssec-ksk.md) | KSK, created in Key Vault by the provider | 🧪 passes the lab test, [testers wanted](testers-wanted.md) |
+| [AD FS token signing](setups/adfs-token-signing.md) | token-signing key | 🧪 lab-tested, [testers wanted](testers-wanted.md) |
+| [DNSSEC key signing key](setups/dnssec-ksk.md) | KSK, created in Key Vault by the provider | 🧪 lab-tested, [testers wanted](testers-wanted.md) |
 | [Machine and user certificates](setups/machine-user-certificates.md) | TLS client / server, S/MIME keys | 🔜 coming, testers wanted |
 | [Code signing](setups/code-signing.md) | Authenticode signing key | 🔜 coming, testers wanted |
 

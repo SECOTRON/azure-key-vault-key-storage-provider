@@ -15,5 +15,9 @@ CNG KEY_STORAGE interface directly after the Microsoft Software KSP (see
 position matters on Azure VMs) and registers the Event Log source `SECOTRON-AKV-KSP`.
 
 `status` also reports the [`create`](configuration.md#key-creation) section and how many created
-keys are recorded. CLI exit codes: `status` 0 healthy, 1 not registered, 3 hidden behind a failing provider;
-`check-update` 0 up to date, 4 newer release available, 1 check failed.
+keys are recorded (`HKLM\SOFTWARE\SECOTRON\AKV-KSP\GeneratedKeys`); it checks registration and provider
+order only, never `config.json` contents beyond printing an error, nor Key Vault. CLI exit codes:
+`status` 0 healthy, 1 not registered, 3 hidden behind a failing provider; `check-update` 0 up to
+date, 4 newer release available, 1 check failed; `install`, `uninstall`, `set-secret`,
+`remove-secret` 0 done, 1 failed; 2 = usage error (unknown command or missing argument).
+`set-secret` reads the secret from stdin, never from the command line.

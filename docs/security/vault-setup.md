@@ -30,6 +30,7 @@ az keyvault create -n kv-pki -g rg-pki -l westeurope --sku premium --enable-rbac
   --enable-purge-protection true --retention-days 90 --public-network-access Disabled
 az lock create -n kv-pki-nodelete -g rg-pki --lock-type CanNotDelete \
   --resource kv-pki --resource-type Microsoft.KeyVault/vaults
+# AssignableScopes in the role file: put your subscription id there first
 az role definition create --role-definition samples/roles/ca-key-signer.json
 ```
 
@@ -43,8 +44,8 @@ keys, a right that can only be granted on a whole vault. So:
   refuses a `create` vault that also holds configured keys). RBAC, soft delete and **purge
   protection** on, private endpoint, diagnostic settings, as above.
 - **Role** on that vault: the [`KSP Key Creator`](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/blob/main/samples/roles/key-creator.json)
-  custom role, with only `keys/create/action`, `keys/read`, `keys/sign/action`,
-  `keys/verify/action` and `keys/delete`. No purge, backup, restore, import, update, encrypt or
+  custom role, with only `keys/create/action`, `keys/read`, `keys/sign/action` and
+  `keys/delete` (verification runs locally). No purge, backup, restore, import, update, encrypt or
   decrypt (add `keys/decrypt/action` only where created RSA keys must decrypt). Remove
   `keys/delete` to keep every created key: deleting through CNG then fails and
   changes nothing. With purge protection on, a deleted key stays recoverable for the retention
@@ -56,6 +57,7 @@ keys, a right that can only be granted on a whole vault. So:
 ```bash
 az keyvault create -n kv-dnssec -g rg-dns -l westeurope --sku premium --enable-rbac-authorization true \
   --enable-purge-protection true --retention-days 90 --public-network-access Disabled
+# AssignableScopes in the role file: put your subscription id there first
 az role definition create --role-definition samples/roles/key-creator.json
 az role assignment create --role "KSP Key Creator" --assignee-object-id <identity principal id> \
   --assignee-principal-type ServicePrincipal --scope "$(az keyvault show -n kv-dnssec --query id -o tsv)"

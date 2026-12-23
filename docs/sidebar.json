@@ -14,7 +14,8 @@
         "setups/adfs-token-signing",
         "setups/dnssec-ksk",
         "setups/machine-user-certificates",
-        "setups/code-signing"
+        "setups/code-signing",
+        "setups/rsa-decryption"
       ]
     },
     {

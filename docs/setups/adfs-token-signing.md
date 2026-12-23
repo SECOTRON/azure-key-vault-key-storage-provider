@@ -71,7 +71,9 @@ the gMSA with event 207. Do this on every farm node.
    Tell your relying parties about the new certificate (or let them read the federation
    metadata) before you make it primary.
 
-The **token-decrypting** certificate stays on a software key: it needs decryption.
+The **token-decrypting** certificate stays on a software key: [RSA decryption](rsa-decryption.md)
+through Key Vault works (lab-tested with .NET `RSACng`) but is not tested with AD FS yet,
+[testers wanted](../testers-wanted.md).
 
 ## Verify
 

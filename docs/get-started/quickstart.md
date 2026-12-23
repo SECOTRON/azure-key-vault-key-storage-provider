@@ -59,7 +59,7 @@ Then write the config:
 **4. Check** it (elevated):
 
 ```powershell
-secotron-akv-ksp status     # 0 = healthy
+secotron-akv-ksp status     # 0 = registered and reachable by AD CS setup (it does not contact Key Vault)
 ```
 
 **5. Install the CA** on the Key Vault key:

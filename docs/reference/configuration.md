@@ -52,7 +52,7 @@ a change. Invalid content (unknown key host, malformed ids) is refused as a whol
   // Optional. Defaults shown.
   "diagnostics": {
     "event_log": true,           // warnings/errors + load event to the Application log
-    "audit": false,              // one event (410) per signature, with the key name
+    "audit": false,              // one event per signature (410) and decryption (420), with the key name
     "verbose": false,            // trace events (500): every CNG call, for troubleshooting only
     "app_insights_connection_string": null   // set to send events + latency to Application Insights
   }
@@ -61,7 +61,7 @@ a change. Invalid content (unknown key host, malformed ids) is refused as a whol
 
 | Setting | Notes |
 | --- | --- |
-| `keys` | Names are case-sensitive, up to 255 characters, spaces allowed. Key Vault key names allow only `a-z A-Z 0-9 -`, so the two names usually differ (`SECOTRON Root CA R1` → `secotron-root-ca-r1`) |
+| `keys` | A key signs when its Key Vault `key_ops` include `sign`, and decrypts (RSA) when they include `decrypt` and the identity has `keys/decrypt/action` ([RSA decryption](../setups/rsa-decryption.md)). Names are case-sensitive, up to 255 characters, spaces allowed. Key Vault key names allow only `a-z A-Z 0-9 -`, so the two names usually differ (`SECOTRON Root CA R1` → `secotron-root-ca-r1`) |
 | `new_keys` | Same form as `keys`, for a key a caller is going to *create*, such as AD CS renewing the CA certificate with a new key. Such a key does not exist for CNG until the caller creates it; creating it binds the name to the Key Vault key (nothing is generated) and records that in `HKLM\SOFTWARE\SECOTRON\AKV-KSP\CreatedKeys`, so every process finds it from then on. A name cannot be in both lists. See [Renewing the CA certificate](../setups/adcs-ca-renewal.md#new-key) |
 | key URI | `https://<vault>.vault.azure.net/keys/<name>/<version>` or `https://<hsm>.managedhsm.azure.net/keys/...` (sovereign-cloud equivalents allowed). No other hosts, ports or query strings |
 | key version | **Pin it.** Without a version, the version current at first use is pinned for the life of the process (event 205 warns), so a new version in Key Vault never silently becomes the CA key; after a restart, though, the then-current version would be used. A CA renewal with a *new* key uses a new Key Vault key and a new config entry, see [Renewing the CA certificate](../setups/adcs-ca-renewal.md) |
@@ -95,28 +95,37 @@ Vault** when the caller finalizes it (`NCryptFinalizeKey`).
 
 | Field | Notes |
 | --- | --- |
-| process (the key) | Executable file name, case-insensitive (`dns.exe`), or `"*"` for any process the caller check allows, used when no entry names the process. Listing processes is recommended. The caller check (LocalSystem, elevated Administrators, `allowed_callers`) applies either way |
+| process (the key) | Executable file name, case-insensitive (`dns.exe`; up to 260 characters, no `\ / : * ?`), or `"*"` for any process the caller check allows, used when no entry names the process. Listing processes is recommended. The caller check (LocalSystem, elevated Administrators, `allowed_callers`) applies either way |
 | `vault` | `https://<vault>.vault.azure.net` (or Managed HSM / sovereign cloud host), no path. A vault **dedicated** to created keys: one that holds a `keys` / `new_keys` key is refused, because creating needs a vault-wide role. See [vault setup](../security/vault-setup.md#vault-for-keys-the-provider-creates) |
 | `kty` | Key types the process may create: `RSA`, `RSA-HSM`, `EC`, `EC-HSM` (Managed HSM: `-HSM` only). Algorithm and size come from the caller (RSA 2048 / 3072 / 4096, P-256 / P-384 / P-521); the first allowed type of that family is used |
 | `prefix` | Optional, up to 40 of `a-z A-Z 0-9 -`, in front of every Key Vault key name |
-| `tags` | Optional, up to 11 extra tags on every created key |
+| `tags` | Optional, up to 11 extra tags on every created key (names 1-512 characters, values up to 256; `cng-name`, `host`, `process` and `created-by` are reserved) |
 
 - **Name in Key Vault**: the prefix plus the CNG name with every run of other characters replaced
   by `-`; when that changed the name, the first 8 hex digits of its SHA-256 are appended so
   different names never collide (`{EE60E711-…}` → `dnssec-EE60E711-…-1a2b3c4d`). Tags `cng-name`,
   `host`, `process` and `created-by` record where it came from.
-- **Usage**: sign and verify, never exportable. RSA keys get `encrypt` / `decrypt` too when the
-  caller asks for decryption (`NCRYPT_KEY_USAGE_PROPERTY`); EC keys only sign.
+- **Usage** follows the caller's `NCRYPT_KEY_USAGE_PROPERTY`: signing (`sign`, `verify`) when it is
+  not set; RSA decryption adds `encrypt`, `decrypt` (or, if only decryption is requested, is
+  limited to them); EC keys only sign. Never exportable. RSA size defaults to 2048 when the caller
+  sets none.
 - **Recorded** in `HKLM\SOFTWARE\SECOTRON\AKV-KSP\GeneratedKeys` (value: CNG name, data:
   versioned key id), so every process opens it by name from then on. Removing the vault from
   `create` hides its keys again.
 - **Retries are safe**: a Key Vault key of that name created for the same CNG name on the same
   computer is reused; one created for anything else is never taken over (event 211). An existing
-  CNG name is never replaced (`NTE_EXISTS`, or refused with `NCRYPT_OVERWRITE_KEY_FLAG`).
+  CNG name is never replaced (`NTE_EXISTS`; with `NCRYPT_OVERWRITE_KEY_FLAG`, `NTE_NOT_SUPPORTED`
+  and event 210).
 - **Deleting** (`NCryptDeleteKey`) a created key deletes it in Key Vault (soft delete,
   recoverable during the retention period; the provider never purges) and forgets the name. If
   the role has no `keys/delete`, the delete fails with `NTE_PERM` and nothing changes (event 210).
-  Keys listed under `keys` / `new_keys` are never deleted through CNG.
+  Keys listed under `keys` / `new_keys` are never deleted through CNG (`NTE_NOT_SUPPORTED`). Any
+  caller that passes the caller check may delete a created key, not only the process that created
+  it: the role's `keys/delete` is the gate.
+- **Mind `"*"` and AD CS.** With `"*"` (or `certsvc.exe` / `certreq.exe`) listed, a CA renewal with
+  a new key whose name is not under `new_keys` gets a fresh key created in the `create` vault
+  instead of failing with event 206. Keep CA keys on `new_keys` and list only the processes that
+  need creation.
 - Events 209 (created, deleted), 210 (refused), 211 (failed), see [Events](events.md).
 
 **Why several keys?** One server hosts one CA, but `config.json` can list several key containers:

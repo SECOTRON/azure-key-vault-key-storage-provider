@@ -4,7 +4,9 @@ description: "Sign OCSP responses with a Key Vault key: a manually assigned sign
 ---
 
 The default OCSP setup auto-enrolls a signing certificate from the *OCSP Response Signing*
-template every two weeks, with a **new key** each time, which this provider never generates.
+template every two weeks, with a **new key** each time, which this provider does not create
+unless the process is listed under [`create`](../reference/configuration.md#key-creation); prefer a
+manually assigned certificate on an existing key.
 Use a manually assigned certificate on an existing Key Vault key instead. Lab-tested quarterly
 in the Enterprise CA test (*good* and *revoked* answers verified against Key Vault's public key);
 OCSP at scale in a production forest: [testers wanted](../testers-wanted.md).

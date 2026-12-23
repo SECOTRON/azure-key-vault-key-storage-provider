@@ -17,8 +17,8 @@ description: "Standard vs Premium vs Managed HSM, and mapping to ISO 27001, NIS2
 *Standard, Premium or Managed HSM at a glance, with a two-question decision flow.*
 
 > **Managed HSM: testers wanted.** The provider uses the same Key Vault keys API for Managed HSM,
-> but we have not validated it on a real Managed HSM yet. Standard and Premium are tested on
-> every build. See [Testers wanted](../testers-wanted.md) before planning a Managed HSM deployment.
+> but we have not validated it on a real Managed HSM yet. Standard and Premium are tested in
+> the VM matrix. See [Testers wanted](../testers-wanted.md) before planning a Managed HSM deployment.
 
 | | **Standard** | **Premium** | **Managed HSM** |
 | --- | --- | --- | --- |
@@ -109,7 +109,7 @@ the same evidence; your own key management policy completes it.
 
 | You | Microsoft | This provider |
 | --- | --- | --- |
-| Vault tier, RBAC, purge protection, network isolation, key ceremony, CA policy (CP/CPS), monitoring, CA server and VM access (Tier 0) | HSM operation, FIPS validation, availability, physical security | Never exports or caches private keys, never stores tokens on disk, signs only configured keys for allowed callers, refuses an unprotected configuration, logs every failure |
+| Vault tier, RBAC, purge protection, network isolation, key ceremony, CA policy (CP/CPS), monitoring, CA server and VM access (Tier 0) | HSM operation, FIPS validation, availability, physical security | Never exports or caches private keys, never stores tokens on disk, signs and decrypts only with configured or provider-created keys, for allowed callers, refuses an unprotected configuration, logs every failure |
 
 ## ✅ Hardening checklist for audits
 
@@ -120,7 +120,7 @@ the same evidence; your own key management policy completes it.
 - [ ] Key administrators use PIM + MFA; nobody holds standing *Crypto Officer*
 - [ ] Private endpoint; public network access disabled
 - [ ] Key Vault diagnostic settings (`AuditEvent`) → Log Analytics / SIEM, retention per your policy; misuse-detection alerts
-- [ ] Event ids 101/202/203/205/207/300/400/900 alerted ([samples](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/tree/main/samples/monitoring))
+- [ ] Event ids 101/202/203/205/207/211/300/400/401/900 alerted ([samples](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/tree/main/samples/monitoring))
 - [ ] `config.json` folder owned by Administrators, writable only by SYSTEM and Administrators
 - [ ] Key version pinned in `config.json`; CA naming with generations (`R1`, `X1`, …)
 - [ ] Release verified: SHA256SUMS and `gh attestation verify <msi> --repo SECOTRON/azure-key-vault-key-storage-provider --signer-workflow SECOTRON/azure-key-vault-key-storage-provider/.github/workflows/release.yml`

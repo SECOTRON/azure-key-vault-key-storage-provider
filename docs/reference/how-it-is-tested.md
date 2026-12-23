@@ -16,7 +16,10 @@ description: "Unit tests, static checks, VM tests, the Enterprise CA lab and the
   restarts the service, renews the CA certificate with the same key and (software keys) with a
   new key, and checks every certificate and CRL against Key Vault's public key. One run also
   replaces the root by a standalone subordinate CA on a Key Vault key, signed by a throwaway
-  local test root. Then everything is destroyed.
+  local test root. The same run executes the quick start and troubleshooting commands from these
+  docs verbatim, and the in-place migration guide (`<!-- test: -->` blocks) with its rollback.
+  Then everything is destroyed. The service principal path is checked by a manual script
+  (`scripts/azure/sp-test.sh`).
   A scheduled cleanup removes leftovers of crashed runs every 6 hours.
 - **Enterprise CA test** (quarterly, on demand): a throwaway Active Directory forest (domain
   controller VM + CA VM). Enterprise root CA on a Key Vault key, a certificate from the
@@ -28,7 +31,9 @@ description: "Unit tests, static checks, VM tests, the Enterprise CA lab and the
   under the renewed certificate. Two **experimental** phases follow, reported but not yet
   blocking: a DNSSEC KSK that the provider creates for the domain controller's DNS server in a
   dedicated per-run vault (`create`, with the `KSP Key Creator` role), checked in Key Vault and
-  opened by name from another process, plus a CNG create / sign / delete round trip; and an
+  opened by name from another process, a CNG create / sign / delete round trip and RSA
+  decryption round trips (OAEP-SHA256, OAEP-SHA1, PKCS#1; the CI copy of the key creator role
+  adds `keys/encrypt`/`decrypt` for it); and an
   AD FS farm whose token-signing certificate is on a fourth key, with the federation metadata
   signature verified against Key Vault's public key.
 - **Soak test** (quarterly, on demand): 26 hours of .NET signatures from one long-lived process

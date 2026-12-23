@@ -4,17 +4,19 @@ description: "Event Log ids, levels and alerts, Application Insights and the Key
 ---
 
 Application log, source **`SECOTRON-AKV-KSP`**. Warnings and errors are limited to one per id per
-minute. Events never contain key material, digests or signatures; key names appear only with
-`audit` (204, 205, 206, 207, 208, 209, 210, 211, 410, 420) or `verbose` (500). Names supplied by callers are stripped of
+minute **in the Event Log** (Application Insights gets every event). Events never contain key material, digests or signatures; key names appear only with
+`audit` (204–211, 400, 401, 410, 420) or `verbose` (500). Events about created keys (209, 210 on
+delete, 211) always include the Key Vault key id (`keyVaultKey`), whose name is derived from the
+CNG name. Names supplied by callers are stripped of
 control characters and cut at 128 characters.
 
 | Id | Level | Meaning | Alert? |
 | --- | --- | --- | --- |
 | 100 | Info | Provider loaded (number of configured keys, process name) | |
-| 101 | Error | Configuration missing, invalid or not protected (the text includes the icacls fix) | ✅ |
+| 101 | Error (Warning: Application Insights setting unusable) | Configuration missing, invalid or not protected (the text includes the icacls fix) | ✅ |
 | 200 | Warning/Error | Key Vault unreachable or transient errors | ✅ if repeated |
 | 201 | Warning | Throttled by Key Vault (retrying) | ✅ if > 10 / 30 min |
-| 202 | Error | Access denied: identity needs *Key Vault Crypto User* | ✅ |
+| 202 | Error | Access denied: the identity needs `keys/read` plus `keys/sign/action` (or `keys/decrypt/action` for decryption) on the key | ✅ |
 | 203 | Error | Configured key not found in Key Vault | ✅ |
 | 204 | Warning | A key was requested that is not in `config.json` | |
 | 205 | Warning | A key URI has no version; the current one is pinned until restart | ✅ |
@@ -27,8 +29,8 @@ control characters and cut at 128 characters.
 | 300 | Error | Could not get a token (managed identity / service principal) | ✅ |
 | 400 | Error | A signing operation failed | ✅ |
 | 401 | Error | An RSA decryption through Key Vault failed | ✅ |
-| 410 | Info | Signature created (`audit` only) | |
-| 420 | Info | Decryption completed (`audit` only) | |
+| 410 | Info | Signature created (Event Log: `audit` only; always sent to Application Insights, without the key name unless `audit`) | |
+| 420 | Info | Decryption completed (same rules as 410) | |
 | 500 | Verbose | Trace of each CNG call (`verbose` only) | |
 | 900 | Error | Unexpected internal error, failed safely | ✅ |
 

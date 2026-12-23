@@ -39,6 +39,7 @@ Premium for HSM keys (`RSA-HSM`, about $1 per key per month), or Standard for so
 ```bash
 az keyvault create -n kv-dnssec -g rg-dns -l westeurope --sku premium --enable-rbac-authorization true \
   --enable-purge-protection true --retention-days 90
+# AssignableScopes in the role file: put your subscription id there first
 az role definition create --role-definition samples/roles/key-creator.json
 az role assignment create --role "KSP Key Creator" --assignee-object-id <DNS server identity> \
   --assignee-principal-type ServicePrincipal --scope "$(az keyvault show -n kv-dnssec --query id -o tsv)"
