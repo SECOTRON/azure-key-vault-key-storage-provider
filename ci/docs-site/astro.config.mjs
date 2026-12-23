@@ -23,6 +23,7 @@ export default defineConfig({
     mermaid({ autoTheme: true }),
     starlight({
       title: 'SECOTRON Docs',
+      customCss: ['./src/styles/diagrams.css'],
       sidebar: sidebarJson.items.map(toItem),
       plugins: [starlightLinksValidator()],
     }),

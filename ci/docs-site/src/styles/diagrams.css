@@ -1,0 +1,6 @@
+/* Diagrams are exported twice (docs/diagrams/x.dark.svg, x.light.svg): show the one of the
+   current theme, as docs.secotron.eu does. Starlight sets data-theme on <html>. */
+:root[data-theme='light'] img[src*='.dark.'],
+:root:not([data-theme='light']) img[src*='.light.'] {
+  display: none;
+}
