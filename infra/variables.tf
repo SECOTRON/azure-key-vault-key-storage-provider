@@ -83,3 +83,15 @@ variable "spot" {
   type        = bool
   default     = false
 }
+
+variable "enable_create_test" {
+  description = "Add a dedicated vault where the test VM may create keys (key creation step of integration.ps1); needs key_creator_role assignable in the resource group"
+  type        = bool
+  default     = false
+}
+
+variable "key_creator_role" {
+  description = "Role the test VM gets on the key creation vault (keys create/read/sign/verify/delete plus encrypt/decrypt)"
+  type        = string
+  default     = "AKV KSP CI Key Creator"
+}

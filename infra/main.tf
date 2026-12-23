@@ -369,6 +369,32 @@ resource "azurerm_role_assignment" "vm_blobs" {
   principal_type       = "ServicePrincipal"
 }
 
+# Key creation test (integration.ps1, one suite per image): a per-run Standard vault that holds
+# nothing but the keys the provider creates for powershell.exe (config.json "create"; create
+# rights are vault-wide). The VM identity gets "AKV KSP CI Key Creator" (the CI copy of
+# samples/roles/key-creator.json plus encrypt/decrypt, created by scripts/azure/bootstrap-ci.sh
+# and assignable only in the CI resource group), so this is on in CI only (tofu-ci.sh).
+resource "azurerm_key_vault" "create" {
+  count                      = var.enable_create_test ? 1 : 0
+  name                       = "${var.name_prefix}c${random_id.suffix.hex}"
+  location                   = local.rg_location
+  resource_group_name        = local.rg_name
+  tags                       = local.tags
+  tenant_id                  = data.azurerm_client_config.current.tenant_id
+  sku_name                   = "standard"
+  rbac_authorization_enabled = true
+  purge_protection_enabled   = false # test vaults must be fully destroyable
+  soft_delete_retention_days = 7
+}
+
+resource "azurerm_role_assignment" "vm_key_creator" {
+  count                = var.enable_create_test ? 1 : 0
+  scope                = azurerm_key_vault.create[0].id
+  role_definition_name = var.key_creator_role
+  principal_id         = azurerm_windows_virtual_machine.test.identity[0].principal_id
+  principal_type       = "ServicePrincipal"
+}
+
 # Safety net: shut down daily even if a test run forgets to deallocate.
 resource "azurerm_dev_test_global_vm_shutdown_schedule" "test" {
   virtual_machine_id    = azurerm_windows_virtual_machine.test.id

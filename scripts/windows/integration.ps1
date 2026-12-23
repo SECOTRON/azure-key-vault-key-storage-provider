@@ -19,7 +19,8 @@ param(
   [string]$CaKey = 'StdRsa',                # key (from keys.json) the test CA is built on
   [switch]$SkipCa,
   [switch]$ResetCa,                         # remove an existing test CA first
-  [switch]$SubCa                            # afterwards, replace the root CA by a subordinate CA
+  [switch]$SubCa,                           # afterwards, replace the root CA by a subordinate CA
+  [switch]$SkipCreate                       # skip the key creation step (runs when create-vault.json is in the package)
 )
 
 $ErrorActionPreference = 'Stop'
@@ -165,6 +166,13 @@ function Get-VaultToken {
 # Public key as Key Vault itself reports it: the independent reference for every check.
 function Get-Jwk([string]$KeyUri) {
   (Invoke-RestMethod -Headers @{ Authorization = "Bearer $(Get-VaultToken)" } -Uri "${KeyUri}?api-version=7.4").key
+}
+
+# HTTP status of a failed Invoke-RestMethod / Invoke-WebRequest; 0 without an HTTP response.
+function Get-HttpStatus($ErrorRecord) {
+  $resp = $ErrorRecord.Exception.Response
+  if ($null -eq $resp -or $null -eq $resp.StatusCode) { return 0 }
+  [int]$resp.StatusCode
 }
 
 function Same-Bytes([byte[]]$a, [byte[]]$b) {
@@ -446,7 +454,11 @@ if ($useMsi) { try { Uninstall-KspMsi $logDir } catch { Say "clean slate: $($_.E
 [void](Invoke-Native $rawCli @('uninstall'))   # a copied install from an earlier run; fine if none
 [void](Invoke-Native $rawCli @('uninstall', 'Azure Key Vault Key Storage Provider'))   # registration from before the rename
 # Keys created (adopted) by an earlier run's CA renewal: a fresh CA must create them again.
-if ($ResetCa) { Remove-Item 'HKLM:\SOFTWARE\SECOTRON\AKV-KSP\CreatedKeys' -Recurse -ErrorAction SilentlyContinue }
+# Records of keys the provider generated (config.json "create") go too: a clean slate.
+if ($ResetCa) {
+  Remove-Item 'HKLM:\SOFTWARE\SECOTRON\AKV-KSP\CreatedKeys' -Recurse -ErrorAction SilentlyContinue
+  Remove-Item 'HKLM:\SOFTWARE\SECOTRON\AKV-KSP\GeneratedKeys' -Recurse -ErrorAction SilentlyContinue
+}
 # A DLL copied by an earlier non-MSI run: the MSI would keep a same-version file in place.
 if ($useMsi) { Remove-Item $dllPath -Force -ErrorAction SilentlyContinue }
 
@@ -623,6 +635,90 @@ Step 'The Event Log records provider activity (ids 100, 203, 410)' {
   Assert ($byId['203'][0].LevelDisplayName -eq 'Error') '203 should be an Error'
   Assert ($byId['410'][0].Message -match 'key: ') 'audit event does not name the key'
   Say ("events: " + (($byId.Keys | Sort-Object | ForEach-Object { "$_ x$($byId[$_].Count)" }) -join ', '))
+}
+
+# ---- key creation (config.json "create"): one step, in a child powershell.exe ------------
+# The provider reads config.json once per process and this process has already loaded it
+# (without "create": the CA stages below must refuse unlisted names, event 206). A child
+# powershell.exe gets a config that lets it create keys in the run's dedicated vault; the
+# original config.json is restored before anything else runs.
+$createFile = Join-Path $Root 'create-vault.json'
+$createVault = if (Test-Path $createFile) { "$((Get-Content $createFile -Raw | ConvertFrom-Json).vault)".TrimEnd('/') } else { '' }
+if ($SkipCreate) {
+  Say 'skipping key creation: -SkipCreate'
+} elseif (-not $createVault) {
+  Say 'skipping key creation: no create-vault.json in the package (CI only: enable_create_test)'
+} else {
+  Step 'Key creation: an RSA key created through CNG signs, decrypts (OAEP-256 / OAEP / PKCS#1) and is deleted in Key Vault' {
+    $name = "akvksp-create-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
+    $child = Join-Path $Root 'create-child.ps1'
+    @'
+param([string]$Provider, [string]$KeyName)
+$ErrorActionPreference = 'Stop'
+$C = 'System.Security.Cryptography'
+$p = New-Object "$C.CngKeyCreationParameters"
+$p.Provider = New-Object "$C.CngProvider" -ArgumentList $Provider
+$p.KeyCreationOptions = [System.Security.Cryptography.CngKeyCreationOptions]::MachineKey
+$p.KeyUsage = [System.Security.Cryptography.CngKeyUsages]::AllUsages
+$p.Parameters.Add((New-Object "$C.CngProperty" -ArgumentList 'Length', ([BitConverter]::GetBytes([int]2048)), ([System.Security.Cryptography.CngPropertyOptions]::None)))
+$key = [System.Security.Cryptography.CngKey]::Create([System.Security.Cryptography.CngAlgorithm]::Rsa, $KeyName, $p)
+$deleted = $false
+try {
+  $rsa = New-Object "$C.RSACng" -ArgumentList $key
+  # Reference from the exported public key: encryption and verification stay in software.
+  $ref = New-Object "$C.RSACng"
+  $ref.ImportParameters($rsa.ExportParameters($false))
+  $data = [Text.Encoding]::UTF8.GetBytes("akvksp create check $KeyName")
+  $h = [System.Security.Cryptography.HashAlgorithmName]::SHA256
+  $sig = $rsa.SignData($data, $h, [System.Security.Cryptography.RSASignaturePadding]::Pkcs1)
+  if (-not $ref.VerifyData($data, $sig, $h, [System.Security.Cryptography.RSASignaturePadding]::Pkcs1)) { throw 'the signature does not verify' }
+  foreach ($pad in @([System.Security.Cryptography.RSAEncryptionPadding]::OaepSHA256, [System.Security.Cryptography.RSAEncryptionPadding]::OaepSHA1, [System.Security.Cryptography.RSAEncryptionPadding]::Pkcs1)) {
+    $pt = $rsa.Decrypt($ref.Encrypt($data, $pad), $pad)
+    if ([Convert]::ToBase64String($pt) -ne [Convert]::ToBase64String($data)) { throw "the $pad round trip returned other data" }
+    "decrypted $pad"
+  }
+  $key.Delete(); $deleted = $true
+  'deleted'
+} finally {
+  # A failed assertion must not leave the Key Vault key and its HKLM record behind.
+  if (-not $deleted) { try { $key.Delete() } catch { "cleanup delete failed: $($_.Exception.Message)" } }
+  $key.Dispose()
+}
+$reopen = $null
+try { $reopen = [System.Security.Cryptography.CngKey]::Open($KeyName, (New-Object "$C.CngProvider" -ArgumentList $Provider), [System.Security.Cryptography.CngKeyOpenOptions]::MachineKey) } catch { }
+if ($reopen) { $reopen.Dispose(); throw "$KeyName still opens after the delete" }
+'AKVKSP-CREATE: OK'
+'@ | Set-Content -Encoding ASCII $child
+    $original = Get-Content $cfgFile -Raw
+    $t0 = (Get-Date).AddSeconds(-1)
+    try {
+      $cfg = $original | ConvertFrom-Json
+      $cfg | Add-Member -NotePropertyName create -NotePropertyValue ([pscustomobject]@{ 'powershell.exe' = [pscustomobject]@{ vault = $createVault; kty = @('RSA'); prefix = 'vmtest-' } }) -Force
+      $cfg | ConvertTo-Json -Depth 6 | Set-Content -Encoding ASCII $cfgFile
+      $r = Invoke-Native 'powershell.exe' @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $child, '-Provider', $ProviderName, '-KeyName', $name) 300
+    } finally {
+      [IO.File]::WriteAllText($cfgFile, $original)
+      Remove-Item $child -ErrorAction SilentlyContinue
+    }
+    foreach ($line in ($r.Output -split "`r?`n")) { if ($line.Trim()) { Say "  child: $line" } }
+    Assert ($r.Code -eq 0 -and $r.Output -match 'AKVKSP-CREATE: OK') "the child process failed (exit $($r.Code))"
+    Start-Sleep -Seconds 2
+    $ev = @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'SECOTRON-AKV-KSP'; Id = 209, 420; StartTime = $t0 } -MaxEvents 50 -ErrorAction SilentlyContinue |
+        Where-Object { $_.Message -match [regex]::Escape($name) })
+    $created = @($ev | Where-Object { $_.Id -eq 209 -and $_.Message -match '^Created' })
+    Assert ($created.Count -eq 1 -and $created[0].Message -match 'keyVaultKey: (\S+)') "expected one KeyCreated event (209) for $name, found $($created.Count)"
+    $kid = $Matches[1]
+    Assert ($kid.StartsWith("$createVault/keys/", [StringComparison]::OrdinalIgnoreCase)) "the key was created outside the dedicated vault: $kid"
+    Assert (@($ev | Where-Object { $_.Id -eq 209 -and $_.Message -match 'deleted through CNG and in Key Vault' }).Count -eq 1) "no KeyDeleted event (209) for $name"
+    $audit = @($ev | Where-Object { $_.Id -eq 420 })
+    Assert ($audit.Count -ge 3) "expected 3 decryption audit events (420), found $($audit.Count)"
+    $status = 200
+    try { [void](Invoke-RestMethod -Headers @{ Authorization = "Bearer $(Get-VaultToken)" } -Uri "${kid}?api-version=7.4") } catch { $status = Get-HttpStatus $_ }
+    Assert ($status -eq 404) "GET $kid answered HTTP $status after the delete, expected 404 (soft-deleted)"
+    $rec = (Get-ItemProperty 'HKLM:\SOFTWARE\SECOTRON\AKV-KSP\GeneratedKeys' -ErrorAction SilentlyContinue).$name
+    Assert (-not $rec) "the record of $name is still in HKLM\SOFTWARE\SECOTRON\AKV-KSP\GeneratedKeys"
+    Say "  $kid created, signed, 3 decryptions (events 420), deleted (404); config.json restored"
+  }
 }
 
 if (-not $SkipCa) {
