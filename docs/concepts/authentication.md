@@ -3,67 +3,63 @@ title: "Authentication"
 description: "Managed identity, Azure Arc-enabled servers and service principals: how the provider gets a token."
 ---
 
+How the provider gets an Entra ID token for Key Vault. Use a **managed identity**; a service
+principal only when neither an Azure VM nor Azure Arc is an option.
+
+| Server | Method | Credential on the server | Status |
+| --- | --- | --- | --- |
+| Azure VM | Managed identity, system-assigned (default) | none | ✅ tested, recommended |
+| Azure VM | Managed identity, user-assigned (`auth.client_id`) | none | 🧪 [testers wanted](../testers-wanted.md) |
+| Elsewhere | [Azure Arc](#azure-arc-enabled-servers-testers-wanted) managed identity | none | 🧪 [testers wanted](../testers-wanted.md) |
+| Elsewhere | [Service principal](#service-principal-discouraged): certificate or LSA secret | yes | ✅ tested on an Azure VM (manual script), discouraged |
+
 ![Authentication: with a managed identity the CA VM gets its token from IMDS or the Arc agent and signs in Key Vault with no secret on the server (recommended); with a service principal a CA server outside Azure gets its token from Entra ID with a certificate or secret that lives on the server (discouraged)](../diagrams/auth-options.light.svg#gh-light-mode-only)
 ![Authentication: with a managed identity the CA VM gets its token from IMDS or the Arc agent and signs in Key Vault with no secret on the server (recommended); with a service principal a CA server outside Azure gets its token from Entra ID with a certificate or secret that lives on the server (discouraged)](../diagrams/auth-options.dark.svg#gh-dark-mode-only)
 
-*Managed identity (recommended) vs service principal (discouraged).*
-
 ## Managed identity (recommended)
 
-No credential exists on the server; Azure rotates everything. The token comes from the Instance
-Metadata Service (`169.254.169.254`, never proxied), is cached and refreshed 5 minutes before
-expiry. Prefer the **system-assigned** identity (tested): it lives and dies with the VM and
-cannot be attached anywhere else. With several user-assigned identities on the VM, set
-`auth.client_id` (user-assigned identities: [testers wanted](../testers-wanted.md)).
+Token from IMDS (`169.254.169.254`, never proxied), refreshed 5 minutes before expiry. Prefer
+**system-assigned** (it lives and dies with the VM); for a user-assigned one set `auth.client_id`.
 
 ## Azure Arc-enabled servers ([testers wanted](../testers-wanted.md))
 
-For CA servers on-premises or in other clouds, onboarded to
-[Azure Arc](https://learn.microsoft.com/azure/azure-arc/servers/managed-identity-authentication):
-the server's system-assigned managed identity, so again no credential to manage. Implemented and
-unit-tested, **not yet validated on a real Arc server**: please
-[report how it goes](../testers-wanted.md).
+Servers onboarded to [Azure Arc](https://learn.microsoft.com/azure/azure-arc/servers/managed-identity-authentication)
+use their system-assigned identity. Unit-tested, **not yet validated on a real Arc server**.
 
 ```json
 { "keys": { "SECOTRON Root CA R1": "https://kv-pki.vault.azure.net/keys/secotron-root-ca-r1/<version>" },
   "auth": { "method": "managed_identity", "source": "arc" } }
 ```
 
-With the default `"source": "auto"` the provider uses Arc whenever the Connected Machine agent
-has set the **machine** environment variable `IDENTITY_ENDPOINT`. Grant the role on the key to
-the Arc server's identity (its name is the server name). How a token is obtained, and what the
-provider checks:
+The default `"source": "auto"` picks Arc when the **machine** variable `IDENTITY_ENDPOINT` is set.
+Grant the role on the key to the Arc server's identity (named after the server).
 
-- The endpoint is read from `HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment`
-  (the process environment is ignored) and must be exactly `http://localhost:40342` or
-  `http://127.0.0.1:40342` with the token path; the provider always connects to `127.0.0.1`,
-  never through a proxy, never following redirects, within the 45 s operation limit.
-- The agent answers the first request with a challenge naming a key file. The provider only
-  reads a regular file (no link or junction) named `<id>.key`, at most 4 KB, directly in
-  `%ProgramData%\AzureConnectedMachineAgent\Tokens` (ProgramData from the known-folder API, the
-  resolved path checked again after opening). The file content is sent back to the agent once
-  and never logged.
-- Only SYSTEM, Administrators and members of the *Hybrid agent extension applications* group can
-  read that folder. AD CS (SYSTEM) can; another account in `allowed_callers`, such as an Online
-  Responder running as NETWORK SERVICE, cannot get a token on an Arc server.
-- Arc supports only the **system-assigned** identity: `client_id` with `"source": "arc"` is
-  refused.
-- Anyone who can run code as an administrator on the Arc server, or run extensions or commands
-  on it through Azure, can sign with the CA key: treat the Arc server and its Azure resource as
-  **Tier 0**, as for a VM.
+> **Note** Admins on the Arc server, and Azure roles that can run extensions or commands on it,
+> can sign with the CA key: treat the server and its Azure resource as **Tier 0**.
+
+<details>
+<summary>How the Arc token is obtained</summary>
+
+- Endpoint read from `HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment` only;
+  must be `http://localhost:40342` or `http://127.0.0.1:40342` plus the token path. Always
+  `127.0.0.1`, no proxy, no redirects, within the 45 s operation limit.
+- The agent's challenge names a key file: read only as a regular file (no link or junction)
+  `<id>.key`, at most 4 KB, directly in `%ProgramData%\AzureConnectedMachineAgent\Tokens`
+  (path re-checked after opening), sent back once, never logged.
+- That folder is readable by SYSTEM, Administrators and *Hybrid agent extension applications*
+  only: AD CS (SYSTEM) gets a token; an Online Responder as NETWORK SERVICE does not.
+- System-assigned only: `client_id` with `"source": "arc"` is refused.
+
+</details>
 
 ## Service principal (discouraged)
 
-For CA servers outside Azure (on-premises, other clouds) where [Azure Arc](#azure-arc-enabled-servers-testers-wanted)
-is not an option. Tested with a throwaway app registration on an Azure VM; on-premises
-servers: [testers wanted](../testers-wanted.md).
-**We advise against it**: a credential that can sign with your CA key now lives on the CA
-server, and its rotation is your job. If you must:
+A credential that can sign with your CA key lives on the server, and you rotate it.
 
 | Credential | How | Prefer? |
 | --- | --- | --- |
-| **Certificate** in `LocalMachine\My` | The provider signs a 10-minute JWT client assertion (RS256, SHA-256 certificate thumbprint `x5t#S256`) with the certificate's CNG private key. Mark the key non-exportable, or keep it in the TPM (`Microsoft Platform Crypto Provider`) | ✅ yes |
-| **Client secret** | Stored in **LSA private data** (`L$SECOTRON_AKV_KSP_<client id>`) by `secotron-akv-ksp set-secret`; readable by SYSTEM and administrators only, never in `config.json` | only if you cannot use a certificate |
+| **Certificate** in `LocalMachine\My` | its CNG key (TPM: `Microsoft Platform Crypto Provider`) signs a 10-minute JWT assertion (RS256, `x5t#S256`) | ✅ yes |
+| **Client secret** | LSA private data `L$SECOTRON_AKV_KSP_<client id>`; admins and SYSTEM only, never in `config.json` | only without a certificate |
 
 ```json
 { "keys": { "SECOTRON Root CA R1": "https://kv-pki.vault.azure.net/keys/secotron-root-ca-r1/<version>" },
@@ -72,38 +68,38 @@ server, and its rotation is your job. If you must:
             "certificate_thumbprint": "<40 hex chars>" } }
 ```
 
-Best: create the key on the server in the TPM (`Microsoft Platform Crypto Provider`) and register
-only the public certificate with the app. Otherwise import a PFX with a **CNG** key (legacy
-CryptoAPI keys are not supported), non-exportable; `certutil` prompts for the password, so it
-never lands in the shell history. Delete the PFX afterwards:
+`tenant_id`: GUID or verified domain; thumbprints may contain spaces.
+
+1. **Certificate**: best, a TPM key with only the certificate registered with the app; or a PFX
+   with a **CNG** key (not legacy CryptoAPI), imported non-exportable. Only LocalSystem (AD CS)
+   needs access.
 
 ```text
 certutil -csp "Microsoft Software Key Storage Provider" -importPFX My .\ca-sp.pfx NoExport
 Remove-Item .\ca-sp.pfx
 ```
 
-AD CS runs as LocalSystem, which can already use keys in `LocalMachine\My`; grant nobody else
-access. Thumbprints may contain spaces as copied from certlm.msc.
-
-For a secret (elevated; read from stdin, never from the command line):
+2. **Or a secret** (elevated, from stdin), then `"client_secret": "lsa"` in `auth`:
 
 ```text
 secotron-akv-ksp set-secret <app id>          # prompts; or pipe it in
 secotron-akv-ksp remove-secret <app id>       # when rotating away from secrets
 ```
 
-and set `"client_secret": "lsa"` in the `auth` block. `tenant_id` is the directory GUID or a
-verified domain, `client_id` the application GUID. Sovereign clouds ([testers wanted](../testers-wanted.md)): set `authority_host` to
+**Sovereign clouds** ([testers wanted](../testers-wanted.md)): `authority_host` =
 `https://login.microsoftonline.us`, `https://login.chinacloudapi.cn` or
 `https://login.partner.microsoftonline.cn`; other hosts are refused.
 
-Hardening when using a service principal:
+<details>
+<summary>Hardening a service principal</summary>
 
-- The app registration gets the signing role **on the CA key only**, nothing else.
-- No app owners; an [app management policy](https://learn.microsoft.com/graph/api/resources/applicationauthenticationmethodpolicy)
-  that blocks password credentials on it; alert on credential changes to the app and its
-  service principal (Entra audit log: *Update application – Certificates and secrets management*).
-- Entra ID: a [workload identity Conditional Access policy](https://learn.microsoft.com/entra/identity/conditional-access/workload-identity)
-  (named locations; needs Workload Identities Premium) and alerts on sign-ins from elsewhere.
-- Short certificate lifetime. Rotate with overlap: add the new certificate to the app, import it,
-  update the thumbprint, restart `certsvc`, then remove the old one from the app.
+- Signing role **on the CA key only**; no app owners.
+- An [app management policy](https://learn.microsoft.com/graph/api/resources/applicationauthenticationmethodpolicy)
+  blocking password credentials; alerts on credential changes (Entra audit log: *Update
+  application – Certificates and secrets management*).
+- A [workload identity Conditional Access policy](https://learn.microsoft.com/entra/identity/conditional-access/workload-identity)
+  (named locations; Workload Identities Premium) and alerts on sign-ins from elsewhere.
+- Short certificate lifetime; rotate with overlap: add the new certificate to the app, import it,
+  update the thumbprint, restart `certsvc`, remove the old one.
+
+</details>
