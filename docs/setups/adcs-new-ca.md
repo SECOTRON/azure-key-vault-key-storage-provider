@@ -3,27 +3,22 @@ title: "New AD CS root or issuing CA"
 description: "Install a standalone or enterprise, root or subordinate AD CS certification authority on a Key Vault key."
 ---
 
-Install a new certification authority whose signing key lives in Key Vault. The
-[quick start](../get-started/quickstart.md) is the shortest version of this guide (a standalone
-root CA); this page adds subordinate and enterprise CAs.
+A new AD CS CA (root or subordinate, standalone or enterprise) whose signing key lives in Key Vault.
+For a standalone root, the [quick start](../get-started/quickstart.md) is shorter.
 
 ## Prerequisites
 
-- Windows Server 2019, 2022 or 2025 with the AD CS role binaries
-  (`Install-WindowsFeature ADCS-Cert-Authority`), see [requirements](../get-started/requirements.md).
-- An Azure identity for the server: the VM's **system-assigned managed identity** (recommended),
-  an Azure Arc-enabled server's identity, or a service principal, see
-  [authentication](../concepts/authentication.md).
-- A vault set up as in [vault setup](../security/vault-setup.md): Premium (HSM keys), RBAC,
-  purge protection, private endpoint.
-- A CA name following the [naming convention](../concepts/ca-naming.md), for example
-  **SECOTRON Root CA R1** (key `secotron-root-ca-r1`) or **SECOTRON IM SSL CA X1**.
-- The provider installed from the MSI ([quick start step 3](../get-started/quickstart.md)).
+| Need | See |
+| --- | --- |
+| Windows Server 2019/2022/2025, `Install-WindowsFeature ADCS-Cert-Authority` | [requirements](../get-started/requirements.md) |
+| Identity: managed identity (recommended), Arc or service principal | [authentication](../concepts/authentication.md) |
+| Premium vault: RBAC, purge protection, private endpoint | [vault setup](../security/vault-setup.md) |
+| CA name, e.g. **SECOTRON Root CA R1** (key `secotron-root-ca-r1`) | [naming](../concepts/ca-naming.md) |
+| Provider installed | [quick start step 3](../get-started/quickstart.md) |
 
 ## Key Vault and roles
 
-Create the key in Key Vault, with only the `sign` operation, and give the server's identity the
-signing role **on that key**:
+Key with only `sign`; role **on the key**:
 
 ```bash
 az keyvault key create --vault-name kv-pki --name secotron-root-ca-r1 --kty RSA-HSM --size 4096 --ops sign
@@ -32,25 +27,23 @@ az role assignment create --role "Key Vault Crypto User" --assignee-object-id <v
   --scope "$(az keyvault show -n kv-pki --query id -o tsv)/keys/secotron-root-ca-r1"
 ```
 
-Key types: RSA 2048 / 4096 and EC P-256 are tested; RSA 3072, P-384 and P-521
-[need testers](../testers-wanted.md). A busy issuing CA is better off with RSA 2048 or P-256
-than RSA 4096, see [Key Vault limits](../concepts/key-vault-limits.md).
+Tested: RSA 2048 / 4096, EC P-256 (others: [🧪 testers wanted](../testers-wanted.md)). Busy
+issuing CA: prefer RSA 2048 or P-256 ([Key Vault limits](../concepts/key-vault-limits.md)).
 
 ## Configuration
 
-Map the CA name (the key container name AD CS uses) to the Key Vault key, **with its version**,
-in `%ProgramData%\SECOTRON\AKV-KSP\config.json`:
+Map the CA name (the key container name) to the versioned key URI in
+`%ProgramData%\SECOTRON\AKV-KSP\config.json` ([settings](../reference/configuration.md)):
 
 ```json
 { "keys": { "SECOTRON Root CA R1": "https://kv-pki.vault.azure.net/keys/secotron-root-ca-r1/<version>" } }
 ```
 
-Then check it: `secotron-akv-ksp status` returns 0 (registration and provider order; it does not contact Key Vault). All settings:
-[configuration reference](../reference/configuration.md).
+`secotron-akv-ksp status` must return 0.
 
 ## Steps
 
-**Standalone root CA**, as in the quick start:
+**Standalone root CA.** EC key: `ECDSA_P256#` (or `ECDSA_P384#`, `ECDSA_P521#`) instead of `RSA#`.
 
 ```powershell
 Install-AdcsCertificationAuthority -CAType StandaloneRootCA `
@@ -58,11 +51,8 @@ Install-AdcsCertificationAuthority -CAType StandaloneRootCA `
   -KeyContainerName "SECOTRON Root CA R1" -HashAlgorithmName SHA256 -ValidityPeriod Years -ValidityPeriodUnits 20 -Force
 ```
 
-For an EC key the provider prefix is `ECDSA_P256#` (or `ECDSA_P384#`, `ECDSA_P521#`) instead of
-`RSA#`.
-
-**Standalone subordinate (issuing) CA**: setup writes a request for the parent CA instead of a
-certificate. Error 398 ("installation is incomplete") is expected until you install the answer:
+**Standalone subordinate CA.** Setup writes a request; error 398 ("installation is incomplete")
+is expected until you install the answer.
 
 ```powershell
 Install-AdcsCertificationAuthority -CAType StandaloneSubordinateCA `
@@ -71,18 +61,16 @@ Install-AdcsCertificationAuthority -CAType StandaloneSubordinateCA `
   -OutputCertRequestFile C:\ca-request.req -Force
 ```
 
-Have the parent CA sign `C:\ca-request.req`, then install its answer and start the CA:
+Have the parent CA sign `C:\ca-request.req`, then:
 
 ```powershell
 certutil -installcert C:\ca-certificate.cer
 Start-Service certsvc
 ```
 
-**Enterprise CA** (`-CAType EnterpriseRootCA` or `EnterpriseSubordinateCA`, run as an
-Enterprise Admin). The CA exchange key (key archival, CA exchange certificate) is created by the
-provider under `EncryptionCSP`. CA setup puts the CA signing provider there too, so with this
-provider AD CS would ask it to create the exchange key, which it refuses with event 206 (the CA
-service is not listed under `create`). Right after setup, move the exchange key to the Microsoft software provider:
+**Enterprise CA** (`-CAType EnterpriseRootCA` / `EnterpriseSubordinateCA`, as Enterprise Admin;
+✅ lab-tested quarterly; production forests: [🧪 testers wanted](../testers-wanted.md)). Right
+after setup, move the CA exchange key to the software provider:
 
 ```powershell
 certutil -setreg ca\EncryptionCSP\Provider "Microsoft Software Key Storage Provider"
@@ -90,8 +78,13 @@ Restart-Service certsvc
 certutil -CAInfo xchg              # the CA exchange certificate, signed by the Key Vault CA key
 ```
 
-Enterprise CAs are lab-tested quarterly in a throwaway forest; production forests:
-[testers wanted](../testers-wanted.md).
+<details>
+<summary>Why the exchange key move</summary>
+
+AD CS creates the CA exchange key on the `EncryptionCSP` provider, which setup sets to the signing
+provider. This provider refuses (event 206): the CA service is not listed under `create`.
+
+</details>
 
 ## Verify
 
@@ -100,18 +93,13 @@ certutil -crl                      # publishes a CRL: one Key Vault sign call
 certutil -verifykeys               # every CA certificate matches its key
 ```
 
-Compare the CA certificate's public key with `az keyvault key show --id <key URI> --query key.n`,
-issue a test certificate, and check the provider's events
-([events](../reference/events.md)): event 100 on load, no 2xx/3xx/4xx errors.
+Issue a test certificate; [events](../reference/events.md): 100 on load, no 2xx/3xx/4xx.
 
 ## Rollback
 
-Nothing is lost in Key Vault: the provider never deletes keys listed in `config.json`. To take a CA off the provider
-before it has issued anything, uninstall it (`Uninstall-AdcsCertificationAuthority -Force`)
-and reinstall on another provider. A CA that has issued certificates keeps its key: it cannot
-move to a software key without exporting it, which Key Vault does not allow for a
-non-exportable key. Plan the key's home before production use; to move an existing CA the other
-way, see [migrate an existing CA](adcs-migrate-existing-ca.md).
+- Nothing issued yet: `Uninstall-AdcsCertificationAuthority -Force`, reinstall on another provider.
+- Certificates issued: the CA keeps its non-exportable Key Vault key (never deleted by the provider).
 
-To stop all signing **immediately** (compromise), disable the key:
-`az keyvault key set-attributes --vault-name kv-pki --name secotron-root-ca-r1 --enabled false`.
+> **Note**
+> Compromise: stop all signing **immediately** by disabling the key:
+> `az keyvault key set-attributes --vault-name kv-pki --name secotron-root-ca-r1 --enabled false`.

@@ -3,46 +3,39 @@ title: "AD FS token signing"
 description: "Keep the AD FS token-signing key in Key Vault: no Golden SAML key to steal, one key for every farm node."
 ---
 
-A stolen token-signing key lets an attacker sign tokens for any user (Golden SAML). With the key
-in Key Vault there is nothing to steal from the AD FS servers' DPAPI store, and every farm node
-uses the same key without copying it.
+Put the AD FS token-signing key in Key Vault: no Golden SAML key on the servers, one key for every
+farm node.
 
-**Status: 🧪 testers wanted.** Passes in the Enterprise CA lab test (one-node farm, WID, Windows
-Server 2022), with the federation metadata signature verified against Key Vault's public key.
-Real farms: [please report](../testers-wanted.md).
+**Status: 🧪 lab-tested** (one-node WID farm, 2022). Real farms: [🧪 testers wanted](../testers-wanted.md).
 
 ## Prerequisites
 
-- An AD FS farm (Windows Server 2019, 2022 or 2025) running as a **gMSA**.
-- The provider installed on **every** farm node.
-- A **Domain Admin** session on the primary node for the AD FS cmdlets (they read AD FS's key
-  container in Active Directory; as SYSTEM they fail with `0x8007200A`).
-- A plan for availability: every sign-in needs Key Vault (see the caveats below).
+- AD FS farm (2019/2022/2025) running as a **gMSA**; the provider on **every** node.
+- A **Domain Admin** session on the primary node (as SYSTEM the cmdlets fail with `0x8007200A`).
+- Highly available Key Vault ([Caveats](#caveats)).
 
 ## Key Vault and roles
 
-Create an RSA key (`--ops sign`; RSA 2048 for busy farms, see
-[Key Vault limits](../concepts/key-vault-limits.md)) and give each node's identity the signing
-role on that key, as for a [CA key](adcs-new-ca.md#key-vault-and-roles).
+An RSA key (`--ops sign`; RSA 2048 for busy farms: [limits](../concepts/key-vault-limits.md));
+each node's identity gets the signing role on it, as for a [CA key](adcs-new-ca.md#key-vault-and-roles).
 
 ## Configuration
 
-List the key under `keys`, for example `"ADFS Token Signing T1"`, and add the SID of the AD FS
-service account (the gMSA: `(Get-ADServiceAccount <name>).SID`) to `allowed_callers`:
+On **every** node:
+
+1. Key plus the gMSA's SID (`(Get-ADServiceAccount <name>).SID`) in `allowed_callers`:
 
 ```json
 { "keys": { "ADFS Token Signing T1": "https://kv-pki.vault.azure.net/keys/adfs-token-signing-t1/<version>" },
   "allowed_callers": [ "<gMSA SID>" ] }
 ```
 
-Give the gMSA read access to the configuration folder
-(`icacls "$env:ProgramData\SECOTRON\AKV-KSP" /grant "*<SID>:(OI)(CI)RX"`) and restart AD FS
-(`Restart-Service adfssrv`): a running process keeps the configuration it loaded, and refuses
-the gMSA with event 207. Do this on every farm node.
+2. Grant the gMSA read on the folder: `icacls "$env:ProgramData\SECOTRON\AKV-KSP" /grant "*<SID>:(OI)(CI)RX"`.
+3. `Restart-Service adfssrv` (until then it refuses the gMSA with event 207).
 
 ## Steps
 
-1. On one node, create a self-signed token-signing certificate on that key:
+1. On one node, `certreq -new -machine adfs.inf adfs.cer`; import `adfs.cer` on the other nodes:
 
    ```text
    [NewRequest]
@@ -58,9 +51,7 @@ the gMSA with event 207. Do this on every farm node.
    ValidityPeriodUnits = 1
    ```
 
-   `certreq -new -machine adfs.inf adfs.cer` (create it once, then import the same certificate
-   on the other nodes: the key is the same Key Vault key).
-2. On the primary node, as a Domain Admin:
+2. On the primary node, as Domain Admin (tell relying parties first, or let them read the metadata):
 
    ```powershell
    Set-AdfsProperties -AutoCertificateRollover $false
@@ -68,32 +59,35 @@ the gMSA with event 207. Do this on every farm node.
    Set-AdfsCertificate -CertificateType Token-Signing -Thumbprint <thumbprint> -IsPrimary
    ```
 
-   Tell your relying parties about the new certificate (or let them read the federation
-   metadata) before you make it primary.
-
-The **token-decrypting** certificate stays on a software key: [RSA decryption](rsa-decryption.md)
-through Key Vault works (lab-tested with .NET `RSACng`) but is not tested with AD FS yet,
-[testers wanted](../testers-wanted.md).
+The **token-decrypting** certificate stays on a software key (AD FS with
+[RSA decryption](rsa-decryption.md): untested).
 
 ## Verify
 
-`Get-AdfsCertificate -CertificateType Token-Signing` shows the new certificate as primary. Fetch
-`https://<federation service name>/FederationMetadata/2007-06/FederationMetadata.xml`: its
-signature must verify with the Key Vault key's public key. Sign in to a relying party, and check
-the provider's events on each node (no 207, 2xx or 4xx).
+- `Get-AdfsCertificate -CertificateType Token-Signing`: the new certificate is primary.
+- `https://<federation service name>/FederationMetadata/2007-06/FederationMetadata.xml` verifies
+  with the key's public key.
+- Relying-party sign-in works; no events 207, 2xx, 4xx.
 
 ## Rollback
 
-Make the previous token-signing certificate primary again
-(`Set-AdfsCertificate -CertificateType Token-Signing -Thumbprint <old thumbprint> -IsPrimary`),
-or turn automatic rollover back on (`Set-AdfsProperties -AutoCertificateRollover $true`), and
-tell your relying parties. Then remove the Key Vault certificate with `Remove-AdfsCertificate`.
+<details><summary>Old certificate back to primary</summary>
+
+`Set-AdfsCertificate -CertificateType Token-Signing -Thumbprint <old thumbprint> -IsPrimary` (or
+`Set-AdfsProperties -AutoCertificateRollover $true`), tell relying parties, then
+`Remove-AdfsCertificate` the Key Vault certificate.
+
+</details>
 
 ## Caveats
 
+- **Availability:** Key Vault down = no sign-ins. Private endpoint; alert on events 200, 201.
+- **Experimental** until proven on real farms.
+
+<details><summary>Why experimental; SYSTEM</summary>
+
 Microsoft's [KeySpec article](https://learn.microsoft.com/windows-server/identity/ad-fs/technical-reference/ad-fs-and-keyspec-property)
-lists CNG keys for the SSL certificate only, while HSM vendors document CNG token-signing keys:
-this is why AD FS is experimental here until it has passed on real farms. Every sign-in needs
-Key Vault: if the vault is unreachable, nobody can sign in, so use a private endpoint and alert
-on events 200 and 201. An attacker with SYSTEM on an AD FS server can still *use* the key while
-they are there; they just cannot take it with them.
+lists CNG keys for the SSL certificate only (HSM vendors document CNG token-signing keys).
+SYSTEM on a node can *use* the key while there, never take it away.
+
+</details>
