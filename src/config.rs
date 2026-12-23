@@ -7,6 +7,10 @@ use std::collections::HashMap;
 /// { "keys": { "MyCA": "https://myvault.vault.azure.net/keys/ca-key/abc123" },
 ///   "managed_identity_client_id": "optional, for a user-assigned identity" }
 /// ```
+///
+/// Unknown top-level fields are ignored so that a config.json keeps loading (and the CA keeps
+/// signing) after an upgrade or with a typo, but they are kept in `unknown_fields` and
+/// reported as a warning (event 101), so a typo such as `allowed_caller` does not go unseen.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Config {
     pub keys: HashMap<String, String>,
@@ -33,7 +37,21 @@ pub struct Config {
     /// (listing processes is recommended). Off unless present. See `CreatePolicy`.
     #[serde(default)]
     pub create: HashMap<String, CreatePolicy>,
+    /// Top-level fields of the file this provider does not know, sorted (filled by `parse`).
+    #[serde(skip)]
+    pub unknown_fields: Vec<String>,
 }
+
+/// Every top-level field `Config` reads.
+const KNOWN_FIELDS: [&str; 7] = [
+    "keys",
+    "new_keys",
+    "managed_identity_client_id",
+    "diagnostics",
+    "auth",
+    "allowed_callers",
+    "create",
+];
 
 /// Where and how a listed process creates keys: `NCryptFinalizeKey` of a new persisted key
 /// under a name that is not in `keys` / `new_keys` creates a key in `vault` (`keys/create`),
@@ -150,7 +168,8 @@ pub struct Diagnostics {
     /// Write warnings and errors (and the load event) to the Windows Event Log.
     #[serde(default = "yes")]
     pub event_log: bool,
-    /// Also write one event per signing operation (id 410). Off by default.
+    /// Also write one event per signing operation (id 410) and per decryption (id 420).
+    /// Off by default.
     #[serde(default)]
     pub audit: bool,
     /// Trace every provider call (id 500). For troubleshooting an integration; noisy.
@@ -182,7 +201,39 @@ pub const MAX_KEY_NAME: usize = 255;
 impl Config {
     pub fn parse(json: &str) -> Result<Self, serde_json::Error> {
         // Notepad and Windows PowerShell write UTF-8 files with a BOM; JSON parsers reject it.
-        serde_json::from_str(json.trim_start_matches('\u{feff}'))
+        let value: serde_json::Value = serde_json::from_str(json.trim_start_matches('\u{feff}'))?;
+        let mut unknown: Vec<String> = value
+            .as_object()
+            .map(|o| {
+                o.keys()
+                    .filter(|k| !KNOWN_FIELDS.contains(&k.as_str()))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        unknown.sort();
+        let mut c: Self = serde_json::from_value(value)?;
+        c.unknown_fields = unknown;
+        Ok(c)
+    }
+
+    /// The warning for unknown top-level fields (event 101), if there are any. Field names
+    /// come from the file, so they are sanitised.
+    pub fn unknown_fields_warning(&self) -> Option<String> {
+        if self.unknown_fields.is_empty() {
+            return None;
+        }
+        let names: Vec<String> = self
+            .unknown_fields
+            .iter()
+            .map(|f| format!("{:?}", crate::diag::sanitize(f)))
+            .collect();
+        Some(format!(
+            "config.json: unknown setting{} {} ignored; check the spelling (known settings: {}).",
+            if names.len() == 1 { "" } else { "s" },
+            names.join(", "),
+            KNOWN_FIELDS.join(", ")
+        ))
     }
 
     /// Parses and validates a configuration file's contents.
@@ -235,6 +286,21 @@ impl Config {
             .filter_map(|u| crate::keyvault::KeyRef::parse(u, false).ok())
             .map(|k| k.host().to_string())
             .collect();
+        // Processes match case-insensitively, so two spellings of one name would make the
+        // policy that applies depend on HashMap order.
+        let mut seen: Vec<String> = Vec::new();
+        let mut names: Vec<&String> = self.create.keys().collect();
+        names.sort();
+        for process in names {
+            let folded = process.to_ascii_lowercase();
+            if seen.contains(&folded) {
+                return Err(format!(
+                    "create: {process:?} is listed more than once (process names are \
+                     case-insensitive)"
+                ));
+            }
+            seen.push(folded);
+        }
         for (process, p) in &self.create {
             let at = |why: String| format!("create: {process:?}: {why}");
             if process == "*" {
@@ -674,6 +740,13 @@ mod tests {
         );
         // Off unless configured.
         assert!(Config::load(r#"{"keys":{}}"#).unwrap().create.is_empty());
+        // The same process twice in different case would make the policy nondeterministic.
+        let e = Config::load(
+            r#"{"keys":{},"create":{"dns.exe":{"vault":"https://kv-a.vault.azure.net","kty":["RSA"]},
+            "DNS.EXE":{"vault":"https://kv-b.vault.azure.net","kty":["EC"]}}}"#,
+        )
+        .unwrap_err();
+        assert!(e.contains("more than once"), "{e}");
 
         let with = |entry: &str| {
             Config::load(&format!(
@@ -751,6 +824,12 @@ mod tests {
             let c = Config::load(&std::fs::read_to_string(&p).unwrap())
                 .unwrap_or_else(|e| panic!("{}: {e}", p.display()));
             assert!(
+                c.unknown_fields.is_empty(),
+                "{}: {:?}",
+                p.display(),
+                c.unknown_fields
+            );
+            assert!(
                 !c.keys.is_empty() || !c.create.is_empty(),
                 "{}",
                 p.display()
@@ -758,6 +837,71 @@ mod tests {
             n += 1;
         }
         assert!(n >= 8);
+    }
+
+    #[test]
+    fn unknown_top_level_fields_load_with_a_warning() {
+        // A typo must not stop the provider (and the CA) after an upgrade: it loads and warns.
+        let c = Config::load(
+            r#"{"keys":{"CA":"https://kv.vault.azure.net/keys/ca/1"},"allowed_caller":["S-1-5-20"],"zz\n":1}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            c.key_uri("CA"),
+            Some("https://kv.vault.azure.net/keys/ca/1")
+        );
+        assert_eq!(c.unknown_fields, ["allowed_caller", "zz\n"]);
+        let w = c.unknown_fields_warning().unwrap();
+        assert!(
+            w.starts_with(r#"config.json: unknown settings "allowed_caller", "zz" ignored; check the spelling"#),
+            "{w}"
+        );
+        assert!(Config::load(r#"{"keys":{}}"#)
+            .unwrap()
+            .unknown_fields_warning()
+            .is_none());
+        // Unknown settings inside a create entry are still errors (see create_policy tests).
+    }
+
+    /// Every config.json example in the documentation still loads (fields are checked).
+    #[test]
+    fn every_documented_config_parses() {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else if p.extension().is_some_and(|x| x == "md") {
+                    out.push(p);
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files = vec![root.join("README.md")];
+        walk(&root.join("docs"), &mut files);
+        let mut n = 0;
+        for f in files {
+            let text = std::fs::read_to_string(&f).unwrap();
+            for block in text.split("```").skip(1).step_by(2) {
+                let body = block.split_once('\n').map_or("", |(_, b)| b);
+                let Ok(serde_json::Value::Object(o)) = serde_json::from_str(body) else {
+                    continue;
+                };
+                if !o.contains_key("keys") {
+                    continue;
+                }
+                let c =
+                    Config::parse(body).unwrap_or_else(|e| panic!("{}: {e}\n{body}", f.display()));
+                assert!(
+                    c.unknown_fields.is_empty(),
+                    "{}: {:?}",
+                    f.display(),
+                    c.unknown_fields
+                );
+                n += 1;
+            }
+        }
+        assert!(n >= 1, "no config.json examples found");
     }
 
     #[test]
