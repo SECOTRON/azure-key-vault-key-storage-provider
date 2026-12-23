@@ -29,14 +29,20 @@ pub struct FakeBackend {
     usages: HashMap<String, KeyUsage>,
     /// Every `decrypt` request: (uri, scheme, ciphertext).
     pub decrypts: Mutex<Vec<(String, DecryptScheme, Vec<u8>)>>,
+    /// Names (`<vault>/keys/<name>`) of deleted keys Key Vault still keeps (soft delete):
+    /// invisible to `find_key`, and creating the name again is a conflict.
+    pub soft_deleted: Mutex<Vec<String>>,
 }
 
 /// What the fake "decrypts" any ciphertext to.
 pub const PLAINTEXT: &[u8] = b"fake plaintext";
 
 const RSA2048: &[u8] = include_bytes!("../tests/fixtures/rsa2048.spki.der");
+const RSA3072: &[u8] = include_bytes!("../tests/fixtures/rsa3072.spki.der");
+const RSA4096: &[u8] = include_bytes!("../tests/fixtures/rsa4096.spki.der");
 const P256: &[u8] = include_bytes!("../tests/fixtures/p256.spki.der");
 const P384: &[u8] = include_bytes!("../tests/fixtures/p384.spki.der");
+const P521: &[u8] = include_bytes!("../tests/fixtures/p521.spki.der");
 
 impl FakeBackend {
     pub fn with_key(mut self, uri: &str, spki: &[u8]) -> Self {
@@ -127,11 +133,18 @@ impl SignBackend for FakeBackend {
         if self.no_delete {
             return Ok(false);
         }
-        self.named.lock().unwrap().retain(|_, k| k.kid != kid);
+        let mut named = self.named.lock().unwrap();
+        let gone: Vec<String> = named
+            .iter()
+            .filter(|(_, k)| k.kid == kid)
+            .map(|(n, _)| n.clone())
+            .collect();
+        named.retain(|_, k| k.kid != kid);
+        self.soft_deleted.lock().unwrap().extend(gone);
         Ok(true)
     }
 
-    /// Creates a key from the fixtures: RSA (always 2048 bits), P-256 or P-384.
+    /// Creates a key from the fixtures: RSA 2048/3072/4096, P-256, P-384 or P-521.
     fn create_key(
         &self,
         vault: &str,
@@ -148,21 +161,38 @@ impl SignBackend for FakeBackend {
         if self.fail_create {
             return Err(BackendError::Unavailable("vault unreachable".into()));
         }
-        let spki = match spec.crv {
-            None => RSA2048,
-            Some("P-256") => P256,
-            Some("P-384") => P384,
-            Some(c) => return Err(BackendError::Unsupported(format!("fake: no {c} fixture"))),
+        let id = format!("{vault}/keys/{name}");
+        if self.soft_deleted.lock().unwrap().contains(&id) {
+            // What Key Vault answers (HTTP 409) while a deleted key of that name is kept.
+            return Err(BackendError::Unavailable(format!(
+                "Key Vault returned 409: Conflict: Key {name} is currently in a deleted but \
+                 recoverable state, and its name cannot be reused; in this state, the key can \
+                 only be recovered or purged."
+            )));
+        }
+        let spki = match (spec.crv, spec.key_size) {
+            (None, Some(2048) | None) => RSA2048,
+            (None, Some(3072)) => RSA3072,
+            (None, Some(4096)) => RSA4096,
+            (Some("P-256"), _) => P256,
+            (Some("P-384"), _) => P384,
+            (Some("P-521"), _) => P521,
+            (c, bits) => {
+                return Err(BackendError::Unsupported(format!(
+                    "fake: no fixture for {c:?} {bits:?}"
+                )))
+            }
         };
         let k = NamedKey {
             kid: format!("{vault}/keys/{name}/v1"),
             spki: spki.to_vec(),
             tags: tags.iter().cloned().collect(),
+            usage: KeyUsage {
+                sign: spec.key_ops.contains(&"sign"),
+                decrypt: spec.key_ops.contains(&"decrypt"),
+            },
         };
-        self.named
-            .lock()
-            .unwrap()
-            .insert(format!("{vault}/keys/{name}"), k.clone());
+        self.named.lock().unwrap().insert(id, k.clone());
         Ok(k)
     }
 

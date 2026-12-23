@@ -73,6 +73,8 @@ pub struct NamedKey {
     /// DER SubjectPublicKeyInfo.
     pub spki: Vec<u8>,
     pub tags: std::collections::HashMap<String, String>,
+    /// What the key may do, from its `key_ops`.
+    pub usage: KeyUsage,
 }
 
 /// What to create: a Key Vault key type with an RSA size or an EC curve.
