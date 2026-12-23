@@ -43,6 +43,8 @@ The right to create keys exists only on a whole vault, so:
 - **Role** on that vault: [`KSP Key Creator`](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/blob/main/samples/roles/key-creator.json)
   (`keys/create/action`, `keys/read`, `keys/sign/action`, `keys/delete`). Add `keys/decrypt/action`
   only where created RSA keys must decrypt.
+- **Deleted keys stay recoverable**: a CNG delete is a soft delete; with purge protection on, the key
+  can be recovered during the retention period and nobody can purge it early.
 - **To keep every key**, remove `keys/delete`: a CNG delete then fails and changes nothing.
 - **Cost**: a Premium HSM key is billed per key version, and every rollover adds one
   ([cost](../concepts/cost.md)).
