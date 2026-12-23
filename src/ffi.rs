@@ -1259,7 +1259,8 @@ unsafe extern "system" fn delete_key(
 }
 
 // ---------------------------------------------------------------------------------------
-// Unsupported entry points: this provider only signs with keys created in Key Vault.
+// Unsupported entry points: keys live in Key Vault (import, export of private keys, key
+// agreement and provider properties are not offered).
 // ---------------------------------------------------------------------------------------
 
 macro_rules! unsupported {
@@ -1375,14 +1376,19 @@ mod tests {
     }
 
     fn env_with(config: &str) -> Env<'static> {
-        let guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        let backend = Arc::new(
+        env_with_backend(
+            config,
             FakeBackend::default()
                 .with_key("https://v/keys/rsa/1", RSA)
                 .with_key("https://v/keys/rsa-k1/1", RSA)
                 .with_key("https://v/keys/ec/1", P256)
                 .cached(),
-        );
+        )
+    }
+
+    fn env_with_backend(config: &str, backend: FakeBackend) -> Env<'static> {
+        let guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let backend = Arc::new(backend);
         let config = Config::parse(config).unwrap();
         runtime::set_override(Some((backend.clone(), config)));
         let mut p: *const NCRYPT_KEY_STORAGE_FUNCTION_TABLE = std::ptr::null();
@@ -2151,10 +2157,9 @@ mod tests {
         let (hp, _) = open(&e, "RsaCA");
         let sink = Arc::new(crate::diag::testing::Collect::default());
         let s = diag::with_local_sinks(vec![sink.clone()], || {
-            diag::set_audit(true);
-            let s = create(&e, hp, "RSA", Some("RsaCA(1)"), MACHINE_OVERWRITE).0;
-            diag::set_audit(false);
-            s
+            diag::testing::with_audit(true, || {
+                create(&e, hp, "RSA", Some("RsaCA(1)"), MACHINE_OVERWRITE).0
+            })
         });
         assert_eq!(s, NTE_NOT_SUPPORTED);
         let ev = sink.events();
@@ -2434,5 +2439,206 @@ mod tests {
             )
         };
         assert_eq!((r, n), (0, 256));
+    }
+
+    /// Verification and encryption run locally through BCrypt, so these need Windows.
+    #[cfg(windows)]
+    mod bcrypt {
+        use super::*;
+
+        // Test-only key pairs (tests/fixtures/test-only-*): real signatures made with openssl over
+        // SHA-256 of MESSAGE, so verification and encryption run through BCrypt for real.
+        const TEST_RSA: &[u8] = include_bytes!("../tests/fixtures/test-only-rsa2048.spki.der");
+        const TEST_RSA_SIG: &[u8] =
+            include_bytes!("../tests/fixtures/test-only-rsa2048.sha256.sig");
+        const TEST_P256: &[u8] = include_bytes!("../tests/fixtures/test-only-p256.spki.der");
+        /// ECDSA P-256 signature as r || s (the CNG format), not DER.
+        const TEST_P256_SIG: &[u8] = include_bytes!("../tests/fixtures/test-only-p256.sha256.sig");
+        const MESSAGE: &[u8] = b"SECOTRON AKV KSP test message";
+
+        fn env_test_keys() -> Env<'static> {
+            env_with_backend(
+                r#"{"keys":{"TestRsa":"https://v/keys/test-rsa/1","TestEc":"https://v/keys/test-ec/1"}}"#,
+                FakeBackend::default()
+                    .with_key("https://v/keys/test-rsa/1", TEST_RSA)
+                    .with_key("https://v/keys/test-ec/1", TEST_P256),
+            )
+        }
+
+        fn verify(e: &Env, key: &str, pad: *const c_void, sig: &[u8], flags: u32) -> i32 {
+            use sha2::{Digest, Sha256};
+            let digest = Sha256::digest(MESSAGE);
+            let (hp, hk) = open(e, key);
+            unsafe {
+                (e.t.VerifySignature.unwrap())(
+                    hp,
+                    hk,
+                    pad,
+                    digest.as_ptr(),
+                    digest.len() as u32,
+                    sig.as_ptr(),
+                    sig.len() as u32,
+                    flags,
+                )
+            }
+        }
+
+        #[test]
+        fn verify_signature_accepts_real_signatures_and_rejects_tampered_ones() {
+            use windows_sys::Win32::Foundation::NTE_BAD_SIGNATURE;
+            let e = env_test_keys();
+            let (_w, sha256) = pkcs1("SHA256");
+            let pad = &sha256 as *const _ as *const c_void;
+            assert_eq!(
+                verify(&e, "TestRsa", pad, TEST_RSA_SIG, BCRYPT_PAD_PKCS1),
+                0
+            );
+            let mut bad = TEST_RSA_SIG.to_vec();
+            bad[100] ^= 1;
+            assert_eq!(
+                verify(&e, "TestRsa", pad, &bad, BCRYPT_PAD_PKCS1),
+                NTE_BAD_SIGNATURE
+            );
+            assert_eq!(verify(&e, "TestEc", std::ptr::null(), TEST_P256_SIG, 0), 0);
+            let mut bad = TEST_P256_SIG.to_vec();
+            bad[40] ^= 1;
+            assert_eq!(
+                verify(&e, "TestEc", std::ptr::null(), &bad, 0),
+                NTE_BAD_SIGNATURE
+            );
+            // Verification never reaches Key Vault.
+            assert!(e.backend.calls.lock().unwrap().is_empty());
+        }
+
+        #[test]
+        fn encrypt_runs_locally_for_every_padding() {
+            let e = env_test_keys();
+            let (hp, hk) = open(&e, "TestRsa");
+            let encrypt = |input: &[u8], pad: *const c_void, flags: u32| {
+                let mut out = vec![0u8; 512];
+                let mut n = 0u32;
+                let s = unsafe {
+                    (e.t.Encrypt.unwrap())(
+                        hp,
+                        hk,
+                        input.as_ptr(),
+                        input.len() as u32,
+                        pad,
+                        out.as_mut_ptr(),
+                        out.len() as u32,
+                        &mut n,
+                        flags,
+                    )
+                };
+                out.truncate(n as usize);
+                (s, out)
+            };
+            let oaep = |hash: &[u16]| BCRYPT_OAEP_PADDING_INFO {
+                pszAlgId: hash.as_ptr(),
+                pbLabel: std::ptr::null_mut(),
+                cbLabel: 0,
+            };
+            let (sha256, sha1) = (to_wide("SHA256"), to_wide("SHA1"));
+            let (o256, o1) = (oaep(&sha256), oaep(&sha1));
+            let p256 = &o256 as *const _ as *const c_void;
+            let p1 = &o1 as *const _ as *const c_void;
+            let (s, a) = encrypt(b"session key", p256, NCRYPT_PAD_OAEP_FLAG);
+            assert_eq!((s, a.len()), (0, 256));
+            let (s, b) = encrypt(b"session key", p256, NCRYPT_PAD_OAEP_FLAG);
+            assert_eq!((s, b.len()), (0, 256));
+            assert_ne!(a, b, "OAEP is randomised");
+            let (s, c) = encrypt(b"session key", p1, NCRYPT_PAD_OAEP_FLAG);
+            assert_eq!((s, c.len()), (0, 256));
+            let (s, d) = encrypt(b"session key", std::ptr::null(), 2);
+            assert_eq!((s, d.len()), (0, 256));
+            // OAEP-SHA-256 fits at most 256 - 2*32 - 2 = 190 bytes in a 2048-bit key.
+            assert_eq!(encrypt(&[1; 190], p256, NCRYPT_PAD_OAEP_FLAG).0, 0);
+            assert_eq!(
+                encrypt(&[1; 191], p256, NCRYPT_PAD_OAEP_FLAG).0,
+                NTE_INVALID_PARAMETER
+            );
+            assert_eq!(
+                encrypt(&[1; 300], std::ptr::null(), 2).0,
+                NTE_INVALID_PARAMETER
+            );
+            // Encryption needs only the public key: Key Vault is never asked.
+            assert!(e.backend.decrypts.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn decrypt_into_a_too_small_buffer_reports_the_plaintext_length() {
+        let e = env();
+        let (hp, hk) = open(&e, "RsaCA");
+        let ct = [3u8; 256];
+        let mut out = [0u8; 4];
+        let mut n = 0u32;
+        let s = unsafe {
+            (e.t.Decrypt.unwrap())(
+                hp,
+                hk,
+                ct.as_ptr(),
+                256,
+                std::ptr::null(),
+                out.as_mut_ptr(),
+                out.len() as u32,
+                &mut n,
+                2,
+            )
+        };
+        assert_eq!(s, NTE_BUFFER_TOO_SMALL);
+        assert_eq!(n as usize, crate::fake::PLAINTEXT.len());
+        assert_eq!(out, [0; 4], "nothing written");
+        // The plaintext length is only known after Key Vault decrypted it, so the caller's
+        // retry with a large enough buffer costs a second Key Vault call.
+        assert_eq!(e.backend.decrypts.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn deleting_the_finalized_creation_handle_deletes_the_key() {
+        use windows_sys::Win32::Foundation::NTE_BAD_KEYSET;
+        let vault = "https://kv-dnssec-ffi-delete.vault.azure.net";
+        let config = serde_json::json!({
+            "keys": { "RsaCA": "https://v/keys/rsa/1" },
+            "create": { crate::provider::process_name(): { "vault": vault, "kty": ["EC"] } }
+        });
+        let e = env_with(&config.to_string());
+        // Unique to this test: the record of created keys is process-wide.
+        let guid = "{0D1E2F30-FFI0-4000-8000-000000000003}";
+        let (hp, _) = open(&e, "RsaCA");
+        let (s, hk) = create(&e, hp, "ECDSA_P256", Some(guid), NCRYPT_MACHINE_KEY_FLAG);
+        assert_eq!(s, 0);
+        assert_eq!(unsafe { (e.t.FinalizeKey.unwrap())(hp, hk, 0) }, 0);
+        let kid = format!(
+            "{vault}/keys/{}/v1",
+            crate::provider::key_vault_name("", guid)
+        );
+        assert!(e
+            .backend
+            .named
+            .lock()
+            .unwrap()
+            .values()
+            .any(|k| k.kid == kid));
+        // The same handle, without reopening by name.
+        assert_eq!(unsafe { (e.t.DeleteKey.unwrap())(hp, hk, 0) }, 0);
+        assert!(!e
+            .backend
+            .named
+            .lock()
+            .unwrap()
+            .values()
+            .any(|k| k.kid == kid));
+        let mut h = 0;
+        let name = to_wide(guid);
+        assert_eq!(
+            unsafe { (e.t.OpenKey.unwrap())(hp, &mut h, name.as_ptr(), 0, 0) },
+            NTE_BAD_KEYSET
+        );
+        // The handle is gone with the key.
+        assert_eq!(
+            unsafe { (e.t.FreeKey.unwrap())(hp, hk) },
+            NTE_INVALID_HANDLE
+        );
     }
 }
