@@ -105,8 +105,12 @@ SOAK_HOURS=1 scripts/ci/soak.sh start && sleep 3700 && scripts/ci/soak.sh collec
   `docs/get-started/quickstart.md`, `docs/operations/troubleshooting.md` or a `<!-- test: … -->`
   block of `docs/setups/adcs-migrate-existing-ca.md`? It is executed by `make docs-test` /
   `make migration-test` (and in the VM tests), so keep it runnable.
-- Update docs and diagrams (`docs/diagrams/*.drawio`,
-  export PNG with draw.io: `draw.io -x -f png -s 2 -b 20 -o x.png x.drawio`).
+- Update docs and diagrams. A diagram is `docs/diagrams/<name>.drawio` with two pages: draw only
+  the `dark` page, in the site palette (see `scripts/diagrams.py`), then `make diagrams` (draw.io
+  desktop CLI) rewrites the `light` page and exports `<name>.dark.svg` + `<name>.light.svg` with
+  Inter embedded. CI runs `make diagrams-check`. Pages show both, each in its own colour scheme:
+  `![alt](../diagrams/x.light.svg#gh-light-mode-only)` and
+  `![alt](../diagrams/x.dark.svg#gh-dark-mode-only)`.
 
 ## Documentation site
 

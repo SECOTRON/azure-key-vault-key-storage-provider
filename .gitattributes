@@ -10,3 +10,7 @@ Makefile text eol=lf
 *.der binary
 *.png binary
 *.drawio text eol=lf
+*.svg text eol=lf
+*.py text eol=lf
+*.sha256 text eol=lf
+*.woff2 binary
