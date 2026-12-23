@@ -1,0 +1,15 @@
+{
+  "Name": "KSP Key Decryptor",
+  "IsCustom": true,
+  "Description": "Read the public key of and decrypt with a Key Vault RSA key (RSA-OAEP-256, RSA-OAEP, RSA1_5) through the SECOTRON Azure Key Vault KSP. Encryption runs locally with the public key. No sign, encrypt, wrap, unwrap, create, update or delete. Assign at the scope of a single key whose key_ops include decrypt; add 'CA Key Signer' on the same key if it also signs.",
+  "Actions": [],
+  "NotActions": [],
+  "DataActions": [
+    "Microsoft.KeyVault/vaults/keys/read",
+    "Microsoft.KeyVault/vaults/keys/decrypt/action"
+  ],
+  "NotDataActions": [],
+  "AssignableScopes": [
+    "/subscriptions/00000000-0000-0000-0000-000000000000"
+  ]
+}

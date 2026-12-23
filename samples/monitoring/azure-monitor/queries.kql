@@ -13,7 +13,9 @@
 // (a) KSP warnings and errors by event ID over time (Event table, from the DCR)
 //     101 ConfigError, 200 KeyVaultUnavailable, 201 KeyVaultThrottled,
 //     202 KeyVaultAccessDenied, 203 KeyNotFound, 204 KeyNotConfigured,
-//     206 KeyCreationRefused, 300 TokenFailure, 400 SignFailed, 900 InternalError
+//     205 KeyVersionNotPinned, 206 KeyCreationRefused, 207 CallerNotAllowed,
+//     210 KeyCreateRefused, 211 KeyCreateFailed, 300 TokenFailure, 400 SignFailed,
+//     401 DecryptFailed, 900 InternalError
 Event
 | where TimeGenerated > ago(7d)
 | where EventLog == "Application" and Source == "SECOTRON-AKV-KSP"
@@ -83,3 +85,31 @@ customEvents
 | where cloud_RoleName == "secotron-akv-ksp" and name == "SignCompleted"
 | summarize signatures = count() by bin(timestamp, 1h), cloud_RoleInstance
 | render timechart
+
+
+// (f) Decryption latency and volume per scheme (App Insights)
+customEvents
+| where timestamp > ago(24h)
+| where cloud_RoleName == "secotron-akv-ksp" and name in ("DecryptCompleted", "DecryptFailed")
+| extend scheme = tostring(customDimensions.scheme), durationMs = toreal(customMeasurements.durationMs)
+| summarize decryptions = countif(name == "DecryptCompleted"), failures = countif(name == "DecryptFailed"),
+            p95 = percentileif(durationMs, 95, name == "DecryptCompleted") by scheme, cloud_RoleInstance
+
+
+// (g) Keys created, deleted, refused or failed (209/210/211) and CA renewals bound to a configured key (208)
+customEvents
+| where timestamp > ago(30d)
+| where cloud_RoleName == "secotron-akv-ksp"
+| where tostring(customDimensions.eventId) in ("208", "209", "210", "211")
+| project timestamp, cloud_RoleInstance, name, process = tostring(customDimensions.process),
+          keyVaultKey = tostring(customDimensions.keyVaultKey), key = tostring(customDimensions.key),
+          message = tostring(customDimensions.message)
+| order by timestamp desc
+
+
+// (g2) The same from the Event Log (Event table)
+Event
+| where TimeGenerated > ago(30d)
+| where Source == "SECOTRON-AKV-KSP" and EventID in (208, 209, 210, 211)
+| project TimeGenerated, Computer, EventID, EventLevelName, RenderedDescription
+| order by TimeGenerated desc

@@ -62,7 +62,7 @@
       "type": 3,
       "content": {
         "version": "KqlItem/1.0",
-        "query": "customEvents\n| where timestamp {TimeRange}\n| where cloud_RoleName == \"secotron-akv-ksp\"\n| summarize Signatures = countif(name == \"SignCompleted\"),\n            Failures = countif(tostring(customDimensions.level) == \"Error\"),\n            Throttled = countif(name == \"KeyVaultThrottled\"),\n            P95LatencyMs = round(percentileif(toreal(customMeasurements.durationMs), 95, name == \"SignCompleted\"), 1)\n| project Metric = pack_array(\"Signatures\", \"Failures\", \"Throttling events\", \"p95 latency (ms)\"),\n          Value = pack_array(Signatures, Failures, Throttled, P95LatencyMs)\n| mv-expand Metric to typeof(string), Value to typeof(real)",
+        "query": "customEvents\n| where timestamp {TimeRange}\n| where cloud_RoleName == \"secotron-akv-ksp\"\n| summarize Signatures = countif(name == \"SignCompleted\"),\n            Decryptions = countif(name == \"DecryptCompleted\"),\n            Failures = countif(tostring(customDimensions.level) == \"Error\"),\n            Throttled = countif(name == \"KeyVaultThrottled\"),\n            P95LatencyMs = round(percentileif(toreal(customMeasurements.durationMs), 95, name == \"SignCompleted\"), 1)\n| project Metric = pack_array(\"Signatures\", \"Decryptions\", \"Failures\", \"Throttling events\", \"p95 signing latency (ms)\"),\n          Value = pack_array(Signatures, Decryptions, Failures, Throttled, P95LatencyMs)\n| mv-expand Metric to typeof(string), Value to typeof(real)",
         "size": 0,
         "title": "Overview",
         "timeContext": {
@@ -160,6 +160,23 @@
       },
       "name": "throttling",
       "customWidth": "50"
+    },
+    {
+      "type": 3,
+      "content": {
+        "version": "KqlItem/1.0",
+        "query": "customEvents\n| where timestamp {TimeRange}\n| where cloud_RoleName == \"secotron-akv-ksp\"\n| where tostring(customDimensions.eventId) in (\"208\", \"209\", \"210\", \"211\")\n| project timestamp, Event = name, Machine = cloud_RoleInstance, Process = tostring(customDimensions.process), KeyVaultKey = tostring(customDimensions.keyVaultKey), Message = tostring(customDimensions.message)\n| order by timestamp desc",
+        "size": 0,
+        "title": "Key lifecycle (created, deleted, refused, failed)",
+        "timeContext": {
+          "durationMs": 86400000
+        },
+        "timeContextFromParameter": "TimeRange",
+        "queryType": 0,
+        "resourceType": "microsoft.insights/components",
+        "visualization": "table"
+      },
+      "name": "keylifecycle"
     }
   ],
   "fallbackResourceIds": [

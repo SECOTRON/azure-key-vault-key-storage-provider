@@ -13,7 +13,7 @@ optionally, to **Application Insights** as `customEvents` (cloud role
 | [`azure-monitor/workbook.json`](azure-monitor/workbook.json) | Azure Monitor workbook (dashboard) on top of Application Insights |
 | [`azure-monitor/alerts.md`](azure-monitor/alerts.md) | Log search alert rules to create from the queries |
 | [`datadog/conf.d/win32_event_log.d/conf.yaml`](datadog/conf.d/win32_event_log.d/conf.yaml) | Datadog Agent config that collects KSP events from the Event Log |
-| [`datadog/monitors.json`](datadog/monitors.json) | Three Datadog log monitors |
+| [`datadog/monitors.json`](datadog/monitors.json) | Five Datadog log monitors |
 
 ## Which events to alert on
 
@@ -21,11 +21,13 @@ optionally, to **Application Insights** as `customEvents` (cloud role
 |---|---|---|---|
 | 101 | ConfigError | Error | **Alert** - config.json invalid, KSP cannot work |
 | 200 | KeyVaultUnavailable | Error | **Alert** - gave up after retries |
-| 202 | KeyVaultAccessDenied | Error | **Alert** - missing signing role (*CA Key Signer* / *Key Vault Crypto User*) on the key |
+| 202 | KeyVaultAccessDenied | Error | **Alert** - missing role on the key (`keys/read` + `keys/sign/action`, or `keys/decrypt/action` for decryption) |
 | 203 | KeyNotFound | Error | **Alert** - configured key missing in Key Vault |
 | 300 | TokenFailure | Error | **Alert** - managed identity token could not be obtained |
 | 400 | SignFailed | Error | **Alert** - a signature failed |
-| 900 | InternalError | Error | **Alert** - please report it |
+| 401 | DecryptFailed | Error | **Alert** - an RSA decryption through Key Vault failed |
+| 211 | KeyCreateFailed / KeyDeleteFailed | Error | **Alert** - creating, recording or deleting a created key failed |
+| 900 | InternalError / KeyCreationNotRecorded | Error | **Alert** - please report it |
 | 200 | KeyVaultUnavailable | Warning | Warn if sustained - transient 5xx, retrying |
 | 201 | KeyVaultThrottled | Warning | Warn if sustained - HTTP 429, retrying |
 | 207 | CallerNotAllowed | Warning | **Alert** - a process whose identity is not allowed tried to open a key |
@@ -33,13 +35,15 @@ optionally, to **Application Insights** as `customEvents` (cloud role
 | 204 | KeyNotConfigured | Warning | Config hygiene - an application asked for a key not in config.json |
 | 206 | KeyCreationRefused | Warning | Config hygiene - an application tried to create a key that is not in config.json (or that differs from it) |
 | 208 | KeyAdopted | Information | A create request was bound to a configured key: expected only during a CA renewal with a new key |
-| 100, 410, 500 | ProviderLoaded, SignCompleted, Trace | Info | No alert (410 only with `audit=true`, 500 only with `diagnostics.verbose=true`) |
+| 210 | KeyCreateRefused / KeyDeleteRefused | Warning | Review - a listed process asked for a key its `create` entry does not allow, or Key Vault refused a delete (no `keys/delete`) |
+| 209 | KeyCreated / KeyDeleted | Information | Audit trail of keys the provider created or deleted (`keyVaultKey` property) |
+| 100, 410, 420, 500 | ProviderLoaded, SignCompleted, DecryptCompleted, Trace | Info | No alert (410/420 in the Event Log only with `audit=true`, always sent to Application Insights; 500 only with `diagnostics.verbose=true`) |
 
 Warnings and errors are rate-limited in the Event Log to one per event ID per
 60 s (the message then says `(N similar events suppressed in the last 60s)`).
 Alert on the presence of an event, not on its count. Application Insights
-receives `SignCompleted`/`SignFailed` for every signature, so use it for volume
-and latency.
+receives every `SignCompleted`/`SignFailed` and `DecryptCompleted`/`DecryptFailed`
+(not rate-limited), so use it for volume and latency.
 
 ## Azure Monitor
 
