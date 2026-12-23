@@ -1,4 +1,4 @@
-.PHONY: diagrams diagrams-check docs-site docs-test migration-test test lint check deny build-windows infra-fmt vm-plan vm-up vm-test vm-down shared-init shared-plan shared-apply
+.PHONY: diagrams diagrams-check docs-site docs-test migration-test test lint check shellcheck pester tofu-fmt deny build-windows infra-fmt vm-plan vm-up vm-test vm-down shared-init shared-plan shared-apply
 
 # OpenTofu's azurerm provider needs the subscription; take it from `az login`.
 export ARM_SUBSCRIPTION_ID ?= $(shell az account show --query id -o tsv 2>/dev/null)
@@ -11,7 +11,23 @@ lint:
 	cargo fmt --check
 	cargo clippy --locked --all-targets -- -D warnings
 
-check: lint test
+# shellcheck, pester and tofu-fmt skip with a message when their tool is missing, so `make
+# check` works on a machine with only the Rust toolchain; CI runs all of them for real.
+check: lint test shellcheck pester tofu-fmt
+
+shellcheck:
+	@if command -v shellcheck >/dev/null 2>&1; then shellcheck -x scripts/*/*.sh; \
+	else echo "shellcheck: not installed, skipped (brew install shellcheck)"; fi
+
+# Pester 5 tests of the PowerShell helpers (tests/powershell), under pwsh.
+pester:
+	@if command -v pwsh >/dev/null 2>&1; then \
+	  pwsh -NoProfile -Command 'if (-not (Get-Module -ListAvailable Pester | Where-Object { $$_.Version -ge [version]"5.0" })) { "pester: Pester 5 not installed, skipped (Install-Module Pester -Scope CurrentUser)"; exit 0 }; Import-Module Pester -MinimumVersion 5.0; $$r = Invoke-Pester -Path tests/powershell -PassThru -Output Normal; if ($$r.Result -ne "Passed") { exit 1 }'; \
+	else echo "pester: pwsh not installed, skipped (brew install powershell)"; fi
+
+tofu-fmt:
+	@if command -v tofu >/dev/null 2>&1; then tofu -chdir=infra fmt -check -recursive; \
+	else echo "tofu-fmt: tofu not installed, skipped (brew install opentofu)"; fi
 
 # Third-party license / advisory policy (needs cargo-deny: brew install cargo-deny)
 deny:
