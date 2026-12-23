@@ -37,7 +37,7 @@ Server 2019 / 2022 / 2025 images, Desktop and Core, matrix run 50230553657, 2026
 | **AD FS token signing** ([how](setups/adfs-token-signing.md)) | 🆕 passes the lab test (one-node farm, WID, 2022) | Multi-node farm on 2019 / 2022 / 2025 (2016 out of scope), WAP; volume, latency |
 | **DNSSEC KSK** ([how](setups/dnssec-ksk.md)) | 🆕 passes the lab test (2022, file-backed zone, KSK created by the provider) | Real zones with a parent DS record, KSK rollover, 2019 / 2025, `RSA-HSM` |
 | **RSA decryption** (S/MIME, CMS, key exchange) | 🆕 passes the lab test (RSACng, all three paddings, 2022) | `Unprotect-CmsMessage`, Outlook S/MIME, other decryptors: which padding? |
-| **Key creation** ([`create`](reference/configuration.md#key-creation)) | 🆕 unit-tested, DNSSEC in the lab | certreq, auto-enrolment, code signing tools: which process, which names? |
+| **Key creation** ([`create`](reference/configuration.md#key-creation)) | 🆕 VM tests (RSA via CNG: create, sign, decrypt, delete), DNSSEC in the lab | certreq, auto-enrolment, code signing tools: which process, which names? |
 | **CA renewal with a new HSM key** | new-key renewal tested with software keys | `RSA-HSM` / `EC-HSM` in Premium or Managed HSM |
 | **Migrating an HSM-held CA key** (BYOK, then [in-place](setups/adcs-migrate-existing-ca.md#-in-place-conversion)) | never run | Which HSM and BYOK tool; do `certutil -repairstore` and the CA accept the key? |
 | **New root with cross-certification** ([guide](setups/adcs-migrate-existing-ca.md#-new-root-with-cross-certification)) | documented, not in CI | Request on our provider (`UseExistingKeySet`), chains on clients trusting only the old root, AD publication |
