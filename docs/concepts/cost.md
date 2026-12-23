@@ -3,8 +3,10 @@ title: "Cost: HSM appliance vs Key Vault"
 description: "Indicative cost of a network HSM pair, Managed HSM and Key Vault keys."
 ---
 
-Indicative, Azure prices in USD list price (West Europe), appliance prices in EUR, excluding VAT; check the [Azure pricing calculator](https://azure.microsoft.com/pricing/calculator/?service=key-vault)
-for your region and currency.
+What one CA key costs per year on an HSM appliance, Managed HSM or Key Vault. Indicative: Azure
+USD list prices (West Europe), appliance prices in EUR, excluding VAT; check the
+[Azure pricing calculator](https://azure.microsoft.com/pricing/calculator/?service=key-vault) for
+your region and currency.
 
 | Option | One-off | Yearly (one CA key) | Notes |
 | --- | ---: | ---: | --- |
@@ -14,10 +16,9 @@ for your region and currency.
 | **Key Vault Premium, HSM key** (RSA 3072/4096, EC) | — | **≈ $60** (≈ $5 / month) + operations | |
 | Key Vault Standard, software key | — | ≈ $0.03 per 10k operations | FIPS 140 Level 1 |
 
-³ No public list prices exist; range from published reseller quotes and our experience. Ask
-vendors for a quote.
+³ No public list prices; range from published reseller quotes and our experience.
 
-**Saving**: for a typical company PKI (one root, one or two issuing CAs) Key Vault Premium is a
-few hundred euros a year against tens of thousands for an HSM pair. If this project makes that
-possible for you, please [sponsor it](https://github.com/sponsors/thomasgeens) with a small part
-of the difference — an invoice is available on request via [support@secotron.eu](mailto:support@secotron.eu).
+**Saving**: for a typical company PKI (one root, one or two issuing CAs), a few hundred euros a
+year on Key Vault Premium against tens of thousands for an HSM pair. If that helps you, please
+[sponsor the project](https://github.com/sponsors/thomasgeens) with a small part of the
+difference (invoice on request: [support@secotron.eu](mailto:support@secotron.eu)).
