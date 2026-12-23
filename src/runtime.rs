@@ -183,6 +183,15 @@ pub fn build_sinks(d: &Diagnostics) -> (Vec<Arc<dyn Sink>>, Vec<Event>) {
     (sinks, problems)
 }
 
+/// Warnings about a config.json that loaded (event 101, Warning): unknown settings.
+fn config_warnings(config: &Config) -> Vec<Event> {
+    config
+        .unknown_fields_warning()
+        .map(|w| Event::new(id::CONFIG_ERROR, "ConfigError", Level::Warning, w))
+        .into_iter()
+        .collect()
+}
+
 static DIAG_INIT: Once = Once::new();
 
 /// Reports a problem that keeps the provider from starting. Before the configuration is
@@ -215,8 +224,9 @@ pub fn init_diagnostics(config: &Config) {
     DIAG_INIT.call_once(|| {
         diag::set_audit(config.diagnostics.audit);
         diag::set_verbose(config.diagnostics.verbose);
-        let (sinks, problems) = build_sinks(&config.diagnostics);
+        let (sinks, mut problems) = build_sinks(&config.diagnostics);
         diag::set_sinks(sinks);
+        problems.extend(config_warnings(config));
         for p in problems {
             diag::emit(p);
         }
@@ -305,6 +315,21 @@ mod tests {
         let e = run(None).unwrap_err();
         assert!(e.to_string().contains("cannot use"), "{e}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unknown_settings_become_a_warning_not_a_failure() {
+        let c = Config::load(r#"{"keys":{},"allowed_caller":["S-1-5-20"]}"#).unwrap();
+        let w = config_warnings(&c);
+        assert_eq!(w.len(), 1);
+        assert_eq!((w[0].id, w[0].level), (id::CONFIG_ERROR, Level::Warning));
+        assert!(
+            w[0].message
+                .contains(r#"unknown setting "allowed_caller" ignored; check the spelling"#),
+            "{}",
+            w[0].message
+        );
+        assert!(config_warnings(&Config::load(r#"{"keys":{}}"#).unwrap()).is_empty());
     }
 
     #[test]
