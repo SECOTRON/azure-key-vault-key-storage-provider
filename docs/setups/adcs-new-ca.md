@@ -45,7 +45,7 @@ in `%ProgramData%\SECOTRON\AKV-KSP\config.json`:
 { "keys": { "SECOTRON Root CA R1": "https://kv-pki.vault.azure.net/keys/secotron-root-ca-r1/<version>" } }
 ```
 
-Then check it: `secotron-akv-ksp status` returns 0. All settings:
+Then check it: `secotron-akv-ksp status` returns 0 (registration and provider order; it does not contact Key Vault). All settings:
 [configuration reference](../reference/configuration.md).
 
 ## Steps
@@ -81,8 +81,8 @@ Start-Service certsvc
 **Enterprise CA** (`-CAType EnterpriseRootCA` or `EnterpriseSubordinateCA`, run as an
 Enterprise Admin). The CA exchange key (key archival, CA exchange certificate) is created by the
 provider under `EncryptionCSP`. CA setup puts the CA signing provider there too, so with this
-provider AD CS would ask it to create the exchange key, which it refuses (event 206; it cannot
-decrypt either). Right after setup, move the exchange key to the Microsoft software provider:
+provider AD CS would ask it to create the exchange key, which it refuses with event 206 (the CA
+service is not listed under `create`). Right after setup, move the exchange key to the Microsoft software provider:
 
 ```powershell
 certutil -setreg ca\EncryptionCSP\Provider "Microsoft Software Key Storage Provider"
@@ -106,7 +106,7 @@ issue a test certificate, and check the provider's events
 
 ## Rollback
 
-Nothing is lost in Key Vault: the provider never deletes keys. To take a CA off the provider
+Nothing is lost in Key Vault: the provider never deletes keys listed in `config.json`. To take a CA off the provider
 before it has issued anything, uninstall it (`Uninstall-AdcsCertificationAuthority -Force`)
 and reinstall on another provider. A CA that has issued certificates keeps its key: it cannot
 move to a software key without exporting it, which Key Vault does not allow for a

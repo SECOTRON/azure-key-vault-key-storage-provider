@@ -4,7 +4,7 @@ description: "Implemented but not yet validated on real infrastructure: what we 
 ---
 
 Some features are implemented and unit-tested, but we have not yet run them on real
-infrastructure. We only call something **supported** once it has passed on real servers. Until
+infrastructure, or only in our quarterly lab (**🧪 lab-tested**). We only call something **supported** once it has passed on real servers. Until
 then it is listed here. If you can try one of these, even in a lab, please tell us how it went.
 
 **How to report:** open a
@@ -14,7 +14,7 @@ host names before you paste logs.
 
 ## ✅ What is tested today
 
-Every scenario below runs on real Azure VMs in our CI ([how it is tested](reference/how-it-is-tested.md)):
+Every scenario below runs on real Azure VMs in our VM tests, weekly and on labelled pull requests, except the service principal (a manual script) ([how it is tested](reference/how-it-is-tested.md)):
 
 | Area | Tested |
 | --- | --- |

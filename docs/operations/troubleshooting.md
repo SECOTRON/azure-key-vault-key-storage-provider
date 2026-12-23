@@ -57,7 +57,7 @@ write access, then `Restart-Service certsvc` (the configuration is read once per
 ### Event 202 — access denied (403)
 
 The identity lacks **CA Key Signer** or **Key Vault Crypto User** on the key, or the vault uses access policies
-instead of RBAC (then grant the `get` and `sign` key permissions). Role assignments can take a
+instead of RBAC (then grant the `get` and `sign` key permissions, or `decrypt` for decryption). Role assignments can take a
 few minutes to apply.
 
 ```bash
@@ -74,7 +74,7 @@ deleted (soft-deleted keys can be recovered with `az keyvault key recover`).
 az keyvault key show --id "<the URI from config.json>" --query "{kid:key.kid, enabled:attributes.enabled, ops:key.keyOps}"
 ```
 
-`ops` must include `sign`.
+`ops` must include `sign` (or `decrypt` for a decryption key).
 
 ### Event 204 — key not configured
 
@@ -94,7 +94,7 @@ to the URI.
 
 ### Event 206 — key creation refused (CA renewal with a new key)
 
-The provider never generates keys. When AD CS renews the CA certificate with a **new key** it
+The provider does not generate a key for AD CS. When AD CS renews the CA certificate with a **new key** it
 asks for a key named after the CA plus the index of the new CA certificate (the current
 `certutil -cainfo certcount`), for example `SECOTRON Root CA R1(1)`, and that name must be in
 `config.json` under `new_keys`, pointing at a key you created in Key Vault. With
@@ -107,7 +107,7 @@ non-interactive session: end it and renew again once `config.json` is fixed.
 If AD CS says the private key *already exists* and offers to delete it, the name is listed under
 `keys` instead of `new_keys`, or a renewal that failed half-way already created it: move it to
 `new_keys`, or remove the stale record (`HKLM\SOFTWARE\SECOTRON\AKV-KSP\CreatedKeys`, the value
-named after the key) and renew again. The provider never deletes keys.
+named after the key) and renew again. The provider never deletes keys listed in `config.json`.
 
 If the event says the request *does not match* the configured key, AD CS asked for another
 algorithm or size than the Key Vault key has: create a key of the requested type and size, or
@@ -173,6 +173,35 @@ fails that request or retries the CRL later.
 Key Vault returned 429; the provider retried. Persistent throttling during mass issuance: see
 [limits](../concepts/key-vault-limits.md). Check whether other workloads
 share the vault (the limit is per vault) and consider RSA-2048/EC keys or a dedicated vault.
+
+### Events 209–211 — keys the provider creates
+
+Only for processes listed under [`create`](../reference/configuration.md#key-creation).
+
+- **209** (*KeyCreated*, *KeyDeleted*) is the audit trail: the event carries the Key Vault key id
+  (`keyVaultKey`). Nothing to do.
+- **210** (*KeyCreateRefused*, *KeyDeleteRefused*): the caller asked for a key type, size or
+  usage its `create` entry does not allow (or an exportable key, or to replace an existing name),
+  or Key Vault refused a delete because the role has no `keys/delete`. Widen `kty`, or grant
+  `keys/delete` if deletes through CNG should remove keys (see
+  [vault setup](../security/vault-setup.md#vault-for-keys-the-provider-creates)).
+- **211** (*KeyCreateFailed*, *KeyDeleteFailed*): Key Vault refused or failed the create
+  (missing `keys/create/action`, a soft-deleted key with the same name: recover or purge it in
+  Key Vault), a Key Vault key of that name belongs to another CNG name or computer (never taken
+  over), or the HKLM record could not be written (run the service as LocalSystem or elevated).
+
+### Event 401 — decryption failed
+
+Key Vault refused or failed an RSA decryption. Check that the key's `key_ops` include `decrypt`
+and that the identity has `keys/decrypt/action` on the key ([RSA decryption](../setups/rsa-decryption.md)).
+A wrong padding or a ciphertext for another key also ends here: Key Vault cannot tell.
+
+### Event 900 — internal error
+
+Includes *KeyCreationNotRecorded*: a new key was bound in Key Vault but the HKLM record failed.
+Run the operation elevated or as LocalSystem. Any other 900 is a bug: please
+[report it](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/issues) with the event
+text and a support bundle.
 
 ### Event 400 — signing failed
 

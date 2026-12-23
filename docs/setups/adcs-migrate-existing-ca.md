@@ -164,7 +164,8 @@ from step 1, and the URI is the one step 3 printed, with its version:
 { "keys": { "SECOTRON Root CA R1": "https://kv-pki.vault.azure.net/keys/secotron-root-ca-r1/<version>" } }
 ```
 
-`secotron-akv-ksp status` must report the key as healthy before you switch.
+`secotron-akv-ksp status` must return 0 and show no `config.json:` error before you switch; then check
+the key with `certutil -csp "SECOTRON Azure Key Vault Key Storage Provider" -key` (elevated).
 
 ### 5. Switch the CA to the provider
 

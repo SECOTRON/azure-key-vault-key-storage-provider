@@ -41,9 +41,9 @@ other signers use the same provider.
 
 | Setup | Status |
 | --- | --- |
-| [New AD CS root or issuing CA](https://docs.secotron.eu/ksp/setups/adcs-new-ca/) (standalone root and subordinate) | ✅ tested on every build ² |
-| [Moving an existing CA to Key Vault in place](https://docs.secotron.eu/ksp/setups/adcs-migrate-existing-ca/) | ✅ tested on every build ² |
-| [CA certificate renewal](https://docs.secotron.eu/ksp/setups/adcs-ca-renewal/), same key or a new Key Vault key | ✅ tested on every build ² |
+| [New AD CS root or issuing CA](https://docs.secotron.eu/ksp/setups/adcs-new-ca/) (standalone root and subordinate) | ✅ tested in the VM matrix ² |
+| [Moving an existing CA to Key Vault in place](https://docs.secotron.eu/ksp/setups/adcs-migrate-existing-ca/) | ✅ tested in the VM matrix ² |
+| [CA certificate renewal](https://docs.secotron.eu/ksp/setups/adcs-ca-renewal/), same key or a new Key Vault key | ✅ tested in the VM matrix ² |
 | Enterprise CA, [Online Responder (OCSP)](https://docs.secotron.eu/ksp/setups/online-responder/) | ✅ lab-tested quarterly; production forests: [🧪 testers wanted](https://docs.secotron.eu/ksp/testers-wanted/) |
 | [AD FS token signing](https://docs.secotron.eu/ksp/setups/adfs-token-signing/) | 🧪 passes the lab test, [testers wanted](https://docs.secotron.eu/ksp/testers-wanted/) |
 | [DNSSEC key signing key](https://docs.secotron.eu/ksp/setups/dnssec-ksk/) | 🧪 passes the lab test (key created in Key Vault by the provider) |
@@ -56,17 +56,17 @@ other signers use the same provider.
 | Exporting keys; key agreement (ECDH) | ❌ by design / not offered by Key Vault |
 
 Everything, row by row: the [support matrix](https://docs.secotron.eu/ksp/reference/support-matrix/).
-² Every build is tested on real Azure VMs, see [how it is tested](https://docs.secotron.eu/ksp/reference/how-it-is-tested/).
+² Tested on real Azure VMs weekly, on demand and on pull requests labelled `run-vm-tests`, see [how it is tested](https://docs.secotron.eu/ksp/reference/how-it-is-tested/).
 
 ## 🚀 Quick start
 
-Five steps, every command tested on every build: **[quick start](https://docs.secotron.eu/ksp/get-started/quickstart/)**.
+Five steps, every command tested in the weekly VM matrix: **[quick start](https://docs.secotron.eu/ksp/get-started/quickstart/)**.
 
 1. **Create the key** in Key Vault: `az keyvault key create … --kty RSA-HSM --size 4096 --ops sign`.
 2. **Give the server access**: its managed identity gets *Key Vault Crypto User* on **that key**.
 3. **Install** the MSI from the [releases](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/releases)
    (verify `SHA256SUMS` and `gh attestation verify`) and write `config.json`: CA name → key URI.
-4. **Check** it: `secotron-akv-ksp status` returns 0.
+4. **Check** it: `secotron-akv-ksp status` returns 0 (registration and provider order; it does not contact Key Vault).
 5. **Install the CA** with `-CryptoProviderName "RSA#SECOTRON Azure Key Vault Key Storage Provider"`.
 
 > **Security.** Anything that can run code on the server, or Azure roles that can run code on the

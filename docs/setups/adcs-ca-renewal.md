@@ -4,7 +4,7 @@ description: "Renew an AD CS CA certificate with the same Key Vault key, or with
 ---
 
 Every CA certificate expires; AD CS renews it in place, with the same key or with a new one.
-The VM tests run both on every build (new key: Standard vault software keys; HSM keys take the
+The VM matrix runs both (new key: Standard vault software keys; HSM keys take the
 same path in the provider, only Key Vault differs, [testers wanted](../testers-wanted.md)), and
 check that each CRL is signed by its own key and that new certificates are signed by the new key.
 
@@ -39,7 +39,9 @@ CA certificate the renewal creates, i.e. the number of CA certificates the CA ha
 (`certutil -cainfo certcount`): `(1)` for a CA that was never renewed, `(2)` for one renewed once
 with the same key, and so on.
 
-This provider never generates keys: you create the key in Key Vault first and list it in
+This provider does not generate a key for AD CS (only processes listed under
+[`create`](../reference/configuration.md#key-creation) get new keys; do not list `certsvc.exe`
+or `"*"` there, or a renewal would create a fresh key instead of adopting yours): you create the key in Key Vault first and list it in
 `config.json` under `new_keys` with exactly that name. AD CS first checks that the key does not
 exist yet (it offers to delete it otherwise), so a `new_keys` entry stays invisible until AD CS
 creates it. The provider then **adopts** it: the create request is bound to the configured Key

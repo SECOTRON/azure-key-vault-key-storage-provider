@@ -22,7 +22,7 @@ description: "What the provider protects, and what it does not."
   under [`create`](../reference/configuration.md#key-creation): then finalising creates a
   non-exportable key in that entry's dedicated vault (signing, plus RSA decryption only when the caller asks for it) and records it in HKLM. Nothing
   existing is replaced or taken over. Deleting such a key deletes it in Key Vault (soft delete)
-  only if the identity's role allows it. The real boundary is Azure RBAC: give the identity the
+  only if the identity's role allows it; any allowed caller may delete it, not only its creator. The real boundary is Azure RBAC: give the identity the
   `KSP Key Creator` role on a vault that holds nothing else, see
   [vault setup](vault-setup.md#vault-for-keys-the-provider-creates).
 - **Who may open a key.** `OpenKey` checks the caller's token (the thread's impersonation token,
