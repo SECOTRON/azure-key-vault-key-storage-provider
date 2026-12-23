@@ -34,9 +34,10 @@ Console: *All Tasks → Renew CA Certificate*, answer **No** to "generate a new 
    ([CA naming](../concepts/ca-naming.md)), and grant the CA identity the signing role on it:
 
    ```text
+   # role: CA Key Signer (samples/roles/ca-key-signer.json), or the built-in Key Vault Crypto User
    az keyvault key create --vault-name kv-pki --name secotron-root-ca-r1-k1 --kty RSA-HSM --size 4096 --ops sign
    az role assignment create --assignee-object-id <CA identity object id> --assignee-principal-type ServicePrincipal \
-     --role "Key Vault Crypto User" --scope "$(az keyvault show -n kv-pki --query id -o tsv)/keys/secotron-root-ca-r1-k1"
+     --role "CA Key Signer" --scope "$(az keyvault show -n kv-pki --query id -o tsv)/keys/secotron-root-ca-r1-k1"
    ```
 
 2. Add it to `config.json` under `new_keys` as `<CA name>(<n>)`, with `n` = `certutil -cainfo certcount`
