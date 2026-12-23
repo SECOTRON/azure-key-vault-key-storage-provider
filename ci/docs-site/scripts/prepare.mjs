@@ -43,6 +43,10 @@ for (const page of pages) {
   const parts = readFileSync(file, 'utf8').split(/(^```[\s\S]*?^```)/m);
   for (let i = 0; i < parts.length; i += 2) {
     parts[i] = parts[i].replace(/\]\(((?![a-z]+:|#|\/)[^)\s]+?\.mdx?(?:#[^)\s]*)?)\)/g, (_, href) => `](${toUrl(page, href)})`);
+    // Diagrams come in pairs, x.light.svg#gh-light-mode-only and x.dark.svg#gh-dark-mode-only, for
+    // GitHub. Astro cannot resolve an image path with a fragment: strip it, as the portal does;
+    // src/styles/diagrams.css then shows the variant of the current theme.
+    parts[i] = parts[i].replace(/(\]\([^)\s]+?\.(?:dark|light)\.svg)#gh-(?:dark|light)-mode-only\)/g, '$1)');
   }
   writeFileSync(file, parts.join(''));
 }
