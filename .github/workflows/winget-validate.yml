@@ -4,7 +4,9 @@ name: winget validate
 # clean Windows runner: winget validate, winget install --manifest (the MSI from the release),
 # checks that CNG lists the provider, and uninstalls. Uploads the validated manifests and, when
 # asked, opens the microsoft/winget-pkgs pull request with exactly those files.
-# The release workflow calls this after every release with submit: true.
+# The release workflow calls this after every release with submit: true. Until the package is in
+# winget-pkgs, a release is held while the first "New package" PR is still open (see
+# scripts/ci/winget-submit.sh); rerun this workflow for that version once it is merged.
 #
 # Submitting needs the `winget` environment (main only) with:
 #   secret   WINGET_TOKEN       classic PAT of the fork owner, scope public_repo only

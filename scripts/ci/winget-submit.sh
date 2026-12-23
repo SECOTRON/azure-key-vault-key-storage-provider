@@ -30,6 +30,17 @@ if [ -n "$open" ]; then
   exit 0
 fi
 
+# Until the package exists in winget-pkgs, only one "New package" PR may be in the moderators'
+# queue: a second one (another version) would compete with it. Hold this version; once the first
+# PR is merged, the next release goes in as a normal update.
+if ! gh api "repos/$UPSTREAM/contents/manifests/s/SECOTRON/AzureKeyVaultKSP" --silent 2>/dev/null; then
+  first=$(gh pr list -R "$UPSTREAM" --state open --search "\"New package: $ID\" in:title" --json url --jq '.[0].url // empty')
+  if [ -n "$first" ]; then
+    summary "winget: held $ID $VERSION. The first submission is still in review: $first. Rerun winget-validate.yml (version $VERSION, submit) after it is merged."
+    exit 0
+  fi
+fi
+
 gh api "repos/$FORK" --silent || gh api -X POST "repos/$UPSTREAM/forks" -F default_branch_only=true --silent
 base=$(gh api "repos/$UPSTREAM/git/ref/heads/master" --jq .object.sha)
 if gh api "repos/$FORK/git/ref/heads/$BRANCH" --silent 2>/dev/null; then
