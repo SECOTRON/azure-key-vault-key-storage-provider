@@ -63,3 +63,8 @@ output "vm_admin_password" {
 output "vm_image_sku" {
   value = var.vm_image_sku
 }
+
+output "create_vault" {
+  description = "Vault URI where the test VM may create keys (empty without enable_create_test)"
+  value       = var.enable_create_test ? azurerm_key_vault.create[0].vault_uri : ""
+}

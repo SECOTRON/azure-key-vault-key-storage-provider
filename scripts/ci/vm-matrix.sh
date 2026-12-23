@@ -7,6 +7,7 @@
 # Env: CA_KEYS     space-separated keys to build the test CA on (default: StdRsa PremRsa StdEc PremEc)
 #      SUB_CA_KEY  the run on this key also tests a subordinate CA (default: StdRsa; "none" to skip)
 #      IMAGE       label for the summary (e.g. 2022-datacenter-azure-edition)
+#      CREATE_TEST  0 skips the key creation step (otherwise: in the first suite of the image)
 #      DOCS_TEST / MIGRATION_TEST  0 skips the quick start / troubleshooting or migration guide stage
 set -uo pipefail
 cd "$(dirname "$0")/../.." || exit 1
@@ -29,17 +30,20 @@ overall=0
   printf '| CA key | Result | Steps | Duration |\n| --- | --- | --- | --- |\n'
 } | summary
 
+create="${CREATE_TEST:-1}"   # key creation (create, sign, decrypt, delete): once per image
 for k in $keys; do
   start=$(date +%s)
   scripts/ci/az-relogin.sh   # fresh OIDC login per suite (no-op outside Actions)
   sub=0; label="$k"
   if [ "$k" = "$sub_ca_key" ]; then sub=1; label="$k + subordinate CA"; fi
-  KEEP_VM=1 RESET_CA=1 SUB_CA=$sub CA_KEY="$k" ./scripts/azure/test.sh > "target/vm-$k.out" 2>&1
+  if [ "$create" = 1 ]; then label="$label + key creation"; fi
+  KEEP_VM=1 RESET_CA=1 SUB_CA=$sub CA_KEY="$k" CREATE_TEST=$create ./scripts/azure/test.sh > "target/vm-$k.out" 2>&1
   rc=$?
   secs=$(( $(date +%s) - start ))
   steps=$(grep -E '^[0-9]+ steps, [0-9]+ passed, [0-9]+ failed' "target/vm-$k.out" | tail -1)
   if [ $rc -eq 0 ]; then res=success; else res=failure; overall=1; fi
   printf '| %s | %s | %s | %ss |\n' "$label" "$(result_label $res)" "${steps:-no result}" "$secs" | summary
+  create=0
 done
 
 # The quick start and troubleshooting commands (docs/), exactly as documented.

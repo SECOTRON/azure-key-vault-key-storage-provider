@@ -8,6 +8,7 @@
 #        SUB_CA=1                after the root CA stages, also test a subordinate CA
 #        RESET_CA=1              remove an existing test CA first
 #        KEEP_VM=1               leave the VM running afterwards
+#        CREATE_TEST=0           skip the key creation step (on when tofu output create_vault is set)
 #        RUN_ID=...              name of this run (default: UTC timestamp)
 #        SUITE=docs              run the quick start / troubleshooting doc commands instead
 #        SUITE=sp                service principal auth test (set by scripts/azure/sp-test.sh)
@@ -61,6 +62,11 @@ for f in ${EXTRA_FILES:-}; do cp "$f" "$PKG/"; done
 tofu -chdir=infra output -json test_keys 2>/dev/null > "$PKG/keys.json"
 # Second keys for the new-key renewal test; an older environment without them skips that step.
 tofu -chdir=infra output -json renewal_keys 2>/dev/null > "$PKG/renewal-keys.json" || echo '{}' > "$PKG/renewal-keys.json"
+# Key creation step (integration.ps1): the vault where the VM may create keys, when deployed.
+CREATE_VAULT="$(tofu -chdir=infra output -raw create_vault 2>/dev/null || true)"
+if [ -n "$CREATE_VAULT" ] && [ "${CREATE_TEST:-1}" = 1 ]; then
+  jq -n --arg v "$CREATE_VAULT" '{vault: $v}' > "$PKG/create-vault.json"
+fi
 # Optional: step telemetry. Skipped when App Insights is not deployed.
 CONN="$(tofu -chdir=infra output -raw app_insights_connection_string 2>/dev/null || true)"
 if [ -n "$CONN" ]; then

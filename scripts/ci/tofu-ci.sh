@@ -30,7 +30,7 @@ tofu -chdir=infra init -input=false -reconfigure "${backend[@]}"
 [ "$1" = init ] && exit 0
 vars=(-var "run_id=${RUN_ID}" -var "existing_resource_group=${CI_RESOURCE_GROUP}"
       -var "vm_image_sku=${IMAGE:-2022-datacenter-azure-edition}" -var "purge_vaults=false"
-      -var "operator_principal_type=ServicePrincipal"
+      -var "operator_principal_type=ServicePrincipal" -var "enable_create_test=true"
       -var "existing_premium_vault={ name = \"${KEYS_VAULT}\", resource_group = \"${KEYS_RESOURCE_GROUP}\" }")
 if [ "${ENABLE_DOMAIN_CONTROLLER:-false}" = true ]; then vars+=(-var "enable_domain_controller=true"); fi
 if [ -n "${TTL_HOURS:-}" ]; then
