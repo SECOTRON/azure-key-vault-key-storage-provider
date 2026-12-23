@@ -16,6 +16,8 @@ real zones, 2019/2025, rollover.
 ## Prerequisites
 
 - The provider on the zone's Key Master DNS server.
+- The DNS Server service runs as LocalSystem: it passes the caller check without `allowed_callers`; the
+  DC's machine identity needs the Key Vault role.
 - A file-backed zone, or AD-integrated with the provider and the same configuration on every
   signing DNS server.
 - Only the KSK goes to Key Vault (the ZSK signs far too often for a remote key).
