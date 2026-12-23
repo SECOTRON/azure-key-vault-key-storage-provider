@@ -14,6 +14,9 @@ configuration folder `C:\ProgramData\SECOTRON\AKV-KSP`.
 | winget | `winget install SECOTRON.AzureKeyVaultKSP` | First version in review at Microsoft |
 | Chocolatey | `choco install secotron-akv-ksp` | Coming: submitted after each release, then moderated |
 
+To configure during installation (Azure VM user data, an answers file or `AKV_*` MSI properties,
+also through winget and Chocolatey): [Unattended setup](unattended.md).
+
 Until a package manager lists it, use the MSI. Verify the MSI before installing it: see
 [Quick start, step 3](quickstart.md). Package managers check the MSI's SHA-256
 themselves.
