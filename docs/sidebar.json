@@ -2,7 +2,7 @@
   "$comment": "Sidebar of the KSP section on docs.secotron.eu. Slugs are relative to docs/ (no .md); the portal prefixes the section path (ksp/). Every page under docs/ must be listed here (checked by the docs-site CI job).",
   "label": "Azure Key Vault KSP",
   "items": [
-    { "label": "Get started", "items": [{ "label": "Overview", "slug": "index" }, "get-started/quickstart", "get-started/requirements"] },
+    { "label": "Get started", "items": [{ "label": "Overview", "slug": "index" }, "get-started/install", "get-started/quickstart", "get-started/requirements"] },
     {
       "label": "Setups",
       "items": [
