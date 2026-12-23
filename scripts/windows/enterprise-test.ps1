@@ -69,9 +69,20 @@ function Get-MiToken([string]$Resource) {
   (Invoke-RestMethod -Headers @{ Metadata = 'true' } -Uri $uri -TimeoutSec 30).access_token
 }
 function Get-BlobHeader { @{ Authorization = "Bearer $(Get-MiToken 'https://storage.azure.com/')"; 'x-ms-version' = '2022-11-02' } }
-function Send-Blob([string]$BlobName, [byte[]]$Bytes) {
-  $h = (Get-BlobHeader) + @{ 'x-ms-blob-type' = 'BlockBlob' }
-  [void](Invoke-RestMethod -Method Put -Headers $h -Uri "$base/$BlobName" -Body $Bytes -ContentType 'application/octet-stream' -TimeoutSec 60)
+# Retries throttling (429) and server errors (5xx) with backoff (5, 10, 20, 40 s); other
+# failures throw at once.
+function Send-Blob([string]$BlobName, [byte[]]$Bytes, [int]$Attempts = 5) {
+  for ($i = 1; ; $i++) {
+    try {
+      $h = (Get-BlobHeader) + @{ 'x-ms-blob-type' = 'BlockBlob' }
+      [void](Invoke-RestMethod -Method Put -Headers $h -Uri "$base/$BlobName" -Body $Bytes -ContentType 'application/octet-stream' -TimeoutSec 60)
+      return
+    } catch {
+      $status = Get-HttpStatus $_
+      if ($i -ge $Attempts -or -not ($status -eq 429 -or $status -ge 500)) { throw }
+      Start-Sleep -Seconds (5 * [Math]::Pow(2, $i - 1))
+    }
+  }
 }
 function Receive-Blob([string]$BlobName, [string]$OutFile) {
   Invoke-WebRequest -UseBasicParsing -Headers (Get-BlobHeader) -Uri "$base/$BlobName" -OutFile $OutFile -TimeoutSec 300
@@ -103,13 +114,13 @@ function Step([string]$StepTitle, [scriptblock]$StepBody) {
   $sw = [Diagnostics.Stopwatch]::StartNew()
   try {
     & $StepBody | ForEach-Object { if ($null -ne $_ -and "$_" -ne '') { Say "  $_" } }
-    $results.Add([pscustomobject]@{ Name = $StepTitle; Ok = $true })
+    $results.Add([pscustomobject]@{ Name = $StepTitle; Ok = $true; Error = '' })
     Say ("PASS $StepTitle ({0:N1}s)" -f $sw.Elapsed.TotalSeconds)
   } catch {
-    $results.Add([pscustomobject]@{ Name = $StepTitle; Ok = $false })
     $msg = $_.Exception.Message
     $ex = if ($_.Exception.InnerException) { $_.Exception.InnerException } else { $_.Exception }
     if ($ex.HResult) { $msg += (' [HRESULT 0x{0:X8}]' -f $ex.HResult) }
+    $results.Add([pscustomobject]@{ Name = $StepTitle; Ok = $false; Error = $msg })
     Say (("FAIL $StepTitle ({0:N1}s) :: " -f $sw.Elapsed.TotalSeconds) + $msg)   # $msg may hold braces
   }
 }
@@ -117,6 +128,18 @@ function Step([string]$StepTitle, [scriptblock]$StepBody) {
 function Assert($Condition, [string]$Message) { if (-not $Condition) { throw $Message } }
 # Phases are chains: a step after a failed one would only time out.
 function Assert-NoEarlierFailure { if (@($results | Where-Object { -not $_.Ok }).Count) { throw 'skipped: an earlier step failed' } }
+# For a step that only needs one earlier step (named by its title's start), not the whole chain.
+function Assert-StepPassed([string]$TitleStart) {
+  if (-not @($results | Where-Object { $_.Ok -and $_.Name.StartsWith($TitleStart) }).Count) { throw "skipped: no passed step '$TitleStart...'" }
+}
+# One line per failed step (title and error, truncated), printed last: run-command keeps only
+# the final ~4 KB of output, so this recap must come after every longer dump.
+function Format-FailureRecap($Results, [int]$Width = 200) {
+  @($Results | Where-Object { -not $_.Ok } | ForEach-Object {
+      $line = "FAILED: $($_.Name) :: $(("$($_.Error)" -replace '\s+', ' '))"
+      if ($line.Length -gt $Width) { $line.Substring(0, $Width - 3) + '...' } else { $line }
+    })
+}
 
 # Native command with a timeout, stdout+stderr captured (same as integration.ps1).
 function Invoke-Native([string]$File, [string[]]$Arguments, [int]$TimeoutSec = 180) {
@@ -959,7 +982,7 @@ function Invoke-DcDnssec {
     }
 
     Step 'Create, sign with and delete a key through CNG (deleted in Key Vault: the role has keys/delete)' {
-      Assert-NoEarlierFailure
+      Assert-StepPassed 'Install the provider'   # independent of the DNSSEC chain
       $name = "akvksp-cng-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
       $t0 = (Get-Date).AddSeconds(-1)
       $made = New-CreatedKey $name ([System.Security.Cryptography.CngAlgorithm]::Rsa) 2048 $null $t0
@@ -983,7 +1006,7 @@ function Invoke-DcDnssec {
     }
 
     Step 'ECDSA keys created through CNG: P-256 and P-384 sign, verify against Key Vault, delete' {
-      Assert-NoEarlierFailure
+      Assert-StepPassed 'Install the provider'   # independent of the DNSSEC chain
       $out = @()
       foreach ($c in @(@{ Alg = [System.Security.Cryptography.CngAlgorithm]::ECDsaP256; Crv = 'P-256'; Size = 256; Hash = 'SHA256'; Curve = 'nistP256' },
                        @{ Alg = [System.Security.Cryptography.CngAlgorithm]::ECDsaP384; Crv = 'P-384'; Size = 384; Hash = 'SHA384'; Curve = 'nistP384' })) {
@@ -1021,7 +1044,7 @@ function Invoke-DcDnssec {
     }
 
     Step 'RSA decryption through Key Vault: a key created for all usages, OAEP-256 / OAEP / PKCS#1 round trips' {
-      Assert-NoEarlierFailure
+      Assert-StepPassed 'Install the provider'   # independent of the DNSSEC chain
       $name = "akvksp-dec-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
       $t0 = (Get-Date).AddSeconds(-1)
       $made = New-CreatedKey $name ([System.Security.Cryptography.CngAlgorithm]::Rsa) 2048 ([System.Security.Cryptography.CngKeyUsages]::AllUsages) $t0
@@ -1052,7 +1075,7 @@ function Invoke-DcDnssec {
     }
 
     Step 'The sign-only KSK refuses to decrypt (no Key Vault decrypt, no audit event 420)' {
-      Assert-NoEarlierFailure
+      Assert $script:KskName 'skipped: no KSK was created'   # independent of the steps since
       $t0 = (Get-Date).AddSeconds(-1)
       $key = [System.Security.Cryptography.CngKey]::Open($script:KskName, [System.Security.Cryptography.CngProvider]::new($ProviderName), [System.Security.Cryptography.CngKeyOpenOptions]::MachineKey)
       try {
@@ -1067,13 +1090,14 @@ function Invoke-DcDnssec {
         Assert ($null -eq $plain) "the sign-only KSK '$($script:KskName)' decrypted"
       } finally { $key.Dispose() }
       Start-Sleep -Seconds 2
-      $audit = @(Get-KspEvent @(420) $t0)
-      Assert ($audit.Count -eq 0) "$($audit.Count) decryption audit event(s) 420 after a refused decryption"
+      # Only the KSK's events: the decryption step just before wrote 420s within the same second.
+      $audit = @(Get-KspEvent @(420) $t0 | Where-Object { $_.Message -match [regex]::Escape($script:KskName) })
+      Assert ($audit.Count -eq 0) "$($audit.Count) decryption audit event(s) 420 for the KSK after a refused decryption"
       "Decrypt with '$($script:KskName)' failed as expected: $err; no event 420"
     }
 
     Step 'A created key whose role has no keys/delete: CNG delete fails with NTE_PERM, nothing changes (event 210)' {
-      Assert-NoEarlierFailure
+      Assert-StepPassed 'Install the provider'   # independent of the DNSSEC chain
       if (-not $ent.no_delete_key) { return 'skipped: this environment has no no_delete_key (older infra)' }
       $kid = "$($ent.no_delete_key)"
       $name = "akvksp-nodel-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
@@ -1105,9 +1129,9 @@ function Invoke-DcDnssec {
       Say '--- recent SECOTRON-AKV-KSP / DNS events ---'
       Show-RecentEvent @('SECOTRON-AKV-KSP') @('DNS Server')
       if ($script:SignStart) {
-        Say '--- provider calls (verbose trace, event 500) since signing started ---'
-        @(Get-KspEvent @(500, 209, 210, 211) $script:SignStart) | Select-Object -First 60 | Sort-Object TimeCreated |
-          ForEach-Object { Say "[$($_.TimeCreated.ToString('HH:mm:ss.fff'))] $($_.Id): $(($_.Message -replace '\s+', ' ').Substring(0, [Math]::Min(240, ($_.Message -replace '\s+', ' ').Length)))" }
+        Say '--- last 25 provider calls (verbose trace, event 500) and key events since signing started ---'
+        @(Get-KspEvent @(500, 209, 210, 211) $script:SignStart) | Select-Object -First 25 | Sort-Object TimeCreated |
+          ForEach-Object { $m = "[$($_.TimeCreated.ToString('HH:mm:ss.fff'))] $($_.Id): $($_.Message -replace '\s+', ' ')"; Say $(if ($m.Length -gt 200) { $m.Substring(0, 197) + '...' } else { $m }) }
       }
     }
   }
@@ -1328,11 +1352,12 @@ try {
     'adfs' { Invoke-Adfs }
   }
 } catch {
-  $results.Add([pscustomobject]@{ Name = "phase $Phase"; Ok = $false })
+  $results.Add([pscustomobject]@{ Name = "phase $Phase"; Ok = $false; Error = "$($_.Exception.Message)" })
   Say "FAIL phase $Phase :: $($_.Exception.Message)"
 }
 
 $failed = @($results | Where-Object { -not $_.Ok })
+foreach ($line in (Format-FailureRecap $results)) { Say $line }
 Say ("{0} steps, {1} passed, {2} failed" -f $results.Count, ($results.Count - $failed.Count), $failed.Count)
 # A phase that ran no step proves nothing: never PASS.
 Say $(if ($results.Count -gt 0 -and $failed.Count -eq 0) { 'AKVKSP-RESULT: PASS' } else { 'AKVKSP-RESULT: FAIL' })

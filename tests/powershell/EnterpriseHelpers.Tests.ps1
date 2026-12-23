@@ -4,7 +4,7 @@
 BeforeAll {
     $path = Join-Path $PSScriptRoot '../../scripts/windows/enterprise-test.ps1'
     $ast = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $path), [ref]$null, [ref]$null)
-    $wanted = 'Step', 'Assert', 'Assert-NoEarlierFailure', 'ConvertFrom-B64Url', 'Same-Bytes', 'Get-HttpStatus',
+    $wanted = 'Step', 'Assert', 'Assert-NoEarlierFailure', 'Assert-StepPassed', 'Format-FailureRecap', 'ConvertFrom-B64Url', 'Same-Bytes', 'Get-HttpStatus',
         'Get-CngErrorCode', 'New-Tlv', 'Read-Tlv', 'Get-TlvChildren', 'Get-TlvBytes', 'ConvertFrom-OcspResponse'
     $defs = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $wanted -contains $n.Name }, $true))
     if ($defs.Count -ne $wanted.Count) { throw "expected $($wanted.Count) functions, found $($defs.Count): $(($defs | ForEach-Object Name) -join ', ')" }
@@ -158,5 +158,27 @@ Describe 'Step / Assert / Assert-NoEarlierFailure' {
         Step 'chained' { Assert-NoEarlierFailure; 'ran' }
         $script:results[1].Ok | Should -BeFalse
         $script:said | Should -Not -Contain '  ran'
+    }
+}
+
+Describe 'Assert-StepPassed / Format-FailureRecap' {
+    BeforeEach { $script:results.Clear(); $script:said.Clear() }
+    It 'runs a step after an unrelated failure when its prerequisite passed' {
+        Step 'Install the provider' { 'ok' }
+        Step 'chain' { throw 'broken' }
+        Step 'independent' { Assert-StepPassed 'Install the provider'; 'ran' }
+        $script:results[2].Ok | Should -BeTrue
+        Step 'needs missing' { Assert-StepPassed 'Nothing like this' }
+        $script:results[3].Ok | Should -BeFalse
+    }
+    It 'recaps each failed step with its error on one truncated line' {
+        Step 'good' { 'x' }
+        Step 'bad one' { throw "line one`nline two" }
+        Step 'long' { throw ('y' * 500) }
+        $recap = @(Format-FailureRecap $script:results 120)
+        $recap.Count | Should -Be 2
+        $recap[0] | Should -Match '^FAILED: bad one :: line one line two'
+        $recap[1].Length | Should -Be 120
+        $recap[1] | Should -Match '\.\.\.$'
     }
 }
