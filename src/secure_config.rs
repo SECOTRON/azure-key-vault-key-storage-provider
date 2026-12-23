@@ -202,6 +202,34 @@ pub fn read(path: &Path) -> Result<String, ReadError> {
     }
 }
 
+/// Checks that a folder is safe to keep the configuration in (owner and DACL as for
+/// reading, and not a link). `configure` refuses to write into any other folder; it never
+/// changes permissions itself.
+pub fn check_folder(dir: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        win::check_folder(dir).map_err(|e| e.to_string())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = dir;
+        Ok(())
+    }
+}
+
+/// Checks an open file the way [`read`] checks the configuration file.
+pub fn check_file(file: &std::fs::File, path: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        win::check_file(file, path).map_err(|e| e.to_string())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (file, path);
+        Ok(())
+    }
+}
+
 #[cfg(windows)]
 mod win {
     use super::*;
@@ -419,10 +447,7 @@ mod win {
         ))
     }
 
-    pub fn read_protected(path: &Path) -> Result<String, ReadError> {
-        let dir = path
-            .parent()
-            .ok_or_else(|| ReadError::Other(format!("{} has no folder", path.display())))?;
+    pub fn check_folder(dir: &Path) -> Result<(), ReadError> {
         let meta = std::fs::symlink_metadata(dir).map_err(io_error)?;
         if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return Err(insecure(
@@ -432,7 +457,20 @@ mod win {
                 dir,
             ));
         }
-        assess(&named_security(dir)?).map_err(|why| insecure("folder", dir, why, dir))?;
+        assess(&named_security(dir)?).map_err(|why| insecure("folder", dir, why, dir))
+    }
+
+    pub fn check_file(file: &std::fs::File, path: &Path) -> Result<(), ReadError> {
+        let dir = path.parent().unwrap_or(path);
+        assess(&handle_security(file.as_raw_handle() as HANDLE)?)
+            .map_err(|why| insecure("file", path, why, dir))
+    }
+
+    pub fn read_protected(path: &Path) -> Result<String, ReadError> {
+        let dir = path
+            .parent()
+            .ok_or_else(|| ReadError::Other(format!("{} has no folder", path.display())))?;
+        check_folder(dir)?;
 
         // Check and read through the same handle, so the file cannot be swapped in between.
         let mut file = std::fs::OpenOptions::new()

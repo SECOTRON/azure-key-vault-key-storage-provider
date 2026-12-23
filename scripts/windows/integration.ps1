@@ -569,6 +569,57 @@ Step 'A configured key that does not exist in Key Vault fails and is reported' {
   Assert $threw 'CngKey.Open succeeded for a key that is missing from Key Vault'
 }
 
+# configure (docs/reference/configure.md). This process has loaded config.json already, so the
+# edits below do not affect later steps; the original file is put back byte for byte.
+Step 'configure: checks keys live, refuses to write on a failure, writes atomically with a backup and keeps the protection' {
+  $orig = [IO.File]::ReadAllBytes($cfgFile)
+  $origHash = (Get-FileHash $cfgFile).Hash
+  $dirSddl = (Get-Acl $cfgDir).Sddl
+  $oldBackups = @(Get-ChildItem $cfgDir -Filter 'config.json.bak-*' | ForEach-Object FullName)
+  $uri = $keyUris[$CaKey]
+  try {
+    $r = Invoke-Native $register @('configure', '--client-secret', 'x')
+    Assert ($r.Code -eq 2) "a secret on the command line was not refused (exit $($r.Code)): $($r.Output)"
+
+    # BrokenKey (no such key in Key Vault) fails its check: exit 5, nothing written.
+    $r = Invoke-Native $register @('configure', '--key', "Configure Test=$uri", '--dry-run')
+    Say ($r.Output -split "`r?`n" | Where-Object { $_ -match '^\s+\[' } | Out-String).TrimEnd() | Out-Host
+    Assert ($r.Code -eq 5) "dry run with a missing key should exit 5, got $($r.Code): $($r.Output)"
+    Assert ($r.Output -match '\[OK  \] keys "Configure Test": (RSA|EC) .*test signature (RS|ES)\d{3}') "no passing test signature for the new key: $($r.Output)"
+    Assert ($r.Output -match '\[FAIL\] keys "BrokenKey"') "the missing key did not fail its check: $($r.Output)"
+    $r = Invoke-Native $register @('configure', '--key', "Configure Test=$uri", '--yes')
+    Assert ($r.Code -eq 5 -and $r.Output -match 'nothing written') "a failed check still wrote (exit $($r.Code)): $($r.Output)"
+    Assert ((Get-FileHash $cfgFile).Hash -eq $origHash) 'config.json changed although the checks failed'
+
+    $r = Invoke-Native $register @('configure', '--key', "Configure Test=$uri", '--remove-key', 'BrokenKey', '--yes')
+    Assert ($r.Code -eq 0) "configure failed (exit $($r.Code)): $($r.Output)"
+    $cfg = Get-Content $cfgFile -Raw | ConvertFrom-Json
+    Assert ($cfg.keys.'Configure Test' -eq $uri) 'the new key is not in config.json'
+    Assert (-not $cfg.keys.BrokenKey) 'the removed key is still in config.json'
+    Assert ($r.Output -match [regex]::Escape($ProviderName)) "configure did not show status: $($r.Output)"
+    $backups = @(Get-ChildItem $cfgDir -Filter 'config.json.bak-*' | Where-Object { $oldBackups -notcontains $_.FullName })
+    Assert ($backups.Count -eq 1) "expected one new backup, found $($backups.Count)"
+    Assert (Same-Bytes ([IO.File]::ReadAllBytes($backups[0].FullName)) $orig) 'the backup is not the previous config.json'
+    Assert (-not (Test-Path "$cfgFile.new")) 'config.json.new was left behind'
+    Assert ((Get-Acl $cfgDir).Sddl -eq $dirSddl) 'the folder permissions changed'
+    $acl = Get-Acl $cfgFile
+    Assert ($acl.Owner -match 'SYSTEM|Administrators') "config.json is owned by $($acl.Owner)"
+    $writers = @($acl.Access | Where-Object {
+        $_.AccessControlType -eq 'Allow' -and $_.FileSystemRights -match 'Write|Modify|FullControl|Delete|ChangePermissions|TakeOwnership' -and
+        $_.IdentityReference -notmatch 'SYSTEM|Administrators|TrustedInstaller' })
+    Assert ($writers.Count -eq 0) "config.json is writable by $(($writers | ForEach-Object IdentityReference) -join ', ')"
+
+    # Unchanged: says so, writes nothing.
+    $h = (Get-FileHash $cfgFile).Hash
+    $r = Invoke-Native $register @('configure', '--key', "Configure Test=$uri", '--yes', '--no-validate')
+    Assert ($r.Code -eq 0 -and $r.Output -match 'up to date') "re-running the same change: exit $($r.Code): $($r.Output)"
+    Assert ((Get-FileHash $cfgFile).Hash -eq $h) 'an unchanged configuration was rewritten'
+  } finally {
+    [IO.File]::WriteAllBytes($cfgFile, $orig)
+    Get-ChildItem $cfgDir -Filter 'config.json.bak-*' | Where-Object { $oldBackups -notcontains $_.FullName } | Remove-Item -Force
+  }
+}
+
 Step 'Opening a key that is not configured fails cleanly' {
   $threw = $false
   try { (Open-CngKey 'NoSuchKey').Dispose() } catch { $threw = $true }

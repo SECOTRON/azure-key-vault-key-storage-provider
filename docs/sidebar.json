@@ -34,6 +34,7 @@
       "label": "Reference",
       "items": [
         "reference/configuration",
+        "reference/configure",
         "reference/cli",
         "reference/events",
         "reference/support-matrix",

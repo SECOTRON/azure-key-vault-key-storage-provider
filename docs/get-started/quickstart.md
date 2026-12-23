@@ -49,7 +49,15 @@ icacls $dir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI
 icacls $dir /setowner '*S-1-5-32-544' /T
 ```
 
-Then write the config:
+Then map the key name to the key (elevated). [`configure`](../reference/configure.md) checks it
+against Key Vault first (token, key, a test signature) and writes `config.json`:
+
+```powershell
+secotron-akv-ksp configure --key "SECOTRON Root CA R1=https://kv-pki.vault.azure.net/keys/secotron-root-ca-r1/<version>" --yes
+```
+
+Exit 5: a check failed and nothing was written (a new role assignment can take a few minutes to
+apply). Without options `configure` asks its questions instead. Or write the file by hand:
 
 ```json
 // %ProgramData%\SECOTRON\AKV-KSP\config.json
