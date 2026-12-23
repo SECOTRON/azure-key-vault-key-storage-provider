@@ -634,14 +634,15 @@ impl KeyVaultBackend {
                     id::KEYVAULT_ACCESS_DENIED,
                     "KeyVaultAccessDenied",
                     format!(
-                        "Key Vault {vault} denied access (HTTP {status}). The identity needs keys/read and \
-                         keys/sign on the key: 'Key Vault Crypto User' or the narrower 'CA Key Signer' \
-                         custom role (samples/roles). {detail}"
+                        "Key Vault {vault} denied access (HTTP {status}). The identity needs keys/read \
+                         and keys/sign/action on the key (keys/decrypt/action to decrypt): 'Key Vault \
+                         Crypto User', or the narrower 'CA Key Signer' custom role, or 'KSP Key \
+                         Creator' for keys the provider creates (samples/roles). {detail}"
                     ),
                 );
                 unavailable(format!(
-                    "Key Vault denied access ({status}); the identity needs 'Key Vault Crypto User' \
-                     or 'CA Key Signer' on the key: {detail}"
+                    "Key Vault denied access ({status}); the identity needs 'Key Vault Crypto User', \
+                     'CA Key Signer' or (for created keys) 'KSP Key Creator' on the key: {detail}"
                 ))
             }
             400 => BackendError::Unsupported(format!("Key Vault rejected the request: {detail}")),
@@ -778,19 +779,17 @@ struct Jwk {
 
 /// Parses a Key Vault key bundle into (SubjectPublicKeyInfo DER, versioned key id, usage).
 fn parse_key_bundle(body: &str) -> Result<(Vec<u8>, String, KeyUsage), BackendError> {
-    let bundle: KeyBundle = serde_json::from_str(body)
-        .map_err(|e| unavailable(format!("unexpected Key Vault key response: {e}")))?;
-    let usage = KeyUsage::from_ops(bundle.key.key_ops.as_deref());
-    parse_key_bundle_tags(body).map(|(spki, kid, _)| (spki, kid, usage))
+    parse_key_bundle_tags(body).map(|(spki, kid, _, usage)| (spki, kid, usage))
 }
 
 type Tags = HashMap<String, String>;
 
 /// Like `parse_key_bundle`, with the key's tags.
-fn parse_key_bundle_tags(body: &str) -> Result<(Vec<u8>, String, Tags), BackendError> {
+fn parse_key_bundle_tags(body: &str) -> Result<(Vec<u8>, String, Tags, KeyUsage), BackendError> {
     let bundle: KeyBundle = serde_json::from_str(body)
         .map_err(|e| unavailable(format!("unexpected Key Vault key response: {e}")))?;
     let tags = bundle.tags.unwrap_or_default();
+    let usage = KeyUsage::from_ops(bundle.key.key_ops.as_deref());
     let k = bundle.key;
     if let Some(ops) = &k.key_ops {
         if !ops.iter().any(|o| o == "sign" || o == "decrypt") {
@@ -821,7 +820,7 @@ fn parse_key_bundle_tags(body: &str) -> Result<(Vec<u8>, String, Tags), BackendE
         }
         other => return Err(BackendError::Unsupported(format!("key type {other}"))),
     };
-    Ok((spki, k.kid, tags))
+    Ok((spki, k.kid, tags, usage))
 }
 
 /// Key Vault key names: 1-127 of `[0-9a-zA-Z-]`.
@@ -847,14 +846,19 @@ impl KeyVaultBackend {
 
     /// A returned key on the vault's own host, with a version.
     fn named_key(&self, kr: &KeyRef, body: &str) -> Result<NamedKey, BackendError> {
-        let (spki, kid, tags) = parse_key_bundle_tags(body)?;
+        let (spki, kid, tags, usage) = parse_key_bundle_tags(body)?;
         let parsed = KeyRef::parse(&kid, self.allow_insecure)?;
         if parsed.host() != kr.host() || parsed.version.is_none() {
             return Err(unavailable(format!(
                 "Key Vault returned an unexpected key id {kid:?}, refusing to use it"
             )));
         }
-        Ok(NamedKey { kid, spki, tags })
+        Ok(NamedKey {
+            kid,
+            spki,
+            tags,
+            usage,
+        })
     }
 }
 
@@ -1156,6 +1160,7 @@ mod tests {
         assert_eq!(found.kid, format!("{}/keys/dnssec-x/v9", m.base));
         assert_eq!(found.spki, RSA);
         assert_eq!(found.tags["cng-name"], "{X}");
+        assert_eq!(found.usage, KeyUsage::SIGN, "from the bundle's key_ops");
 
         let spec = NewKeySpec {
             kty: "RSA-HSM",
@@ -1394,6 +1399,8 @@ mod tests {
             (id::KEYVAULT_ACCESS_DENIED, Level::Error)
         );
         assert!(ev[0].message.contains("Key Vault Crypto User"));
+        assert!(ev[0].message.contains("keys/decrypt/action"));
+        assert!(ev[0].message.contains("'KSP Key Creator'"));
         assert!(!ev[0].text().contains("secret-ca-name"));
 
         let m = Mock::start(|_, _| json(404, "{}"));

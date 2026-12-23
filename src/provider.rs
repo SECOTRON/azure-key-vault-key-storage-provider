@@ -237,7 +237,7 @@ impl Provider {
                 return Err(self.refuse_generation(
                     name,
                     "it would replace an existing key with the same name; this provider never \
-                     replaces or deletes keys in Key Vault",
+                     replaces existing keys",
                 ));
             }
             return Err(KspError::Exists);
@@ -319,6 +319,18 @@ impl Provider {
             Some(k)
                 if k.tags.get("cng-name") == Some(&g.name) && k.tags.get("host") == Some(&host) =>
             {
+                // It must also allow what this request asks for, no more and no less: a key
+                // created for signing is not silently handed out for decryption (or back).
+                let wanted = spec_usage(&spec);
+                if k.usage != wanted {
+                    fail(format!(
+                        "{kv_name} exists from an earlier attempt for this key name, but it {} \
+                         and this request asks that it {}; nothing was changed",
+                        usage_text(k.usage),
+                        usage_text(wanted)
+                    ));
+                    return Err(KspError::Exists);
+                }
                 (k, true)
             }
             Some(_) => {
@@ -377,7 +389,7 @@ impl Provider {
             "KeyCreated",
             Level::Info,
             format!(
-                "{} a {} {}-bit key in Key Vault: {} (sign and verify only, not exportable).",
+                "{} a {} {}-bit key in Key Vault: {} (key_ops {}, not exportable).",
                 if reused {
                     "Used the key an earlier attempt created,"
                 } else {
@@ -385,7 +397,8 @@ impl Provider {
                 },
                 spec.kty,
                 key.bits(),
-                made.kid
+                made.kid,
+                spec.key_ops.join("/")
             ),
         )
         .prop("process", diag::sanitize(&self.process))
@@ -440,7 +453,22 @@ impl Provider {
             )));
             return Err(KspError::AccessDenied);
         }
-        self.generated.remove(name).map_err(KspError::Internal)?;
+        if let Err(e) = self.generated.remove(name) {
+            // Key Vault deleted the key but the name still points at it: opening it fails
+            // until the record is removed by hand.
+            diag::emit(with_name(Event::new(
+                diag::id::KEY_CREATE_FAILED,
+                "KeyDeleteFailed",
+                Level::Error,
+                format!(
+                    "A created key was deleted in Key Vault ({uri} is soft-deleted), but its \
+                     record could not be removed ({e}): the key name now points at a deleted \
+                     key. Remove the value from HKLM\\{} by hand.",
+                    created::GENERATED_REGISTRY_KEY
+                ),
+            )));
+            return Err(KspError::Internal(e));
+        }
         diag::emit(with_name(Event::new(
             diag::id::KEY_CREATED,
             "KeyDeleted",
@@ -673,6 +701,16 @@ fn spec_usage(spec: &NewKeySpec) -> KeyUsage {
     KeyUsage {
         sign: spec.key_ops.contains(&"sign"),
         decrypt: spec.key_ops.contains(&"decrypt"),
+    }
+}
+
+/// What a usage allows, for messages.
+fn usage_text(usage: KeyUsage) -> &'static str {
+    match (usage.sign, usage.decrypt) {
+        (true, true) => "signs and decrypts",
+        (true, false) => "only signs",
+        (false, true) => "only decrypts",
+        (false, false) => "neither signs nor decrypts",
     }
 }
 
@@ -1394,11 +1432,12 @@ mod tests {
         let k = p.open_key("RsaCA").unwrap();
         let sink = Arc::new(Collect::default());
         diag::with_local_sinks(vec![sink.clone()], || {
-            diag::set_audit(false);
-            k.sign(&[1; 32], BCRYPT_PAD_PKCS1, Some("SHA256")).unwrap();
-            diag::set_audit(true);
-            k.sign(&[1; 32], BCRYPT_PAD_PKCS1, Some("SHA256")).unwrap();
-            diag::set_audit(false);
+            diag::testing::with_audit(false, || {
+                k.sign(&[1; 32], BCRYPT_PAD_PKCS1, Some("SHA256")).unwrap()
+            });
+            diag::testing::with_audit(true, || {
+                k.sign(&[1; 32], BCRYPT_PAD_PKCS1, Some("SHA256")).unwrap()
+            });
         });
 
         let ev = sink.events();
@@ -1650,6 +1689,16 @@ mod tests {
         }
         let long = key_vault_name(&"p".repeat(40), &"x".repeat(255));
         assert_eq!(long.len(), 127);
+        // Exactly 127 characters with the longest prefix: kept as is, no hash.
+        let exact = "y".repeat(127 - 40);
+        assert_eq!(
+            key_vault_name(&"p".repeat(40), &exact),
+            format!("{}{exact}", "p".repeat(40))
+        );
+        // One more: shortened to 127 with a hash.
+        let over = key_vault_name(&"p".repeat(40), &"y".repeat(88));
+        assert_eq!(over.len(), 127);
+        assert_ne!(over, key_vault_name(&"p".repeat(40), &"y".repeat(89)));
     }
 
     #[test]
@@ -1819,6 +1868,7 @@ mod tests {
                 kid: format!("{VAULT}/keys/{kv}/v7"),
                 spki: RSA.to_vec(),
                 tags: [("cng-name".to_string(), "{SOMETHING-ELSE}".to_string())].into(),
+                usage: KeyUsage::SIGN,
             },
         );
         let sink = Arc::new(Collect::default());
@@ -1828,6 +1878,186 @@ mod tests {
         assert!(matches!(r, Err(KspError::Exists)));
         assert_eq!(sink.events()[0].id, diag::id::KEY_CREATE_FAILED);
         assert_eq!(generated.uri("{OTHER}"), None);
+    }
+
+    #[test]
+    fn an_earlier_key_with_other_key_ops_is_not_reused() {
+        use crate::diag::testing::Collect;
+        let (backend, generated, p) = creating("");
+        // An earlier attempt for this name on this computer created a sign-only key.
+        let kv = key_vault_name("dnssec-", GUID);
+        backend.named.lock().unwrap().insert(
+            format!("{VAULT}/keys/{kv}"),
+            crate::backend::NamedKey {
+                kid: format!("{VAULT}/keys/{kv}/v3"),
+                spki: RSA.to_vec(),
+                tags: [
+                    ("cng-name".to_string(), GUID.to_string()),
+                    ("host".to_string(), host_name()),
+                ]
+                .into(),
+                usage: KeyUsage::SIGN,
+            },
+        );
+        let mut g = p.start_generation(GUID, "RSA", false).unwrap();
+        g.set_property(PROP_KEY_USAGE, &NCRYPT_ALLOW_ALL_USAGES.to_le_bytes())
+            .unwrap();
+        let sink = Arc::new(Collect::default());
+        let r = diag::with_local_sinks(vec![sink.clone()], || p.generate(&g));
+        assert!(matches!(r, Err(KspError::Exists)), "{:?}", r.err());
+        let ev = sink.events();
+        assert_eq!(
+            (ev[0].id, ev[0].level),
+            (diag::id::KEY_CREATE_FAILED, Level::Error)
+        );
+        assert!(ev[0].text().contains("only signs"), "{}", ev[0].text());
+        assert!(backend.creates.lock().unwrap().is_empty());
+        assert_eq!(generated.uri(GUID), None);
+        // The same usage as before is reused.
+        let g = p.start_generation(GUID, "RSA", false).unwrap();
+        assert_eq!(p.generate(&g).unwrap().uri, format!("{VAULT}/keys/{kv}/v3"));
+    }
+
+    #[test]
+    fn a_created_key_that_cannot_be_recorded_is_reported() {
+        use crate::created::testing::FailingStore;
+        use crate::diag::testing::Collect;
+        let (backend, _, p) = creating("");
+        let p = p.with_generated(Arc::new(FailingStore {
+            fail_record: true,
+            ..Default::default()
+        }));
+        let sink = Arc::new(Collect::default());
+        let r = diag::with_local_sinks(vec![sink.clone()], || {
+            p.generate(&p.start_generation(GUID, "RSA", false).unwrap())
+        });
+        assert!(matches!(r, Err(KspError::Internal(_))));
+        let ev = sink.events();
+        assert!(
+            ev.iter().any(|e| e.id == diag::id::KEY_CREATE_FAILED
+                && e.level == Level::Error
+                && e.text().contains("was created but could not be recorded")),
+            "{ev:?}"
+        );
+        assert!(!ev.iter().any(|e| e.id == diag::id::KEY_CREATED));
+        // The key exists in Key Vault; a retry finds it (see the idempotency test).
+        assert_eq!(backend.named.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_deleted_key_whose_record_cannot_be_removed_is_reported() {
+        use crate::created::testing::FailingStore;
+        use crate::diag::testing::Collect;
+        let (backend, _, p) = creating("");
+        let store = Arc::new(FailingStore {
+            fail_remove: true,
+            ..Default::default()
+        });
+        let p = p.with_generated(store.clone());
+        let key = p
+            .generate(&p.start_generation(GUID, "RSA", false).unwrap())
+            .unwrap();
+        let sink = Arc::new(Collect::default());
+        let r = diag::with_local_sinks(vec![sink.clone()], || p.delete_generated(GUID));
+        assert!(matches!(r, Err(KspError::Internal(_))));
+        assert!(
+            !backend
+                .named
+                .lock()
+                .unwrap()
+                .values()
+                .any(|k| k.kid == key.uri),
+            "deleted in Key Vault"
+        );
+        assert_eq!(store.uri(GUID).as_deref(), Some(key.uri.as_str()));
+        let ev = sink.events();
+        assert_eq!(ev.len(), 1, "{ev:?}");
+        assert!(
+            ev[0].id == diag::id::KEY_CREATE_FAILED
+                && ev[0].name == "KeyDeleteFailed"
+                && ev[0].level == Level::Error
+                && ev[0].text().contains("points at a deleted key"),
+            "{ev:?}"
+        );
+    }
+
+    #[test]
+    fn every_key_vault_size_and_curve_is_created() {
+        let (backend, _, p) = creating("");
+        for (i, (alg, bits)) in [
+            ("RSA", 2048u32),
+            ("RSA", 3072),
+            ("RSA", 4096),
+            ("ECDSA_P256", 256),
+            ("ECDSA_P384", 384),
+            ("ECDSA_P521", 521),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut g = p
+                .start_generation(&format!("{{K{i}}}"), alg, false)
+                .unwrap();
+            if alg == "RSA" {
+                g.set_property(PROP_LENGTH, &bits.to_le_bytes()).unwrap();
+            }
+            let k = p.generate(&g).unwrap();
+            assert_eq!((k.algorithm(), k.bits()), (alg, bits));
+            let creates = backend.creates.lock().unwrap();
+            let spec = &creates.last().unwrap().2;
+            if alg == "RSA" {
+                assert_eq!((spec.kty, spec.key_size), ("RSA-HSM", Some(bits)));
+            } else {
+                assert_eq!(spec.kty, "EC");
+                assert_eq!(spec.crv.map(|c| c[2..].parse::<u32>().unwrap()), Some(bits));
+            }
+        }
+    }
+
+    #[test]
+    fn re_creating_a_soft_deleted_name_fails_and_records_nothing() {
+        use crate::diag::testing::Collect;
+        let (_, generated, p) = creating("");
+        p.generate(&p.start_generation(GUID, "RSA", false).unwrap())
+            .unwrap();
+        p.delete_generated(GUID).unwrap();
+        // Key Vault keeps the deleted key: the same Key Vault name cannot be created again.
+        let sink = Arc::new(Collect::default());
+        let r = diag::with_local_sinks(vec![sink.clone()], || {
+            p.generate(&p.start_generation(GUID, "RSA", false).unwrap())
+        });
+        assert!(r.is_err());
+        let ev = sink.events();
+        assert!(
+            ev[0].id == diag::id::KEY_CREATE_FAILED
+                && ev[0].level == Level::Error
+                && ev[0].text().contains("409"),
+            "{ev:?}"
+        );
+        assert_eq!(generated.uri(GUID), None);
+        assert!(p.key_names().iter().all(|n| n != GUID));
+    }
+
+    #[test]
+    fn generated_keys_are_listed_while_their_vault_is() {
+        let (backend, generated, p) = creating("");
+        p.generate(&p.start_generation(GUID, "RSA", false).unwrap())
+            .unwrap();
+        p.generate(
+            &p.start_generation("dns-ksk-1", "ECDSA_P256", false)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(p.key_names(), ["CA", "dns-ksk-1", GUID]);
+        // config.json without the create section: the keys stay in Key Vault but are hidden.
+        let without = Provider::with_created(
+            backend,
+            Config::load(r#"{"keys":{"CA":"https://kv-ca.vault.azure.net/keys/ca/1"}}"#).unwrap(),
+            Arc::new(crate::created::Memory::default()),
+        )
+        .with_generated(generated.clone());
+        assert_eq!(without.key_names(), ["CA"]);
+        assert_eq!(generated.names().len(), 2, "records kept");
     }
 
     #[test]
@@ -1950,10 +2180,7 @@ mod tests {
         let k = p.open_key("Rsa").unwrap();
         let sink = Arc::new(Collect::default());
         let plain = diag::with_local_sinks(vec![sink.clone()], || {
-            diag::set_audit(true);
-            let r = k.decrypt(&[5; 256], DecryptScheme::OaepSha256);
-            diag::set_audit(false);
-            r
+            diag::testing::with_audit(true, || k.decrypt(&[5; 256], DecryptScheme::OaepSha256))
         })
         .unwrap();
         assert_eq!(plain, crate::fake::PLAINTEXT);
@@ -2071,8 +2298,22 @@ mod tests {
         let mut g = p.start_generation("{DEC}", "RSA", false).unwrap();
         g.set_property(PROP_KEY_USAGE, &NCRYPT_ALLOW_ALL_USAGES.to_le_bytes())
             .unwrap();
-        let k = p.generate(&g).unwrap();
+        let sink = Arc::new(crate::diag::testing::Collect::default());
+        let k = diag::with_local_sinks(vec![sink.clone()], || p.generate(&g)).unwrap();
         assert_eq!(k.property(PROP_KEY_USAGE, 7).unwrap(), 3u32.to_le_bytes());
+        let created = sink
+            .events()
+            .into_iter()
+            .find(|e| e.id == diag::id::KEY_CREATED)
+            .unwrap();
+        assert!(
+            created
+                .text()
+                .contains("(key_ops sign/verify/encrypt/decrypt, not exportable)"),
+            "{}",
+            created.text()
+        );
+        assert!(!created.text().contains("sign and verify only"));
         let creates = backend.creates.lock().unwrap();
         assert_eq!(
             creates.last().unwrap().2.key_ops,
