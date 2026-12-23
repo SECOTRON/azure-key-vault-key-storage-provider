@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.2.1](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/compare/v0.2.0...v0.2.1) (2026-12-23)
+
+
+### Bug Fixes
+
+* **ksp/config:** reject duplicate create processes, warn on unknown settings ([f537efa](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/commit/f537efa42fe76b20ba7dbb5fbbdafb7bc1a96b22))
+* **ksp/created:** case-insensitive in-memory store, testable registry store ([54fc790](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/commit/54fc790ac0198a04c4bc1c7b4bf056c71921ed81))
+* **ksp/create:** reuse only keys with the requested key_ops; report half-done deletes ([e03ba1f](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/commit/e03ba1ff5025b4edd7435453d1258ea3d8877da8))
+
 ## [0.2.0](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/compare/v0.1.1...v0.2.0) (2026-12-22)
 
 
