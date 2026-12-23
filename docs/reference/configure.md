@@ -26,6 +26,7 @@ they are.
 | `--create "PROCESS=VAULT[;kty=RSA-HSM,EC-HSM][;prefix=P]"`, `--remove-create PROCESS` | [`create`](configuration.md#key-creation). Tags set by hand are kept |
 | `--event-log`, `--audit`, `--verbose` `on\|off`; `--app-insights-stdin`, `--no-app-insights` | `diagnostics`. The connection string is read from stdin |
 | `--replace` | start from an empty file |
+| `--migrate`, `--migrate --check` | [migrate an older file](#migrating-an-older-configjson) |
 | `--no-validate`, `--no-sign-test`, `--dry-run`, `--force`, `--yes` | skip the Key Vault checks, skip only the test signature, write nothing, write despite a failed check, don't ask before writing |
 
 Secrets never go on the command line: an option with `secret` in its name is refused. In the
@@ -56,9 +57,30 @@ kept as `config.json.bak-<UTC time>` in the same folder. Permissions are never c
 unprotected folder or file is refused with the `icacls` commands that fix it. Then `configure`
 shows [`status`](cli.md). Restart services that use the provider (`Restart-Service certsvc`).
 
+## Migrating an older config.json
+
+`configure --migrate` brings a file from an older version, or edited by hand, to the current form,
+then checks and writes it like any other change (diff, backup):
+
+- The older top-level `managed_identity_client_id` becomes an `auth` block.
+- Settings the provider ignores (event 101): a close misspelling of a known one is renamed
+  (`allowed_caller` → `allowed_callers`, `diagnostics.verbos` → `verbose`); anything else is
+  removed, since it had no effect.
+- Key URIs without a version are pinned to the current version (needs Key Vault; skipped with
+  `--no-validate`).
+
+Run without options, `configure` offers the same fixes first. For a compliance script:
+
+```powershell
+secotron-akv-ksp configure --migrate --check   # exit 6: config.json needs migrating
+```
+
+## Exit codes
+
 | Exit code | Meaning |
 | --- | --- |
 | 0 | written, or nothing to change |
 | 5 | a Key Vault check failed: nothing written (written with `--force`) |
+| 6 | `--migrate --check`: config.json needs migrating |
 | 1 | error (not elevated, unprotected folder, invalid result) |
 | 2 | usage (unknown option, missing value, no options without a terminal) |

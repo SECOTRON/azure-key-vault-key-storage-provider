@@ -620,6 +620,36 @@ Step 'configure: checks keys live, refuses to write on a failure, writes atomica
   }
 }
 
+Step 'configure --migrate: misspelt settings renamed, unversioned key pinned, backup kept' {
+  $orig = [IO.File]::ReadAllBytes($cfgFile)
+  $oldBackups = @(Get-ChildItem $cfgDir -Filter 'config.json.bak-*' | ForEach-Object FullName)
+  $unversioned = $keyUris[$CaKey] -replace '/[0-9a-fA-F]{32}$', ''
+  try {
+    # Hand-edited the old way: a misspelt top-level and diagnostics setting, no key version.
+    $legacy = @{ keys = @{ 'Migrate Test' = $unversioned }; allowed_caller = @('S-1-5-19'); diagnostics = @{ verbos = $true } }
+    [IO.File]::WriteAllText($cfgFile, ($legacy | ConvertTo-Json -Depth 4))
+    $r = Invoke-Native $register @('configure', '--migrate', '--check')
+    Assert ($r.Code -eq 6) "--migrate --check on an old file should exit 6, got $($r.Code): $($r.Output)"
+    Assert ($r.Output -match 'allowed_callers' -and $r.Output -match 'no version') "--check does not name the fixes: $($r.Output)"
+
+    $r = Invoke-Native $register @('configure', '--migrate', '--yes')
+    Assert ($r.Code -eq 0) "--migrate failed (exit $($r.Code)): $($r.Output)"
+    $cfg = Get-Content $cfgFile -Raw | ConvertFrom-Json
+    Assert (@($cfg.allowed_callers) -contains 'S-1-5-19') 'allowed_caller was not renamed'
+    Assert (-not $cfg.PSObject.Properties['allowed_caller']) 'the misspelt setting is still there'
+    Assert ($cfg.diagnostics.verbose -eq $true) 'diagnostics.verbos was not renamed'
+    Assert ($cfg.keys.'Migrate Test' -match ([regex]::Escape($unversioned) + '/[0-9a-f]{32}$')) "the key was not pinned: $($cfg.keys.'Migrate Test')"
+    $backups = @(Get-ChildItem $cfgDir -Filter 'config.json.bak-*' | Where-Object { $oldBackups -notcontains $_.FullName })
+    Assert ($backups.Count -eq 1) "expected one backup of the old file, found $($backups.Count)"
+
+    $r = Invoke-Native $register @('configure', '--migrate', '--check')
+    Assert ($r.Code -eq 0) "a migrated file still needs migrating (exit $($r.Code)): $($r.Output)"
+  } finally {
+    [IO.File]::WriteAllBytes($cfgFile, $orig)
+    Get-ChildItem $cfgDir -Filter 'config.json.bak-*' | Where-Object { $oldBackups -notcontains $_.FullName } | Remove-Item -Force
+  }
+}
+
 Step 'Opening a key that is not configured fails cleanly' {
   $threw = $false
   try { (Open-CngKey 'NoSuchKey').Dispose() } catch { $threw = $true }

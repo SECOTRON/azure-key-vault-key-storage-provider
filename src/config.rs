@@ -43,7 +43,7 @@ pub struct Config {
 }
 
 /// Every top-level field `Config` reads.
-const KNOWN_FIELDS: [&str; 7] = [
+pub const KNOWN_FIELDS: [&str; 7] = [
     "keys",
     "new_keys",
     "managed_identity_client_id",

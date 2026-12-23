@@ -19,7 +19,7 @@ and registers the Event Log source `SECOTRON-AKV-KSP`.
 | Command | Exit codes | Notes |
 | --- | --- | --- |
 | `status` | 0 healthy, 1 not registered, 3 hidden behind a failing provider | Checks registration and provider order only: not `config.json` contents (beyond printing an error), not Key Vault. Also reports the [`create`](configuration.md#key-creation) section and how many created keys are recorded (`HKLM\SOFTWARE\SECOTRON\AKV-KSP\GeneratedKeys`) |
-| `configure` | 0 written or unchanged, 5 a Key Vault check failed (nothing written), 1 failed | [configure](configure.md) |
+| `configure` | 0 written or unchanged, 5 a Key Vault check failed (nothing written), 6 `--migrate --check`: migration needed, 1 failed | [configure](configure.md) |
 | `check-update` | 0 up to date, 4 newer release available, 1 check failed | |
 | `install`, `uninstall`, `set-secret`, `remove-secret` | 0 done, 1 failed | `set-secret` reads the secret from stdin, never from the command line |
 | any | 2 usage error (unknown command or missing argument) | |

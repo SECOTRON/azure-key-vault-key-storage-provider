@@ -9,6 +9,7 @@
 pub mod checks;
 pub mod diff;
 pub mod interactive;
+pub mod migrate;
 #[cfg(windows)]
 pub mod win;
 pub mod write;
@@ -21,6 +22,8 @@ pub type Doc = Map<String, Value>;
 
 /// Exit code when a live check failed (nothing is written without `--force`).
 pub const EXIT_CHECK_FAILED: i32 = 5;
+/// Exit code of `--migrate --check` when config.json needs migrating.
+pub const EXIT_MIGRATION_NEEDED: i32 = 6;
 
 /// Parses config.json text (a UTF-8 BOM is fine) into an object.
 pub fn parse_doc(text: &str) -> Result<Doc, String> {
@@ -365,6 +368,10 @@ pub struct Args {
     pub dry_run: bool,
     pub yes: bool,
     pub force: bool,
+    /// Bring an older config.json to the current form.
+    pub migrate: bool,
+    /// With `migrate`: only report whether migration is needed (exit 6), write nothing.
+    pub check: bool,
 }
 
 pub const USAGE: &str = "\
@@ -388,7 +395,10 @@ usage: secotron-akv-ksp configure                 (questions; starts from the cu
   --no-sign-test            check token and key, but do not sign a test digest
   --dry-run                 show the result and the checks, write nothing
   --force                   write even if a Key Vault check failed
-  --yes                     do not ask before writing";
+  --yes                     do not ask before writing
+  --migrate                 bring an older config.json to the current form (legacy settings,
+                            misspelt or unknown settings, unversioned key URIs)
+  --migrate --check         only report: exit 6 if config.json needs migrating";
 
 fn on_off(flag: &str, v: &str) -> Result<bool, String> {
     match v.to_ascii_lowercase().as_str() {
@@ -469,6 +479,8 @@ impl Args {
                 "--dry-run" => a.dry_run = true,
                 "--yes" | "-y" => a.yes = true,
                 "--force" => a.force = true,
+                "--migrate" => a.migrate = true,
+                "--check" => a.check = true,
                 _ if flag.contains("secret") => {
                     return Err(format!(
                         "{flag}: secrets are never taken on the command line; use \
@@ -480,6 +492,9 @@ impl Args {
         }
         if a.app_insights_stdin && a.no_app_insights {
             return Err("--app-insights-stdin and --no-app-insights exclude each other".into());
+        }
+        if a.check && !a.migrate {
+            return Err("--check goes with --migrate".into());
         }
         if a.auth.as_deref() != Some("sp")
             && (a.tenant_id.is_some() || a.certificate_thumbprint.is_some())
@@ -506,6 +521,7 @@ impl Args {
             || self.app_insights_stdin
             || self.no_app_insights
             || self.replace
+            || self.migrate
     }
 
     /// Applies the flags. `resolve` turns an account name into a SID (a SID stays as is);
@@ -793,6 +809,9 @@ mod tests {
         assert!(!args(&[]).edits());
         assert!(!args(&["--dry-run", "--no-validate"]).edits());
         assert!(args(&["--audit", "on"]).edits());
+        assert!(args(&["--migrate"]).edits());
+        assert!(Args::parse(&["--check"]).is_err());
+        assert!(args(&["--migrate", "--check"]).check);
         assert!(Args::parse(&["--bogus"]).is_err());
     }
 
