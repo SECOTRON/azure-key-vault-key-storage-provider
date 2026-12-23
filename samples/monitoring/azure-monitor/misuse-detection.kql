@@ -12,22 +12,25 @@ let caIdentity = "00000000-0000-0000-0000-000000000000"; // object id of the CA'
 let caAddresses = dynamic(["10.0.1.4"]);                  // private IP(s) of the CA server
 
 
-// (m1) KeySign by anyone other than the CA's identity, or from an unexpected address
+// (m1) KeySign / KeyDecrypt by anyone other than the CA's identity, or from an unexpected address.
+//      The object id is logged as claim "oid" or under its full claim URI, depending on the token.
 AZKVAuditLogs
 | where TimeGenerated > ago(1d)
-| where OperationName == "KeySign" and tostring(RequestUri) has strcat("/keys/", caKey, "/")
-| extend caller = tostring(Identity.claim.oid)
+| where OperationName in ("KeySign", "KeyDecrypt") and tostring(RequestUri) has strcat("/keys/", caKey, "/")
+| extend caller = tostring(coalesce(Identity.claim.oid, Identity.claim["http://schemas.microsoft.com/identity/claims/objectidentifier"]))
 | where caller != caIdentity or CallerIpAddress !in (caAddresses)
-| project TimeGenerated, caller, CallerIpAddress, ResultSignature, RequestUri, _ResourceId
+| project TimeGenerated, OperationName, caller, CallerIpAddress, ResultSignature, RequestUri, _ResourceId
 
 
 // (m1, legacy) the same in AzureDiagnostics
 AzureDiagnostics
 | where TimeGenerated > ago(1d)
-| where ResourceProvider == "MICROSOFT.KEYVAULT" and OperationName == "KeySign"
+| where ResourceProvider == "MICROSOFT.KEYVAULT" and OperationName in ("KeySign", "KeyDecrypt")
 | where requestUri_s has strcat("/keys/", caKey, "/")
-| where identity_claim_oid_g != caIdentity or CallerIPAddress !in (caAddresses)
-| project TimeGenerated, identity_claim_oid_g, CallerIPAddress, ResultSignature, requestUri_s
+| extend caller = coalesce(tostring(column_ifexists("identity_claim_oid_g", "")),
+                           tostring(column_ifexists("identity_claim_http_schemas_microsoft_com_identity_claims_objectidentifier_g", "")))
+| where caller != caIdentity or CallerIPAddress !in (caAddresses)
+| project TimeGenerated, OperationName, caller, CallerIPAddress, ResultSignature, requestUri_s
 
 
 // (m2) Unusual signing volume: hourly KeySign count far above the 14-day baseline

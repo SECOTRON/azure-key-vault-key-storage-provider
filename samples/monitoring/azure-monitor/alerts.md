@@ -8,7 +8,7 @@ workspace (for `Event`) or the Application Insights resource (for
 | Alert | Scope | Query | Condition | Frequency / window | Severity |
 |---|---|---|---|---|---|
 | KSP cannot reach or use Key Vault | Workspace | see 1 | Number of results > 0 | 5 min / 5 min | 1 (Error) |
-| Signing failures | App Insights | see 2 | Number of results > 0 | 5 min / 5 min | 1 (Error) |
+| Signing, decryption and key failures | App Insights | see 2 | Number of results > 0 | 5 min / 5 min | 1 (Error) |
 | Sustained throttling | App Insights | see 3 | Number of results > 0 | 15 min / 30 min | 2 (Warning) |
 | KSP not signing anymore (optional) | App Insights | see 4 | Number of results > 0 | 1 h / 1 h | 2 (Warning) |
 | CA key used by another identity or address | Workspace | [`misuse-detection.kql`](misuse-detection.kql) m1 | Number of results > 0 | 5 min / 5 min | 0 (Critical) |
@@ -26,7 +26,7 @@ one alert per server.
 ```kusto
 Event
 | where Source == "SECOTRON-AKV-KSP"
-| where EventID in (101, 202, 203, 205, 207, 300, 400, 900)
+| where EventID in (101, 202, 203, 205, 207, 211, 300, 400, 401, 900)
     or (EventID == 200 and EventLevelName == "Error")
 | project TimeGenerated, Computer, EventID, RenderedDescription
 ```
@@ -34,13 +34,13 @@ Event
 Event Log entries are rate-limited to one per event ID per 60 s, so count the
 *presence* of an event, not its volume.
 
-## 2. Signing failures (App Insights, every failed signature)
+## 2. Signing, decryption and key failures (App Insights, every failure)
 
 ```kusto
 customEvents
 | where cloud_RoleName == "secotron-akv-ksp"
-| where name in ("SignFailed", "KeyVaultAccessDenied", "TokenFailure", "KeyNotFound", "InternalError", "ConfigError")
-| summarize failures = count() by cloud_RoleInstance, name
+| where tostring(customDimensions.level) == "Error"
+| summarize failures = count() by cloud_RoleInstance, name, eventId = tostring(customDimensions.eventId)
 ```
 
 ## 3. Sustained throttling

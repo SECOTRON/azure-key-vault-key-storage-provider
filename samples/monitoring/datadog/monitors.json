@@ -1,10 +1,13 @@
 [
   {
-    "name": "[SECOTRON AKV KSP] Key Vault access denied / token failure / key not found on {{host.name}}",
+    "name": "[SECOTRON AKV KSP] Cannot use Key Vault (config, access, token, key, outage) on {{host.name}}",
     "type": "log alert",
-    "query": "logs(\"source:secotron-akv-ksp (@Event.System.EventID:(202 OR 203 OR 300) OR @Event.System.EventID.value:(202 OR 203 OR 300))\").index(\"*\").rollup(\"count\").by(\"host\").last(\"5m\") > 0",
-    "message": "The SECOTRON Azure Key Vault KSP on {{host.name}} cannot sign: access denied (202), managed identity token failure (300) or configured key missing in Key Vault (203).\n\nCheck the 'Key Vault Crypto User' role assignment for the machine identity, the IMDS/token endpoint and the key name in config.json. See TROUBLESHOOTING.md.\n\n@your-oncall-handle",
-    "tags": ["service:secotron-akv-ksp", "team:pki"],
+    "query": "logs(\"source:secotron-akv-ksp ((@Event.System.EventID:(101 OR 202 OR 203 OR 300) OR @Event.System.EventID.value:(101 OR 202 OR 203 OR 300)) OR (status:error (@Event.System.EventID:200 OR @Event.System.EventID.value:200)))\").index(\"*\").rollup(\"count\").by(\"host\").last(\"5m\") > 0",
+    "message": "The SECOTRON Azure Key Vault KSP on {{host.name}} cannot use Key Vault: invalid config.json (101), Key Vault unreachable after retries (200), access denied (202), key not found (203) or no token (300).\n\nCheck config.json, the role on the key (keys/read + keys/sign/action, plus keys/decrypt/action for decryption keys), the identity endpoint and the network path. See https://docs.secotron.eu/ksp/operations/troubleshooting/\n\n@your-oncall-handle",
+    "tags": [
+      "service:secotron-akv-ksp",
+      "team:pki"
+    ],
     "priority": 1,
     "options": {
       "thresholds": {
@@ -21,7 +24,10 @@
     "type": "log alert",
     "query": "logs(\"source:secotron-akv-ksp (@Event.System.EventID:201 OR @Event.System.EventID.value:201)\").index(\"*\").rollup(\"count\").by(\"host\").last(\"30m\") > 20",
     "message": "Key Vault is throttling (HTTP 429) signing requests from {{host.name}} for a sustained period. The KSP retries automatically, but signing latency increases.\n\nThe Event Log entry is rate-limited to one per minute, so {{value}} events in 30 minutes means throttling was seen in most minutes. Check the vault's sign-ops-per-10s limit and other consumers of the same vault.\n\n@your-oncall-handle",
-    "tags": ["service:secotron-akv-ksp", "team:pki"],
+    "tags": [
+      "service:secotron-akv-ksp",
+      "team:pki"
+    ],
     "priority": 3,
     "options": {
       "thresholds": {
@@ -35,11 +41,14 @@
     }
   },
   {
-    "name": "[SECOTRON AKV KSP] Signing failures on {{host.name}}",
+    "name": "[SECOTRON AKV KSP] Signing, decryption or key creation failures on {{host.name}}",
     "type": "log alert",
-    "query": "logs(\"source:secotron-akv-ksp (@Event.System.EventID:(400 OR 900) OR @Event.System.EventID.value:(400 OR 900))\").index(\"*\").rollup(\"count\").by(\"host\").last(\"5m\") > 0",
-    "message": "The SECOTRON Azure Key Vault KSP on {{host.name}} reported a signing failure (400) or internal error (900). Certificate issuance or CRL publication may be failing.\n\nOpen the Application event log (source SECOTRON-AKV-KSP) on the host for details. See TROUBLESHOOTING.md.\n\n@your-oncall-handle",
-    "tags": ["service:secotron-akv-ksp", "team:pki"],
+    "query": "logs(\"source:secotron-akv-ksp (@Event.System.EventID:(400 OR 401 OR 211 OR 900) OR @Event.System.EventID.value:(400 OR 401 OR 211 OR 900))\").index(\"*\").rollup(\"count\").by(\"host\").last(\"5m\") > 0",
+    "message": "The SECOTRON Azure Key Vault KSP on {{host.name}} reported a failed signature (400), a failed decryption (401), a failed key creation or deletion (211) or an internal error (900). Certificate issuance, CRL publication or DNSSEC signing may be failing.\n\nOpen the Application event log (source SECOTRON-AKV-KSP) on the host for details. See https://docs.secotron.eu/ksp/operations/troubleshooting/\n\n@your-oncall-handle",
+    "tags": [
+      "service:secotron-akv-ksp",
+      "team:pki"
+    ],
     "priority": 1,
     "options": {
       "thresholds": {
@@ -48,6 +57,47 @@
       "enable_logs_sample": true,
       "notify_no_data": false,
       "renotify_interval": 60,
+      "include_tags": true
+    }
+  },
+  {
+    "name": "[SECOTRON AKV KSP] Process refused access to a key on {{host.name}}",
+    "type": "log alert",
+    "query": "logs(\"source:secotron-akv-ksp (@Event.System.EventID:207 OR @Event.System.EventID.value:207)\").index(\"*\").rollup(\"count\").by(\"host\").last(\"5m\") > 0",
+    "message": "A process on {{host.name}} whose identity is not allowed tried to open a Key Vault key through the KSP (event 207: caller SID and process in the event). Either a service account is missing from allowed_callers, or something is probing the CA key.\n\n@your-oncall-handle",
+    "tags": [
+      "service:secotron-akv-ksp",
+      "team:pki",
+      "security"
+    ],
+    "priority": 2,
+    "options": {
+      "thresholds": {
+        "critical": 0
+      },
+      "enable_logs_sample": true,
+      "notify_no_data": false,
+      "renotify_interval": 60,
+      "include_tags": true
+    }
+  },
+  {
+    "name": "[SECOTRON AKV KSP] Unpinned key version on {{host.name}}",
+    "type": "log alert",
+    "query": "logs(\"source:secotron-akv-ksp (@Event.System.EventID:205 OR @Event.System.EventID.value:205)\").index(\"*\").rollup(\"count\").by(\"host\").last(\"1h\") > 0",
+    "message": "A key in config.json on {{host.name}} has no version (205): after a restart a newer Key Vault key version would become the key. Pin the version in config.json.\n\n@your-oncall-handle",
+    "tags": [
+      "service:secotron-akv-ksp",
+      "team:pki"
+    ],
+    "priority": 4,
+    "options": {
+      "thresholds": {
+        "critical": 0
+      },
+      "enable_logs_sample": true,
+      "notify_no_data": false,
+      "renotify_interval": 1440,
       "include_tags": true
     }
   }
