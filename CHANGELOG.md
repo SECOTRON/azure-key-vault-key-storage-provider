@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.3.0](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/compare/v0.2.1...v0.3.0) (2026-12-23)
+
+
+### Features
+
+* **cli/configure:** --migrate brings an older config.json to the current form ([9af17b9](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/commit/9af17b90aa80ef18ac72727805bf102173e9ab0f))
+* **cli/configure:** configure command writes config.json after live Key Vault checks ([8af658a](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/commit/8af658ab137327793b855300504aa5075a073a62))
+* **cli/configure:** unattended setup from Azure VM user data, an answers file or MSI properties ([365ac4e](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/commit/365ac4e4ec0dd6fc40acdca472949d48c9425fbc))
+
 ## [0.2.1](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/compare/v0.2.0...v0.2.1) (2026-12-23)
 
 
