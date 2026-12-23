@@ -324,6 +324,13 @@ resource "azurerm_windows_virtual_machine" "test" {
 
   network_interface_ids = [azurerm_network_interface.test.id]
 
+  # `configure --from azure-user-data` (scripts/windows/integration.ps1): the configuration
+  # sits under secotron_akv_ksp beside another tool's settings, as docs/get-started/unattended.md shows.
+  user_data = base64encode(jsonencode({
+    other_tool       = { note = "ignored by the KSP" }
+    secotron_akv_ksp = { keys = { "UserData Test" = local.ca_key_ids["std"] } }
+  }))
+
   identity {
     type = "SystemAssigned"
   }

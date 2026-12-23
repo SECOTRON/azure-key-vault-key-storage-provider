@@ -15,6 +15,9 @@ change, and only then writes the file. Run it elevated.
 secotron-akv-ksp configure --key "SECOTRON Root CA R1=https://kv-pki.vault.azure.net/keys/secotron-root-ca-r1/<version>" --yes
 ```
 
+For deployment without anyone at the server (Azure VM user data, an answers file, MSI properties):
+[Unattended setup](../get-started/unattended.md).
+
 Options change only what they name; settings they don't name, unknown ones included, stay as
 they are.
 
@@ -25,6 +28,7 @@ they are.
 | `--allowed-caller WHO`, `--remove-allowed-caller WHO` | `allowed_callers`. A SID or an account / group name (`CONTOSO\svc-ocsp$`), stored as its SID |
 | `--create "PROCESS=VAULT[;kty=RSA-HSM,EC-HSM][;prefix=P]"`, `--remove-create PROCESS` | [`create`](configuration.md#key-creation). Tags set by hand are kept |
 | `--event-log`, `--audit`, `--verbose` `on\|off`; `--app-insights-stdin`, `--no-app-insights` | `diagnostics`. The connection string is read from stdin |
+| `--from FILE\|azure-user-data\|azure-custom-data` | the whole configuration ([unattended setup](../get-started/unattended.md)) |
 | `--replace` | start from an empty file |
 | `--migrate`, `--migrate --check` | [migrate an older file](#migrating-an-older-configjson) |
 | `--no-validate`, `--no-sign-test`, `--dry-run`, `--force`, `--yes` | skip the Key Vault checks, skip only the test signature, write nothing, write despite a failed check, don't ask before writing |

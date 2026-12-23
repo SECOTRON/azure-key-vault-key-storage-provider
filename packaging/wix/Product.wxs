@@ -90,7 +90,45 @@
                   Execute="rollback" Impersonate="no" Return="ignore" />
     <CustomAction Id="UnregisterProvider" BinaryRef="Wix4UtilCA_X64" DllEntry="WixQuietExec"
                   Execute="deferred" Impersonate="no" Return="ignore" />
+    <!-- Unattended configuration (docs/get-started/unattended.md): public properties turned
+         into a `configure` command line, run as LocalSystem after registration. Nothing runs
+         unless one of them is set. A failed Key Vault check is logged, the configuration is
+         written and the installation continues; AKV_STRICT=1 writes nothing and fails it. No secrets: properties end up in MSI logs. -->
+    <Property Id="AKV_CONFIG_SOURCE" Secure="yes" />
+    <Property Id="AKV_KEY_NAME" Secure="yes" />
+    <Property Id="AKV_KEY_URI" Secure="yes" />
+    <Property Id="AKV_AUTH" Secure="yes" />
+    <Property Id="AKV_CLIENT_ID" Secure="yes" />
+    <Property Id="AKV_SOURCE" Secure="yes" />
+    <Property Id="AKV_VALIDATE" Value="1" Secure="yes" />
+    <Property Id="AKV_STRICT" Value="0" Secure="yes" />
+    <SetProperty Id="AkvArgFrom" Value="--from &quot;[AKV_CONFIG_SOURCE]&quot;" Condition="AKV_CONFIG_SOURCE"
+                 Before="SetConfigureProvider" Sequence="execute" />
+    <SetProperty Id="AkvArgKey" Value="--key &quot;[AKV_KEY_NAME]=[AKV_KEY_URI]&quot;" Condition="AKV_KEY_NAME AND AKV_KEY_URI"
+                 Before="SetConfigureProvider" Sequence="execute" />
+    <SetProperty Id="AkvArgAuth" Value="--auth &quot;[AKV_AUTH]&quot;" Condition="AKV_AUTH"
+                 Before="SetConfigureProvider" Sequence="execute" />
+    <SetProperty Id="AkvArgClient" Value="--client-id &quot;[AKV_CLIENT_ID]&quot;" Condition="AKV_CLIENT_ID"
+                 Before="SetConfigureProvider" Sequence="execute" />
+    <SetProperty Id="AkvArgSource" Value="--source &quot;[AKV_SOURCE]&quot;" Condition="AKV_SOURCE"
+                 Before="SetConfigureProvider" Sequence="execute" />
+    <SetProperty Id="AkvArgValidate" Value="--no-validate" Condition="AKV_VALIDATE = &quot;0&quot;"
+                 Before="SetConfigureProvider" Sequence="execute" />
+    <!-- Default: a failed check is logged and the configuration written anyway (the role may
+         still be propagating); AKV_STRICT=1: nothing written and the installation fails. -->
+    <SetProperty Id="ConfigureProvider"
+                 Value="&quot;[#CliExe]&quot; configure --yes --force [AkvArgFrom] [AkvArgKey] [AkvArgAuth] [AkvArgClient] [AkvArgSource] [AkvArgValidate]"
+                 Before="ConfigureProvider" Sequence="execute" />
+    <SetProperty Id="ConfigureProviderStrict"
+                 Value="&quot;[#CliExe]&quot; configure --yes [AkvArgFrom] [AkvArgKey] [AkvArgAuth] [AkvArgClient] [AkvArgSource] [AkvArgValidate]"
+                 After="SetConfigureProvider" Sequence="execute" />
+    <CustomAction Id="ConfigureProvider" BinaryRef="Wix4UtilCA_X64" DllEntry="WixQuietExec"
+                  Execute="deferred" Impersonate="no" Return="ignore" />
+    <CustomAction Id="ConfigureProviderStrict" BinaryRef="Wix4UtilCA_X64" DllEntry="WixQuietExec"
+                  Execute="deferred" Impersonate="no" Return="check" />
     <InstallExecuteSequence>
+      <Custom Action="ConfigureProvider" After="RegisterProvider" Condition="NOT REMOVE~=&quot;ALL&quot; AND (AKV_CONFIG_SOURCE OR (AKV_KEY_NAME AND AKV_KEY_URI) OR AKV_AUTH OR AKV_CLIENT_ID OR AKV_SOURCE) AND AKV_STRICT &lt;&gt; &quot;1&quot;" />
+      <Custom Action="ConfigureProviderStrict" After="ConfigureProvider" Condition="NOT REMOVE~=&quot;ALL&quot; AND (AKV_CONFIG_SOURCE OR (AKV_KEY_NAME AND AKV_KEY_URI) OR AKV_AUTH OR AKV_CLIENT_ID OR AKV_SOURCE) AND AKV_STRICT = &quot;1&quot;" />
       <!-- The rollback action is scheduled first so a failed registration is undone too. It
            only runs for a first install: rolling back a repair or upgrade must not remove a
            registration the previous installation still needs. -->
