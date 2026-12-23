@@ -27,7 +27,7 @@ az role assignment create --role "Key Vault Crypto User" --assignee-object-id <v
 ```
 
 **3. Install** the MSI from the [releases](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/releases)
-(winget: `SECOTRON.AzureKeyVaultKSP`, once listed). Verify it first against `SHA256SUMS` and its
+(winget and Chocolatey: see [Install](install.md)). Verify it first against `SHA256SUMS` and its
 build provenance:
 
 ```shell
