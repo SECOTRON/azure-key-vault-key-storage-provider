@@ -18,8 +18,7 @@
 A Windows **CNG Key Storage Provider** that keeps private keys in **Azure Key Vault** (Standard
 or Premium HSM; Managed HSM [testers wanted](https://docs.secotron.eu/ksp/testers-wanted/)). Windows services sign as
 usual through CNG; every signature is a Key Vault `sign` call, and the private key **never
-leaves Key Vault**. AD CS certificate authorities are the main use; Online Responder, AD FS and
-other signers use the same provider.
+leaves Key Vault**. Main use: AD CS certificate authorities; also Online Responder, AD FS and more.
 
 📚 **Full documentation: [docs.secotron.eu/ksp](https://docs.secotron.eu/ksp/)** (sources in [`docs/`](docs)).
 
@@ -88,29 +87,20 @@ Updates: `secotron-akv-ksp check-update` tells you when a newer release exists (
 
 ## 🏢 Commercial support
 
-The provider is free to use, including commercially. If you run it in production and want
-someone to call, SECOTRON offers:
-
-- **Support with a response time**, for the provider and the AD CS setup around it
-- **Setup and migration help**: moving an existing CA key to Key Vault, renewals, Enterprise CA,
-  Online Responder, AD FS
-- **Priority fixes** and features for your environment
-
-Mail [support@secotron.eu](mailto:support@secotron.eu).
+Free to use, including commercially. For production, SECOTRON offers support with a response
+time, setup and migration help (CA key moves, renewals, Enterprise CA, OCSP, AD FS) and priority
+fixes: [support@secotron.eu](mailto:support@secotron.eu).
 
 **Using it?** Please [tell us](https://github.com/secotron/azure-key-vault-key-storage-provider/issues/new?template=adopter.yml)
-(or mail us if you would rather not say so in public). It tells us what to test and build next.
+(or mail us privately): it tells us what to test and build next.
 
 ## 💖 Support the project
 
 A pair of network HSMs plus support easily costs tens of thousands of euros. If this provider
-saves you that, please consider giving back a fraction of it:
-
-- [**GitHub Sponsors**](https://github.com/sponsors/thomasgeens) (monthly or one-time)
-- [**Buy Me a Coffee**](https://www.buymeacoffee.com/thomas.geens)
-
-Companies that need an **invoice** for their sponsorship: mail
-[support@secotron.eu](mailto:support@secotron.eu) and one will be issued by SECOTRON.
+saves you that, consider giving back a fraction:
+[**GitHub Sponsors**](https://github.com/sponsors/thomasgeens) (monthly or one-time) or
+[**Buy Me a Coffee**](https://www.buymeacoffee.com/thomas.geens). Need an **invoice**? Mail
+[support@secotron.eu](mailto:support@secotron.eu).
 
 ## ⚖️ License
 
