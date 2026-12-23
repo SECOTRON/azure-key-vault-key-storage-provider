@@ -318,6 +318,49 @@ jobs:
           failed_details "$ANALYZE" 'PSScriptAnalyzer findings' target/psscriptanalyzer.txt
           failed_details "$PESTER" 'Failed Pester tests' target/pester-failed.txt
 
+  # The VM scripts run under Windows PowerShell 5.1 (.NET Framework), not pwsh: the same Pester
+  # tests again under powershell.exe catch 5.1-only differences (parsing, .NET APIs, scoping).
+  powershell-windows:
+    name: PowerShell 5.1 (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Pester
+        id: modules
+        shell: powershell
+        run: |
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+          Install-Module Pester -RequiredVersion 5.9.2 -Scope CurrentUser -Force -SkipPublisherCheck
+      - name: Pester (Windows PowerShell 5.1)
+        id: pester
+        if: ${{ !cancelled() && steps.modules.outcome == 'success' }}
+        shell: powershell
+        run: |
+          New-Item -ItemType Directory -Force target | Out-Null
+          Import-Module Pester -RequiredVersion 5.9.2
+          "PowerShell $($PSVersionTable.PSVersion) ($($PSVersionTable.PSEdition))"
+          $pester = Invoke-Pester -Path tests/powershell -PassThru -Output Detailed
+          "$($pester.PassedCount) $($pester.FailedCount) $($pester.SkippedCount)" | Set-Content target/pester-counts.txt
+          @($pester.Failed | ForEach-Object { "$($_.ExpandedPath): $(($_.ErrorRecord | Select-Object -First 1).Exception.Message -replace '\r?\n', ' ')" }) |
+            Set-Content target/pester-failed.txt
+          if ($pester.Result -ne 'Passed') { exit 1 }
+      - name: Summary
+        if: always()
+        env:
+          MODULES: ${{ steps.modules.outcome }}
+          PESTER: ${{ steps.pester.outcome }}
+        run: |
+          . scripts/ci/summary.sh
+          read -r passed failed skipped 2>/dev/null < target/pester-counts.txt || true
+          {
+            printf '## PowerShell 5.1 (Windows)\n\n| Check | Result |\n| --- | --- |\n'
+            check_row 'Install Pester 5.9.2' "$MODULES"
+            printf '| Pester under powershell.exe | %s |\n' "$(result_label "$PESTER")${passed:+: $passed passed, $failed failed, $skipped skipped}"
+          } | summary
+          failed_details "$PESTER" 'Failed Pester tests' target/pester-failed.txt
+
   shell:
     name: Shell scripts
     runs-on: ubuntu-latest
@@ -542,7 +585,7 @@ jobs:
   gate:
     name: CI gate
     if: always()
-    needs: [rust-linux, rust-windows, cross, coverage, deny, powershell, shell, docs-site, workflows, infra, secrets, pr-title, dependency-review]
+    needs: [rust-linux, rust-windows, cross, coverage, deny, powershell, powershell-windows, shell, docs-site, workflows, infra, secrets, pr-title, dependency-review]
     runs-on: ubuntu-latest
     permissions:
       contents: read

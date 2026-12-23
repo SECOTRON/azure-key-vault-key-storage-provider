@@ -4,7 +4,7 @@ BeforeAll {
     $path = Join-Path $PSScriptRoot '../../scripts/windows/integration.ps1'
     $ast = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $path), [ref]$null, [ref]$null)
     $wanted = 'Step', 'Assert', 'Invoke-Native', 'ConvertFrom-B64Url', 'Same-Bytes', 'Say', 'Send-Telemetry',
-        'Read-Der', 'New-Der', 'Get-Slice', 'Split-Signed', 'ConvertFrom-DerEcdsa', 'Test-SignedBy'
+        'Read-Der', 'New-Der', 'Get-Slice', 'Split-Signed', 'ConvertFrom-DerEcdsa', 'Test-SignedBy', 'Get-HttpStatus'
     $script:Crypto = 'System.Security.Cryptography'
     $defs = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $wanted -contains $n.Name }, $true)
     foreach ($d in $defs) { . ([scriptblock]::Create($d.Extent.Text)) }
@@ -46,7 +46,8 @@ Describe 'Step' {
     }
 }
 
-Describe 'Invoke-Native' -Skip:($IsWindows) {
+# Uses sh; Windows PowerShell 5.1 has no $IsWindows, so test the OS variable.
+Describe 'Invoke-Native' -Skip:($env:OS -eq 'Windows_NT') {
     It 'captures exit code, stdout and stderr' {
         $r = Invoke-Native 'sh' @('-c', 'echo out; echo err 1>&2; exit 3')
         $r.Code | Should -Be 3
@@ -114,5 +115,12 @@ Describe 'New-Der' {
             $r.Length | Should -Be $n
             $r.End | Should -Be $d.Length
         }
+    }
+}
+
+Describe 'Get-HttpStatus' {
+    It 'returns the status code of a failed request, 0 without an HTTP response' {
+        Get-HttpStatus ([pscustomobject]@{ Exception = [pscustomobject]@{ Response = [pscustomobject]@{ StatusCode = [System.Net.HttpStatusCode]::NotFound } } }) | Should -Be 404
+        Get-HttpStatus ([pscustomobject]@{ Exception = [System.Exception]::new('404 Not Found') }) | Should -Be 0
     }
 }
