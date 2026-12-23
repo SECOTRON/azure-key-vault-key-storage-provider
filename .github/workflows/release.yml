@@ -428,6 +428,12 @@ jobs:
     permissions:
       contents: read
     uses: ./.github/workflows/winget-validate.yml # zizmor: ignore[self-repository] same-commit call, intended
+    # The submit job reads WINGET_TOKEN from the `winget` environment (main only). A called
+    # workflow sees environment secrets only when the caller passes its secrets on; without this
+    # the 0.2.0 submit ran with an empty token. Same repository, same commit, no pull_request
+    # trigger anywhere in the chain (forks cannot start it); only the submit job names the
+    # environment and references the secret.
+    secrets: inherit # zizmor: ignore[secrets-inherit] same-commit workflow, environment-scoped secret, see above
     with:
       version: ${{ needs.release-please.outputs.version }}
       submit: true
