@@ -12,8 +12,10 @@
 //!
 //! Keys the provider generated in Key Vault for a process listed under `create` are recorded
 //! the same way in a sibling key, `...\GeneratedKeys` (value name = CNG key name, data = the
-//! versioned key id of the new Key Vault key). `NCryptDeleteKey` removes that value only: the
-//! Key Vault key stays (the provider never deletes in Key Vault).
+//! versioned key id of the new Key Vault key). `NCryptDeleteKey` of such a key deletes it in
+//! Key Vault (soft delete, when the identity has keys/delete) and then removes the value.
+//!
+//! Registry value names are case-insensitive, so every store treats names that way.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -34,24 +36,32 @@ pub trait CreatedKeys: Send + Sync {
     fn names(&self) -> Vec<String>;
 }
 
-/// In-memory record (unit tests, and platforms without a registry).
+/// In-memory record (unit tests, and platforms without a registry). Names are
+/// case-insensitive like registry value names; `names` returns them as first recorded.
 #[derive(Default)]
-pub struct Memory(Mutex<HashMap<String, String>>);
+pub struct Memory(Mutex<HashMap<String, (String, String)>>);
+
+/// The map key of a name: registry value names compare case-insensitively.
+fn fold(name: &str) -> String {
+    name.to_lowercase()
+}
 
 impl CreatedKeys for Memory {
     fn uri(&self, name: &str) -> Option<String> {
         self.0
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(name)
-            .cloned()
+            .get(&fold(name))
+            .map(|(_, uri)| uri.clone())
     }
 
     fn record(&self, name: &str, uri: &str) -> Result<(), String> {
         self.0
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(name.to_string(), uri.to_string());
+            .entry(fold(name))
+            .and_modify(|(_, u)| *u = uri.to_string())
+            .or_insert_with(|| (name.to_string(), uri.to_string()));
         Ok(())
     }
 
@@ -59,7 +69,7 @@ impl CreatedKeys for Memory {
         self.0
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(name);
+            .remove(&fold(name));
         Ok(())
     }
 
@@ -67,8 +77,8 @@ impl CreatedKeys for Memory {
         self.0
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .keys()
-            .cloned()
+            .values()
+            .map(|(name, _)| name.clone())
             .collect()
     }
 }
@@ -88,7 +98,7 @@ pub fn generated_store() -> Arc<dyn CreatedKeys> {
 fn open(_path: &'static str) -> Arc<dyn CreatedKeys> {
     #[cfg(all(windows, not(test)))]
     {
-        Arc::new(registry::Registry(_path))
+        Arc::new(registry::Registry::machine(_path))
     }
     #[cfg(not(all(windows, not(test))))]
     {
@@ -96,28 +106,75 @@ fn open(_path: &'static str) -> Arc<dyn CreatedKeys> {
     }
 }
 
-#[cfg(all(windows, not(test)))]
-mod registry {
+#[cfg(windows)]
+pub mod registry {
     use super::CreatedKeys;
     use crate::wide::{from_pcwstr, to_wide};
     use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegCreateKeyExW, RegDeleteKeyValueW, RegEnumValueW, RegGetValueW,
-        RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE,
-        REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
+        RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
+        KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
     };
 
-    /// The registry key (below HKLM) holding the records.
-    pub struct Registry(pub &'static str);
+    /// The predefined registry root a store lives under.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Root {
+        /// HKEY_LOCAL_MACHINE: the production records.
+        LocalMachine,
+        /// HKEY_CURRENT_USER: tests, which need no administrator rights.
+        CurrentUser,
+    }
+
+    impl Root {
+        fn hkey(self) -> HKEY {
+            match self {
+                Root::LocalMachine => HKEY_LOCAL_MACHINE,
+                Root::CurrentUser => HKEY_CURRENT_USER,
+            }
+        }
+
+        fn short(self) -> &'static str {
+            match self {
+                Root::LocalMachine => "HKLM",
+                Root::CurrentUser => "HKCU",
+            }
+        }
+    }
+
+    /// The registry key (root + path) holding the records.
+    pub struct Registry {
+        root: Root,
+        path: String,
+    }
+
+    impl Registry {
+        /// A store below HKEY_LOCAL_MACHINE (the production records).
+        pub fn machine(path: &str) -> Self {
+            Self::new(Root::LocalMachine, path)
+        }
+
+        pub fn new(root: Root, path: &str) -> Self {
+            Self {
+                root,
+                path: path.to_string(),
+            }
+        }
+
+        /// `HKLM\<path>`, for messages.
+        pub fn location(&self) -> String {
+            format!("{}\\{}", self.root.short(), self.path)
+        }
+    }
 
     impl CreatedKeys for Registry {
         fn uri(&self, name: &str) -> Option<String> {
-            let (key, value) = (to_wide(self.0), to_wide(name));
+            let (key, value) = (to_wide(&self.path), to_wide(name));
             let mut size = 0u32;
             // SAFETY: size query, then a buffer of at least that size.
             unsafe {
                 let r = RegGetValueW(
-                    HKEY_LOCAL_MACHINE,
+                    self.root.hkey(),
                     key.as_ptr(),
                     value.as_ptr(),
                     RRF_RT_REG_SZ,
@@ -130,7 +187,7 @@ mod registry {
                 }
                 let mut buf = vec![0u16; (size as usize).div_ceil(2) + 1];
                 let r = RegGetValueW(
-                    HKEY_LOCAL_MACHINE,
+                    self.root.hkey(),
                     key.as_ptr(),
                     value.as_ptr(),
                     RRF_RT_REG_SZ,
@@ -146,12 +203,12 @@ mod registry {
         }
 
         fn record(&self, name: &str, uri: &str) -> Result<(), String> {
-            let (key, value, data) = (to_wide(self.0), to_wide(name), to_wide(uri));
+            let (key, value, data) = (to_wide(&self.path), to_wide(name), to_wide(uri));
             let mut h: HKEY = std::ptr::null_mut();
             // SAFETY: plain registry calls on local buffers; the key handle is always closed.
             unsafe {
                 let r = RegCreateKeyExW(
-                    HKEY_LOCAL_MACHINE,
+                    self.root.hkey(),
                     key.as_ptr(),
                     0,
                     std::ptr::null(),
@@ -162,7 +219,7 @@ mod registry {
                     std::ptr::null_mut(),
                 );
                 if r != 0 {
-                    return Err(format!("cannot open HKLM\\{} (error {r})", self.0));
+                    return Err(format!("cannot open {} (error {r})", self.location()));
                 }
                 let r = RegSetValueExW(
                     h,
@@ -174,31 +231,33 @@ mod registry {
                 );
                 RegCloseKey(h);
                 if r != 0 {
-                    return Err(format!("cannot write HKLM\\{} (error {r})", self.0));
+                    return Err(format!("cannot write {} (error {r})", self.location()));
                 }
             }
             Ok(())
         }
 
         fn remove(&self, name: &str) -> Result<(), String> {
-            let (key, value) = (to_wide(self.0), to_wide(name));
+            let (key, value) = (to_wide(&self.path), to_wide(name));
             // SAFETY: plain registry call on local NUL-terminated buffers.
-            let r = unsafe { RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), value.as_ptr()) };
+            let r = unsafe { RegDeleteKeyValueW(self.root.hkey(), key.as_ptr(), value.as_ptr()) };
             match r {
                 0 | ERROR_FILE_NOT_FOUND => Ok(()),
-                r => Err(format!("cannot delete from HKLM\\{} (error {r})", self.0)),
+                r => Err(format!(
+                    "cannot delete from {} (error {r})",
+                    self.location()
+                )),
             }
         }
 
         fn names(&self) -> Vec<String> {
-            let key = to_wide(self.0);
+            let key = to_wide(&self.path);
             let mut h: HKEY = std::ptr::null_mut();
             let mut out = Vec::new();
             // SAFETY: the key handle is closed; each name buffer is large enough for any
             // value name (16,383 characters) and its length is passed in and out.
             unsafe {
-                if RegOpenKeyExW(HKEY_LOCAL_MACHINE, key.as_ptr(), 0, KEY_QUERY_VALUE, &mut h) != 0
-                {
+                if RegOpenKeyExW(self.root.hkey(), key.as_ptr(), 0, KEY_QUERY_VALUE, &mut h) != 0 {
                     return out;
                 }
                 let mut buf = vec![0u16; 16_384];
@@ -224,6 +283,111 @@ mod registry {
             out
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use windows_sys::Win32::System::Registry::RegDeleteTreeW;
+
+        /// A scratch key below HKCU, deleted (with everything in it) when dropped.
+        struct Scratch(String);
+
+        impl Scratch {
+            fn new(tag: &str) -> Self {
+                Self(format!(
+                    r"Software\SECOTRON-test-{}\{tag}",
+                    std::process::id()
+                ))
+            }
+        }
+
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let parent = to_wide(&format!(r"Software\SECOTRON-test-{}", std::process::id()));
+                // SAFETY: plain registry call on a local NUL-terminated buffer.
+                unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, parent.as_ptr()) };
+            }
+        }
+
+        #[test]
+        fn production_stores_are_below_hklm() {
+            assert_eq!(
+                Registry::machine(super::super::GENERATED_REGISTRY_KEY).location(),
+                r"HKLM\SOFTWARE\SECOTRON\AKV-KSP\GeneratedKeys"
+            );
+        }
+
+        #[test]
+        fn records_round_trip_case_insensitively_and_clean_up() {
+            let scratch = Scratch::new("round-trip");
+            let r = Registry::new(Root::CurrentUser, &scratch.0);
+            // Nothing there yet: no key, no names, removing is fine.
+            assert_eq!(r.uri("CA(1)"), None);
+            assert!(r.names().is_empty());
+            r.remove("never-there").unwrap();
+
+            r.record("CA(1)", "https://v/keys/k1/1").unwrap();
+            r.record("{EE60E711}", "https://v/keys/k2/2").unwrap();
+            assert_eq!(r.uri("CA(1)").as_deref(), Some("https://v/keys/k1/1"));
+            // Value names are case-insensitive: the in-memory store must behave the same.
+            assert_eq!(r.uri("ca(1)").as_deref(), Some("https://v/keys/k1/1"));
+            r.record("ca(1)", "https://v/keys/k1/3").unwrap();
+            assert_eq!(r.uri("CA(1)").as_deref(), Some("https://v/keys/k1/3"));
+            let mut names: Vec<String> = r.names().into_iter().map(|n| n.to_lowercase()).collect();
+            names.sort();
+            assert_eq!(names, ["ca(1)", "{ee60e711}"]);
+
+            r.remove("Ca(1)").unwrap();
+            assert_eq!(r.uri("CA(1)"), None);
+            r.remove("CA(1)").unwrap();
+            assert_eq!(r.names(), ["{EE60E711}"]);
+
+            let path = scratch.0.clone();
+            drop(scratch);
+            let gone = Registry::new(Root::CurrentUser, &path);
+            assert!(gone.names().is_empty(), "scratch key deleted");
+            assert_eq!(gone.uri("{EE60E711}"), None);
+        }
+    }
+}
+
+/// Test doubles.
+#[cfg(test)]
+pub mod testing {
+    use super::{CreatedKeys, Memory};
+
+    /// A store whose writes fail like a registry without write access (`record`, `remove`
+    /// or both); reads see what was recorded before.
+    #[derive(Default)]
+    pub struct FailingStore {
+        pub inner: Memory,
+        pub fail_record: bool,
+        pub fail_remove: bool,
+    }
+
+    impl CreatedKeys for FailingStore {
+        fn uri(&self, name: &str) -> Option<String> {
+            self.inner.uri(name)
+        }
+
+        fn record(&self, name: &str, uri: &str) -> Result<(), String> {
+            if self.fail_record {
+                return Err("cannot write HKLM\\test (error 5)".into());
+            }
+            self.inner.record(name, uri)
+        }
+
+        fn remove(&self, name: &str) -> Result<(), String> {
+            if self.fail_remove {
+                return Err("cannot delete from HKLM\\test (error 5)".into());
+            }
+            self.inner.remove(name)
+        }
+
+        fn names(&self) -> Vec<String> {
+            self.inner.names()
+        }
+    }
 }
 
 #[cfg(test)]
@@ -236,9 +400,12 @@ mod tests {
         assert_eq!(m.uri("CA(1)"), None);
         m.record("CA(1)", "https://v/keys/k1/1").unwrap();
         assert_eq!(m.uri("CA(1)").as_deref(), Some("https://v/keys/k1/1"));
-        assert_eq!(m.uri("ca(1)"), None, "names are case-sensitive");
+        // Case-insensitive, like registry value names; the first spelling is kept.
+        assert_eq!(m.uri("ca(1)").as_deref(), Some("https://v/keys/k1/1"));
+        m.record("ca(1)", "https://v/keys/k1/2").unwrap();
+        assert_eq!(m.uri("CA(1)").as_deref(), Some("https://v/keys/k1/2"));
         assert_eq!(m.names(), ["CA(1)"]);
-        m.remove("CA(1)").unwrap();
+        m.remove("Ca(1)").unwrap();
         m.remove("never-there").unwrap();
         assert_eq!(m.uri("CA(1)"), None);
         assert!(m.names().is_empty());
