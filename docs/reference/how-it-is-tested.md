@@ -19,7 +19,8 @@ What runs, when, and against what. Results per feature: [support matrix](support
 
 **VM tests**: a standalone root CA on each key (software and HSM, RSA and ECDSA) issues a
 certificate and a CRL, survives a restart and is renewed (same key; new key for software keys);
-every signature is checked against Key Vault's public key. One run also builds a standalone
+every signature is checked against Key Vault's public key. Each image also creates an RSA key
+through CNG in a per-run vault (`create`), signs and decrypts with it, and deletes it. One run also builds a standalone
 subordinate CA and runs the quick start, troubleshooting and in-place migration guides verbatim.
 
 **Enterprise CA lab**: an Enterprise root CA issues from the *Machine* template, and an Online
@@ -37,10 +38,11 @@ service restart, 0 failures, 0 provider warnings or errors.
 - **Lab**: DC VM + CA VM. The CA exchange key moves to `EncryptionCSP`, the CA certificate is
   renewed with the same key. The Online Responder (NETWORK SERVICE) gets read access to the
   configuration folder and `S-1-5-20` in `allowed_callers`.
-- **Experimental lab phases** (reported, not blocking): a DNSSEC KSK the provider creates for the
+- **DNSSEC phase** (fails the run like the others): a DNSSEC KSK the provider creates for the
   DC's DNS server in a per-run vault (`create`, `KSP Key Creator`; the CI copy of the role adds
   `keys/encrypt`/`decrypt`), opened by name from another process; CNG create / sign / delete and
-  RSA decryption round trips (OAEP-SHA256, OAEP-SHA1, PKCS#1); an AD FS farm signing tokens with a
+  RSA decryption round trips (OAEP-SHA256, OAEP-SHA1, PKCS#1).
+- **Experimental AD FS phase** (reported, not blocking): an AD FS farm signing tokens with a
   fourth key, metadata signature checked against Key Vault.
 - **Soak**: a .NET signature every 5 minutes from one process and a CRL every 10 minutes (one
   restart), 26 h; pass = no failures, no provider error events.
