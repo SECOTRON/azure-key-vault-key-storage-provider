@@ -10,6 +10,7 @@ pub mod checks;
 pub mod diff;
 pub mod interactive;
 pub mod migrate;
+pub mod unattended;
 #[cfg(windows)]
 pub mod win;
 pub mod write;
@@ -372,6 +373,8 @@ pub struct Args {
     pub migrate: bool,
     /// With `migrate`: only report whether migration is needed (exit 6), write nothing.
     pub check: bool,
+    /// Take the whole configuration from a file, `azure-user-data` or `azure-custom-data`.
+    pub from: Option<String>,
 }
 
 pub const USAGE: &str = "\
@@ -396,6 +399,9 @@ usage: secotron-akv-ksp configure                 (questions; starts from the cu
   --dry-run                 show the result and the checks, write nothing
   --force                   write even if a Key Vault check failed
   --yes                     do not ask before writing
+  --from FILE|azure-user-data|azure-custom-data
+                            the whole configuration from an answers file or the Azure VM's
+                            user data / custom data (other options apply on top)
   --migrate                 bring an older config.json to the current form (legacy settings,
                             misspelt or unknown settings, unversioned key URIs)
   --migrate --check         only report: exit 6 if config.json needs migrating";
@@ -480,6 +486,11 @@ impl Args {
                 "--yes" | "-y" => a.yes = true,
                 "--force" => a.force = true,
                 "--migrate" => a.migrate = true,
+                "--from" => {
+                    let v = value()?;
+                    unattended::Source::parse(&v)?;
+                    a.from = Some(v);
+                }
                 "--check" => a.check = true,
                 _ if flag.contains("secret") => {
                     return Err(format!(
@@ -522,6 +533,7 @@ impl Args {
             || self.no_app_insights
             || self.replace
             || self.migrate
+            || self.from.is_some()
     }
 
     /// Applies the flags. `resolve` turns an account name into a SID (a SID stays as is);
@@ -810,6 +822,8 @@ mod tests {
         assert!(!args(&["--dry-run", "--no-validate"]).edits());
         assert!(args(&["--audit", "on"]).edits());
         assert!(args(&["--migrate"]).edits());
+        assert!(args(&["--from", "azure-user-data"]).edits());
+        assert!(Args::parse(&["--from", ""]).is_err());
         assert!(Args::parse(&["--check"]).is_err());
         assert!(args(&["--migrate", "--check"]).check);
         assert!(Args::parse(&["--bogus"]).is_err());

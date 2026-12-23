@@ -650,6 +650,48 @@ Step 'configure --migrate: misspelt settings renamed, unversioned key pinned, ba
   }
 }
 
+Step 'Unattended: configure --from an answers file and the VM user data; MSI properties run configure' {
+  $orig = [IO.File]::ReadAllBytes($cfgFile)
+  $oldBackups = @(Get-ChildItem $cfgDir -Filter 'config.json.bak-*' | ForEach-Object FullName)
+  $uri = $keyUris[$CaKey]
+  $answers = Join-Path $env:TEMP 'akvksp-answers.json'
+  try {
+    @{ keys = @{ 'Answers Test' = $uri } } | ConvertTo-Json | Set-Content -Encoding ASCII $answers
+    $r = Invoke-Native $register @('configure', '--from', $answers, '--yes')
+    Assert ($r.Code -eq 0) "--from file failed (exit $($r.Code)): $($r.Output)"
+    $cfg = Get-Content $cfgFile -Raw | ConvertFrom-Json
+    Assert ($cfg.keys.'Answers Test' -eq $uri -and @($cfg.keys.PSObject.Properties).Count -eq 1) "config.json is not the answers file: $($cfg | ConvertTo-Json -Compress)"
+
+    # infra/main.tf gives the VM user data with a secotron_akv_ksp section.
+    $r = Invoke-Native $register @('configure', '--from', 'azure-user-data', '--yes')
+    Assert ($r.Code -eq 0) "--from azure-user-data failed (exit $($r.Code)): $($r.Output)"
+    $cfg = Get-Content $cfgFile -Raw | ConvertFrom-Json
+    Assert ($cfg.keys.'UserData Test' -match '^https://.*/keys/') "user data key missing: $($cfg | ConvertTo-Json -Compress)"
+    Assert (-not $cfg.PSObject.Properties['other_tool']) 'another tool''s user data leaked into config.json'
+
+    if ($useMsi) {
+      # A repair with the properties set: configure runs as LocalSystem and merges the key.
+      $msi = $msis[-1].FullName
+      $repair = @('/i', "`"$msi`"", 'REINSTALL=ALL', 'REINSTALLMODE=omus')
+      $rc = Invoke-Msiexec ($repair + @('AKV_KEY_NAME="MSI Test"', "AKV_KEY_URI=$uri")) (Join-Path $logDir 'msi-configure.log')
+      Assert ($rc -in 0, 3010) "msiexec with AKV_KEY_URI exited $rc"
+      $cfg = Get-Content $cfgFile -Raw | ConvertFrom-Json
+      Assert ($cfg.keys.'MSI Test' -eq $uri) 'AKV_KEY_NAME / AKV_KEY_URI did not reach config.json'
+      Assert ($cfg.keys.'UserData Test') 'the MSI replaced instead of merging'
+      # A key that fails its check: logged, written anyway, the installation still succeeds.
+      $broken = $uri -replace '/keys/[^/]+/[^/]+$', '/keys/no-such-key-akvksp/0123456789abcdef0123456789abcdef'
+      $rc = Invoke-Msiexec ($repair + @('AKV_KEY_NAME="MSI Broken"', "AKV_KEY_URI=$broken")) (Join-Path $logDir 'msi-configure-broken.log')
+      Assert ($rc -in 0, 3010) "a failed check failed the installation ($rc) without AKV_STRICT"
+      $cfg = Get-Content $cfgFile -Raw | ConvertFrom-Json
+      Assert ($cfg.keys.'MSI Broken' -eq $broken) 'without AKV_STRICT the configuration is written despite the failed check'
+    }
+  } finally {
+    Remove-Item $answers -ErrorAction SilentlyContinue
+    [IO.File]::WriteAllBytes($cfgFile, $orig)
+    Get-ChildItem $cfgDir -Filter 'config.json.bak-*' | Where-Object { $oldBackups -notcontains $_.FullName } | Remove-Item -Force
+  }
+}
+
 Step 'Opening a key that is not configured fails cleanly' {
   $threw = $false
   try { (Open-CngKey 'NoSuchKey').Dispose() } catch { $threw = $true }

@@ -529,12 +529,18 @@ mod configure {
             let path =
                 secotron_akv_ksp::secure_config::config_path().unwrap_or_else(|e| exit(1, e));
             let current = cf::write::read_current(&path).unwrap_or_else(|e| exit(1, e));
-            let mut doc = match (&current, args.replace) {
+            // --from replaces the whole file, so a broken current file does not matter then.
+            let mut doc = match (&current, args.replace || args.from.is_some()) {
                 (Some(text), false) => cf::parse_doc(text).unwrap_or_else(|e| {
                     exit(1, format!("{e}; fix it, or start over with --replace"))
                 }),
                 _ => cf::Doc::new(),
             };
+            if let Some(from) = &args.from {
+                let source = cf::unattended::Source::parse(from).unwrap_or_else(|e| exit(2, e));
+                doc = cf::unattended::load(&source).unwrap_or_else(|e| exit(1, e));
+                println!("Configuration taken from {}.", source.describe());
+            }
             let interactive = !args.edits();
 
             // Migration: what an older or hand-edited file needs (offline part first).

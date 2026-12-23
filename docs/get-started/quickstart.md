@@ -57,7 +57,8 @@ secotron-akv-ksp configure --key "SECOTRON Root CA R1=https://kv-pki.vault.azure
 ```
 
 Exit 5: a check failed and nothing was written (a new role assignment can take a few minutes to
-apply). Without options `configure` asks its questions instead. Or write the file by hand:
+apply). Without options `configure` asks its questions instead; for many servers see
+[unattended setup](unattended.md). Or write the file by hand:
 
 ```json
 // %ProgramData%\SECOTRON\AKV-KSP\config.json
