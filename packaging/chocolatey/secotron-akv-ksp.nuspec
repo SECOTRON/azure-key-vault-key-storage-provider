@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Template: New-ChocolateyPackage.ps1 fills in {{VERSION}} and {{OWNERS}}, then runs choco pack. -->
+<package xmlns="http://schemas.microsoft.com/packaging/2015/06/nuspec.xsd">
+  <metadata>
+    <id>secotron-akv-ksp</id>
+    <version>{{VERSION}}</version>
+    <title>SECOTRON Azure Key Vault KSP</title>
+    <authors>SECOTRON</authors>
+    <owners>{{OWNERS}}</owners>
+    <copyright>Copyright 2026 SECOTRON | Thomas Geens</copyright>
+    <projectUrl>https://www.secotron.eu/products/azure-key-vault-ksp/</projectUrl>
+    <packageSourceUrl>https://github.com/SECOTRON/azure-key-vault-key-storage-provider/tree/main/packaging/chocolatey</packageSourceUrl>
+    <projectSourceUrl>https://github.com/SECOTRON/azure-key-vault-key-storage-provider</projectSourceUrl>
+    <docsUrl>https://docs.secotron.eu/ksp/</docsUrl>
+    <bugTrackerUrl>https://github.com/SECOTRON/azure-key-vault-key-storage-provider/issues</bugTrackerUrl>
+    <iconUrl>https://cdn.jsdelivr.net/gh/SECOTRON/azure-key-vault-key-storage-provider@main/docs/assets/secotron-logo.png</iconUrl>
+    <licenseUrl>https://github.com/SECOTRON/azure-key-vault-key-storage-provider/blob/main/LICENSE</licenseUrl>
+    <requireLicenseAcceptance>false</requireLicenseAcceptance>
+    <releaseNotes>https://github.com/SECOTRON/azure-key-vault-key-storage-provider/releases/tag/v{{VERSION}}</releaseNotes>
+    <tags>adcs azure key-vault cng ksp hsm pki certificate-authority dnssec adfs admin</tags>
+    <summary>Windows CNG Key Storage Provider that keeps private keys in Azure Key Vault.</summary>
+    <description><![CDATA[A Windows CNG Key Storage Provider. Windows services that sign through CNG, such as
+Active Directory Certificate Services, an Online Responder, AD FS or the DNS server (DNSSEC), keep
+working as usual, but every signature becomes an Azure Key Vault `sign` call: the private key never
+leaves Key Vault (Standard, or Premium with an HSM-backed key).
+
+This package installs the signed MSI from the GitHub release (x64, machine-wide) and registers the
+provider with CNG. Configuration and vault setup: https://docs.secotron.eu/ksp/get-started/quickstart/
+
+License: Functional Source License 1.1 (FSL-1.1-ALv2), becoming Apache 2.0 two years after each release.
+]]></description>
+  </metadata>
+  <files>
+    <file src="tools\**" target="tools" />
+  </files>
+</package>

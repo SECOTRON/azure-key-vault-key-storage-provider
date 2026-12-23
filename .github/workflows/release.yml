@@ -19,6 +19,8 @@ name: Release
 #   publish         Linux, no compilation: checksums, attestations, upload, publish
 #   winget          winget-validate.yml: validate + test-install the manifests, then open the
 #                   microsoft/winget-pkgs PR (environment winget, token of the fork owner)
+#   chocolatey      chocolatey.yml: pack + test-install the package, then push it to the
+#                   community repository (environment chocolatey, API key of the package owner)
 
 on:
   push:
@@ -437,3 +439,19 @@ jobs:
     with:
       version: ${{ needs.release-please.outputs.version }}
       submit: true
+
+  chocolatey:
+    name: Chocolatey
+    needs: [release-please, publish]
+    if: github.ref == 'refs/heads/main' && needs.release-please.outputs.release_created == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/chocolatey.yml # zizmor: ignore[self-repository] same-commit call, intended
+    # As for winget: the push job reads CHOCO_API_KEY from the `chocolatey` environment (main
+    # only), which a called workflow sees only when the caller passes its secrets on. hold: no
+    # push until a first version is approved (see chocolatey.yml).
+    secrets: inherit # zizmor: ignore[secrets-inherit] same-commit workflow, environment-scoped secret, see above
+    with:
+      version: ${{ needs.release-please.outputs.version }}
+      push: true
+      hold: true

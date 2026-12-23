@@ -1,0 +1,157 @@
+name: Chocolatey
+
+# Builds the Chocolatey package (secotron-akv-ksp) for a published release, then on a clean
+# Windows runner: choco install from that package (the signed MSI from the release, SHA-256
+# checked), checks that CNG lists the provider, choco uninstall, and checks it is gone. Uploads
+# the tested .nupkg and, when asked, pushes exactly that file to the Chocolatey community
+# repository, where it waits for moderation.
+#
+# The release workflow calls this after every release with push: true and hold: true. While no
+# version is approved on community.chocolatey.org yet, a held run pushes nothing, so the first
+# submission is not buried under newer ones during moderation: push that one by hand
+# (workflow_dispatch, push: true, hold: false), and later versions follow automatically.
+#
+# Pushing needs the `chocolatey` environment (main only) with:
+#   secret   CHOCO_API_KEY   API key of the Chocolatey community account that owns the package
+#   variable CHOCO_OWNERS    that account's user name (default secotron)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Released version, without v (e.g. 0.2.1)
+        required: true
+      push:
+        description: Push the tested package to community.chocolatey.org
+        type: boolean
+        default: false
+      hold:
+        description: Push only if a version of the package is already approved
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        required: true
+      push:
+        type: boolean
+        default: false
+      hold:
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  pack:
+    name: Pack and test install (Windows)
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      VERSION: ${{ inputs.version }}
+      OWNERS: ${{ vars.CHOCO_OWNERS || 'secotron' }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Release MSI
+        id: msi
+        shell: pwsh
+        run: |
+          if ($env:VERSION -notmatch '^\d+\.\d+\.\d+$') { throw "bad version '$env:VERSION'" }
+          gh release download "v$env:VERSION" --repo $env:GITHUB_REPOSITORY --pattern '*.msi' --dir msi
+          if ($LASTEXITCODE -ne 0) { throw 'download failed' }
+          $sig = Get-AuthenticodeSignature (Get-ChildItem msi/*.msi).FullName
+          "MSI signature: $($sig.Status) $($sig.SignerCertificate.Subject)"
+          if ($sig.Status -ne 'Valid') { throw 'MSI is not validly signed' }
+      - name: Pack
+        id: pack
+        shell: pwsh
+        run: |
+          choco --version
+          $msi = (Get-ChildItem msi/*.msi).FullName
+          $url = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/v$env:VERSION/secotron-akv-ksp-$env:VERSION-x64.msi"
+          ./packaging/chocolatey/New-ChocolateyPackage.ps1 -Version $env:VERSION -Msi $msi -InstallerUrl $url -OutDir choco -Owners $env:OWNERS
+      - name: Install, check, uninstall
+        id: install
+        shell: pwsh
+        run: |
+          # Installs from the package just built; the package itself downloads the MSI from the
+          # published release and checks its SHA-256, as it will for users.
+          choco install secotron-akv-ksp --version $env:VERSION --source "'$PWD\choco'" --yes --no-progress
+          if ($LASTEXITCODE -notin 0, 3010) { throw "choco install failed ($LASTEXITCODE)" }
+          $csp = certutil -csplist | Out-String
+          if ($csp -notmatch 'SECOTRON Azure Key Vault Key Storage Provider') { throw 'CNG does not list the provider after install' }
+          'Provider registered.'
+          & "$env:ProgramFiles\SECOTRON\AKV-KSP\secotron-akv-ksp.exe" version
+          choco uninstall secotron-akv-ksp --yes --no-progress
+          if ($LASTEXITCODE -notin 0, 3010) { throw "choco uninstall failed ($LASTEXITCODE)" }
+          $csp = certutil -csplist | Out-String
+          if ($csp -match 'SECOTRON Azure Key Vault Key Storage Provider') { throw 'provider still registered after uninstall' }
+          'Uninstalled cleanly.'
+          exit 0 # certutil leaves a non-zero LASTEXITCODE once the provider is gone
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        with:
+          name: chocolatey-${{ inputs.version }}
+          path: choco/*.nupkg
+          if-no-files-found: error
+      - name: Summary
+        if: always()
+        shell: bash
+        env:
+          MSI: ${{ steps.msi.outcome }}
+          PACK: ${{ steps.pack.outcome }}
+          INSTALL: ${{ steps.install.outcome }}
+          UPLOAD: ${{ steps.upload.outcome }}
+        run: |
+          . scripts/ci/summary.sh
+          # shellcheck disable=SC2016 # backticks are Markdown code spans
+          {
+            printf '## Chocolatey `%s`\n\n| Check | Result |\n| --- | --- |\n' "$VERSION"
+            check_row 'release MSI downloaded, Authenticode signature valid' "$MSI"
+            check_row '`choco pack`' "$PACK"
+            check_row '`choco install`, CNG lists the provider, `choco uninstall`, provider gone' "$INSTALL"
+            check_row 'package uploaded' "$UPLOAD"
+          } | summary
+
+  push:
+    name: Push to community.chocolatey.org
+    needs: pack
+    if: inputs.push
+    runs-on: windows-2025
+    environment: chocolatey
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: chocolatey-${{ inputs.version }}
+          path: choco
+      - name: Push
+        shell: pwsh
+        env:
+          CHOCO_API_KEY: ${{ secrets.CHOCO_API_KEY }}
+          VERSION: ${{ inputs.version }}
+          HOLD: ${{ inputs.hold }}
+        run: |
+          if (-not $env:CHOCO_API_KEY) { throw 'CHOCO_API_KEY is not set in the chocolatey environment' }
+          # The community feed lists approved versions only.
+          $approved = @(choco search secotron-akv-ksp --exact --all-versions --limit-output |
+            Where-Object { $_ -like 'secotron-akv-ksp|*' } | ForEach-Object { ($_ -split '\|')[1] })
+          if ($approved -contains $env:VERSION) {
+            "secotron-akv-ksp $env:VERSION is already on community.chocolatey.org." >> $env:GITHUB_STEP_SUMMARY
+            exit 0
+          }
+          if ($env:HOLD -eq 'true' -and $approved.Count -eq 0) {
+            ("Chocolatey: held secotron-akv-ksp $env:VERSION. No version is approved yet; once the first " +
+             "submission is approved, rerun chocolatey.yml (version $env:VERSION, push, hold off).") >> $env:GITHUB_STEP_SUMMARY
+            exit 0
+          }
+          choco push "choco/secotron-akv-ksp.$env:VERSION.nupkg" --source https://push.chocolatey.org/ --api-key $env:CHOCO_API_KEY --limit-output
+          if ($LASTEXITCODE -ne 0) { throw "choco push failed ($LASTEXITCODE)" }
+          ("Chocolatey: pushed secotron-akv-ksp $env:VERSION; it is in moderation at " +
+           "https://community.chocolatey.org/packages/secotron-akv-ksp/$env:VERSION") >> $env:GITHUB_STEP_SUMMARY
