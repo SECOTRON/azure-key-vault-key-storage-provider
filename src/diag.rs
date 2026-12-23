@@ -122,6 +122,10 @@ pub fn set_audit(on: bool) {
 }
 
 pub fn audit_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = testing::AUDIT_OVERRIDE.with(|o| o.get()) {
+        return on;
+    }
     AUDIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -133,6 +137,10 @@ pub fn set_verbose(on: bool) {
 }
 
 pub fn verbose() -> bool {
+    #[cfg(test)]
+    if let Some(on) = testing::VERBOSE_OVERRIDE.with(|o| o.get()) {
+        return on;
+    }
     VERBOSE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -317,6 +325,43 @@ impl Sink for RateLimited {
 #[cfg(test)]
 pub mod testing {
     use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Per-thread audit setting that wins over the process-wide one, so parallel tests
+        /// cannot flip it under each other.
+        pub(super) static AUDIT_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+        /// The same for verbose mode.
+        pub(super) static VERBOSE_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+    }
+
+    fn with_override<T>(
+        slot: &'static std::thread::LocalKey<Cell<Option<bool>>>,
+        on: bool,
+        f: impl FnOnce() -> T,
+    ) -> T {
+        struct Restore(
+            &'static std::thread::LocalKey<Cell<Option<bool>>>,
+            Option<bool>,
+        );
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                self.0.with(|o| o.set(self.1));
+            }
+        }
+        let _restore = Restore(slot, slot.with(|o| o.replace(Some(on))));
+        f()
+    }
+
+    /// Runs `f` with audit on or off for this thread only.
+    pub fn with_audit<T>(on: bool, f: impl FnOnce() -> T) -> T {
+        with_override(&AUDIT_OVERRIDE, on, f)
+    }
+
+    /// Runs `f` with verbose mode on or off for this thread only.
+    pub fn with_verbose<T>(on: bool, f: impl FnOnce() -> T) -> T {
+        with_override(&VERBOSE_OVERRIDE, on, f)
+    }
 
     /// Collects events for assertions; install with `with_local_sinks`.
     #[derive(Default)]
@@ -417,11 +462,38 @@ mod tests {
     fn tracing_is_off_unless_verbose_and_never_panics() {
         let a = Arc::new(Collect::default());
         with_local_sinks(vec![a.clone()], || {
-            set_verbose(false);
-            trace("OpenKey", 0);
-            debug("only for the debugger");
+            with_verbose(false, || {
+                trace("OpenKey", 0);
+                debug("only for the debugger");
+            })
         });
         assert!(a.events().is_empty());
+    }
+
+    #[test]
+    fn audit_and_verbose_overrides_are_per_thread_and_restored() {
+        assert!(!audit_enabled() && !verbose());
+        with_audit(true, || {
+            assert!(audit_enabled());
+            with_audit(false, || assert!(!audit_enabled()));
+            assert!(audit_enabled(), "restored after the inner override");
+            std::thread::spawn(|| assert!(!audit_enabled(), "other threads unaffected"))
+                .join()
+                .unwrap();
+        });
+        assert!(!audit_enabled());
+        let a = Arc::new(Collect::default());
+        with_local_sinks(vec![a.clone()], || {
+            with_verbose(true, || {
+                detail(|| "name=CA".into());
+                trace("OpenKey", 0);
+            })
+        });
+        assert!(!verbose());
+        assert_eq!(a.events().len(), 1);
+        assert!(a.events()[0]
+            .message
+            .contains("OpenKey -> 0x00000000 name=CA"));
     }
 
     #[test]
