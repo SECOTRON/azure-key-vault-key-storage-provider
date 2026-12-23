@@ -3,6 +3,11 @@ title: "Vault setup for a signing key"
 description: "How to protect the Key Vault, the key and the role assignment behind a signing key."
 ---
 
+![Vaults and roles: the CA VM identity gets CA Key Signer on each CA key in kv-pki, an application identity gets KSP Key Decryptor on a decrypt key, the DNS server identity gets KSP Key Creator on the dedicated kv-dnssec vault; the provider refuses a create vault that holds configured keys; Owner, Contributor and Virtual Machine Contributor on the CA VM are signing rights](../diagrams/vault-roles.light.svg#gh-light-mode-only)
+![Vaults and roles: the CA VM identity gets CA Key Signer on each CA key in kv-pki, an application identity gets KSP Key Decryptor on a decrypt key, the DNS server identity gets KSP Key Creator on the dedicated kv-dnssec vault; the provider refuses a create vault that holds configured keys; Owner, Contributor and Virtual Machine Contributor on the CA VM are signing rights](../diagrams/vault-roles.dark.svg#gh-dark-mode-only)
+
+*Which role on which scope, per vault and identity.*
+
 The provider signs with whatever key the configuration names; how well that key is protected is
 decided in Azure. For a CA key:
 

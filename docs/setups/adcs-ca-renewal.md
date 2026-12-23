@@ -34,6 +34,11 @@ In the Certification Authority console: *All Tasks → Renew CA Certificate*, an
 
 ## New key
 
+![CA renewal: with the same key (certutil -renewCert ReuseKeys) only a new certificate is issued; with a new key you 1 create the key in Key Vault, 2 grant CA Key Signer on it, 3 list it under new_keys as the CA name plus the index, 4 restart certsvc and renew, and the provider adopts it (event 208); the old key keeps signing CRLs until the old certificate expires, the new key signs everything new](../diagrams/ca-renewal.light.svg#gh-light-mode-only)
+![CA renewal: with the same key (certutil -renewCert ReuseKeys) only a new certificate is issued; with a new key you 1 create the key in Key Vault, 2 grant CA Key Signer on it, 3 list it under new_keys as the CA name plus the index, 4 restart certsvc and renew, and the provider adopts it (event 208); the old key keeps signing CRLs until the old certificate expires, the new key signs everything new](../diagrams/ca-renewal.dark.svg#gh-dark-mode-only)
+
+*Same key or new key: the new key is adopted, and the old key keeps signing CRLs.*
+
 AD CS asks the provider to *create* a key named `<CA name>(<n>)`, where `n` is the index of the
 CA certificate the renewal creates, i.e. the number of CA certificates the CA has so far
 (`certutil -cainfo certcount`): `(1)` for a CA that was never renewed, `(2)` for one renewed once

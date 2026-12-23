@@ -15,16 +15,8 @@ certificate, same name), how to go back, and how to roll over to a new root with
 
 ## 🧭 Which path?
 
-```mermaid
-flowchart TD
-  A[Existing CA key] --> B{Where is the key?}
-  B -->|Software KSP or CSP,<br/>exportable| C[✅ In-place conversion<br/>same CA, same certificate]
-  B -->|Software,<br/>not exportable| D[🔁 New root + cross-certification]
-  B -->|In an HSM| E{Vendor supports<br/>Key Vault BYOK?}
-  E -->|yes, and policy allows export| F[⚠️ BYOK import, then<br/>in-place conversion]
-  E -->|no| D
-  A2[No CA yet] --> G[Quick start:<br/>new CA on a Key Vault key]
-```
+![Which path: an exportable software key gets an in-place conversion; a non-exportable software key gets a new root with cross-certification; an HSM key goes through BYOK import and in-place conversion if the vendor supports Key Vault BYOK and policy allows export, else a new root; no CA yet: the quick start](../diagrams/migration-paths.light.svg#gh-light-mode-only)
+![Which path: an exportable software key gets an in-place conversion; a non-exportable software key gets a new root with cross-certification; an HSM key goes through BYOK import and in-place conversion if the vendor supports Key Vault BYOK and policy allows export, else a new root; no CA yet: the quick start](../diagrams/migration-paths.dark.svg#gh-dark-mode-only)
 
 | Your CA key today | Path | Result |
 | --- | --- | --- |
@@ -68,16 +60,8 @@ changes, which AD CS reads from two settings: the certificate's key provider (in
 `LocalMachine\My` store) and `CA\CSP\Provider` in the registry. This is the same procedure as
 moving a CA key from software into an HSM.
 
-```mermaid
-flowchart LR
-  subgraph Before
-    A1[AD CS] --> K1[(Software key<br/>on the CA disk)]
-  end
-  subgraph After
-    A2[AD CS] --> P[SECOTRON KSP] -->|sign over HTTPS| KV[(Key Vault key<br/>same key material)]
-  end
-  Before -->|"1 backup · 2 export · 3 import · 4 configure · 5 switch"| After
-```
+![In-place conversion: before, AD CS signs with a software key on the CA's disk; after backup, export, import, configure and switch, AD CS signs through the SECOTRON KSP with the same key material in Key Vault](../diagrams/migration-in-place.light.svg#gh-light-mode-only)
+![In-place conversion: before, AD CS signs with a software key on the CA's disk; after backup, export, import, configure and switch, AD CS signs through the SECOTRON KSP with the same key material in Key Vault](../diagrams/migration-in-place.dark.svg#gh-dark-mode-only)
 
 Run the PowerShell steps elevated on the CA server, the `bash` steps on an admin workstation with
 OpenSSL and the Azure CLI (or Cloud Shell). Replace `SECOTRON Root CA R1`, `kv-pki` and
@@ -253,16 +237,8 @@ A certificate binds a name to a public key and is signed by an issuer. A root ce
 itself. A **cross-certificate** is a second certificate for the *new* root's name and public key,
 signed by the *old* root.
 
-```mermaid
-flowchart TB
-  OLD["Old root (R1)<br/>trusted everywhere"]
-  NEW["New root (R2)<br/>self-signed, not yet trusted everywhere"]
-  X["Cross-certificate<br/>subject R2 · key R2 · issued by R1"]
-  SUB["Issuing CA / certificates<br/>signed by R2's key"]
-  OLD -->|signs| X
-  X -. same name and key .- NEW
-  NEW -->|signs| SUB
-```
+![Cross-certification: the old root R1 signs a cross-certificate with the new root R2's name and key; R2 signs the issuing CA; clients build leaf, issuing CA, R2 once R2 is trusted, or leaf, issuing CA, R2 cross-certificate, R1 on every client that trusts R1](../diagrams/cross-certification.light.svg#gh-light-mode-only)
+![Cross-certification: the old root R1 signs a cross-certificate with the new root R2's name and key; R2 signs the issuing CA; clients build leaf, issuing CA, R2 once R2 is trusted, or leaf, issuing CA, R2 cross-certificate, R1 on every client that trusts R1](../diagrams/cross-certification.dark.svg#gh-dark-mode-only)
 
 A client building a chain for a certificate issued under R2 finds two ways up:
 

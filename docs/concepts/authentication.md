@@ -3,7 +3,8 @@ title: "Authentication"
 description: "Managed identity, Azure Arc-enabled servers and service principals: how the provider gets a token."
 ---
 
-![Authentication options](../diagrams/auth-options.png)
+![Authentication: with a managed identity the CA VM gets its token from IMDS or the Arc agent and signs in Key Vault with no secret on the server (recommended); with a service principal a CA server outside Azure gets its token from Entra ID with a certificate or secret that lives on the server (discouraged)](../diagrams/auth-options.light.svg#gh-light-mode-only)
+![Authentication: with a managed identity the CA VM gets its token from IMDS or the Arc agent and signs in Key Vault with no secret on the server (recommended); with a service principal a CA server outside Azure gets its token from Entra ID with a certificate or secret that lives on the server (discouraged)](../diagrams/auth-options.dark.svg#gh-dark-mode-only)
 
 *Managed identity (recommended) vs service principal (discouraged).*
 

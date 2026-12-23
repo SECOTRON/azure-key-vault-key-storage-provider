@@ -3,7 +3,8 @@ title: "CA naming convention"
 description: "The CA and Key Vault key naming scheme used throughout these docs."
 ---
 
-![CA naming convention](../diagrams/ca-naming.png)
+![CA naming: organisation, role, CA, type letter and generation, as in SECOTRON IM SSL CA X1 with the Key Vault key secotron-im-ssl-ca-x1; type letters R root, X issuing, S SSL interception, U user; SECOTRON Root CA R1 signs the issuing CAs](../diagrams/ca-naming.light.svg#gh-light-mode-only)
+![CA naming: organisation, role, CA, type letter and generation, as in SECOTRON IM SSL CA X1 with the Key Vault key secotron-im-ssl-ca-x1; type letters R root, X issuing, S SSL interception, U user; SECOTRON Root CA R1 signs the issuing CAs](../diagrams/ca-naming.dark.svg#gh-dark-mode-only)
 
 *Example hierarchy with CA names and their Key Vault key names.*
 

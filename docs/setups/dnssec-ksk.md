@@ -19,6 +19,11 @@ restart.
 Keep only the **KSK** in Key Vault: the zone signing key signs every record set of the zone on
 every DNS server, far too many signatures for a remote key.
 
+![DNSSEC KSK sequence: dns.exe calls NCryptCreatePersistedKey with a new GUID; the KSP finds the name in neither keys nor new_keys and checks that dns.exe is listed under create (else event 206); on NCryptFinalizeKey it checks key type, size and usage (else event 210), creates the key in Key Vault kv-dnssec with tags, records the name in HKLM GeneratedKeys and logs event 209; then every NCryptSignHash becomes a Key Vault sign call. Two keys per KSK, active and standby; the ZSK stays on the software provider](../diagrams/dnssec-ksk.light.svg#gh-light-mode-only)
+![DNSSEC KSK sequence: dns.exe calls NCryptCreatePersistedKey with a new GUID; the KSP finds the name in neither keys nor new_keys and checks that dns.exe is listed under create (else event 206); on NCryptFinalizeKey it checks key type, size and usage (else event 210), creates the key in Key Vault kv-dnssec with tags, records the name in HKLM GeneratedKeys and logs event 209; then every NCryptSignHash becomes a Key Vault sign call. Two keys per KSK, active and standby; the ZSK stays on the software provider](../diagrams/dnssec-ksk.dark.svg#gh-dark-mode-only)
+
+*The DNS server generates the KSK; the provider creates it in Key Vault and records its name.*
+
 ## Prerequisites
 
 - A Windows DNS server that is the zone's Key Master, with the provider installed. The DNS

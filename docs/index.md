@@ -9,7 +9,8 @@ in **Azure Key Vault** (Standard or Premium HSM; Managed HSM:
 usual; every signature becomes a Key Vault `sign` call, and the private key **never leaves Key
 Vault**.
 
-![Architecture](diagrams/architecture.png)
+![Architecture: AD CS and other CNG callers call Windows CNG (NCryptSignHash, NCryptDecrypt), which routes to the SECOTRON KSP; the KSP reads config.json once, records created keys in HKLM and writes the Event Log; it gets a token from the managed identity (IMDS), sends sign or decrypt to Azure Key Vault kv-pki (CA Key Signer, sign-only, on the key) and gets the signature or plaintext back; optionally it creates keys in a dedicated kv-dnssec vault (KSP Key Creator) and sends events to Application Insights. The private key never leaves Key Vault](diagrams/architecture.light.svg#gh-light-mode-only)
+![Architecture: AD CS and other CNG callers call Windows CNG (NCryptSignHash, NCryptDecrypt), which routes to the SECOTRON KSP; the KSP reads config.json once, records created keys in HKLM and writes the Event Log; it gets a token from the managed identity (IMDS), sends sign or decrypt to Azure Key Vault kv-pki (CA Key Signer, sign-only, on the key) and gets the signature or plaintext back; optionally it creates keys in a dedicated kv-dnssec vault (KSP Key Creator) and sends events to Application Insights. The private key never leaves Key Vault](diagrams/architecture.dark.svg#gh-dark-mode-only)
 
 ## What you can do with it
 
@@ -44,7 +45,8 @@ Prices: see [the cost comparison](concepts/cost.md).
 
 ## How a signature flows
 
-![Signing flow](diagrams/signing-flow.png)
+![Signing flow: AD CS opens the provider and the key through CNG once; the KSP looks the name up in config.json or GeneratedKeys, gets a token from IMDS and the public key from Key Vault (cached); then every NCryptSignHash becomes SignHash in the KSP and a POST {key}/sign to Key Vault, and the signature goes back to AD CS](diagrams/signing-flow.light.svg#gh-light-mode-only)
+![Signing flow: AD CS opens the provider and the key through CNG once; the KSP looks the name up in config.json or GeneratedKeys, gets a token from IMDS and the public key from Key Vault (cached); then every NCryptSignHash becomes SignHash in the KSP and a POST {key}/sign to Key Vault, and the signature goes back to AD CS](diagrams/signing-flow.dark.svg#gh-dark-mode-only)
 
 The provider signs, and decrypts with RSA keys whose Key Vault `key_ops` allow it; it never
 imports or exports Key Vault keys.

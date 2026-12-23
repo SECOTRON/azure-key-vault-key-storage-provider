@@ -3,7 +3,8 @@ title: "How it is tested"
 description: "Unit tests, static checks, VM tests, the Enterprise CA lab and the soak test."
 ---
 
-![Test infrastructure](../diagrams/test-infrastructure.png)
+![Test infrastructure: GitHub Actions builds, provisions with OpenTofu, uploads, runs and collects through run-command, then destroys; VM tests run on Windows Server 2019, 2022 and 2025 with Standard and Premium vaults; the quarterly Enterprise CA lab (DC VM and CA VM) runs the phases dc-promote, dc-configure, member-join, ca, dc-dnssec (DNSSEC KSK through create, RSA decryption) and adfs](../diagrams/test-infrastructure.light.svg#gh-light-mode-only)
+![Test infrastructure: GitHub Actions builds, provisions with OpenTofu, uploads, runs and collects through run-command, then destroys; VM tests run on Windows Server 2019, 2022 and 2025 with Standard and Premium vaults; the quarterly Enterprise CA lab (DC VM and CA VM) runs the phases dc-promote, dc-configure, member-join, ca, dc-dnssec (DNSSEC KSK through create, RSA decryption) and adfs](../diagrams/test-infrastructure.dark.svg#gh-dark-mode-only)
 
 - **Unit tests** (every push): the CNG function table against a fake backend, the Key Vault and
   Entra ID clients against a local mock HTTP server (retries, throttling, token refresh, errors).
@@ -42,6 +43,7 @@ description: "Unit tests, static checks, VM tests, the Enterprise CA lab and the
   Last run: 19–21 December 2026, Windows Server 2022: 313 signatures, 156 CRLs, one service
   restart, 0 failures, 0 provider warnings or errors.
 
-![Release pipeline](../diagrams/release-pipeline.png)
+![Release pipeline: a pull request passes the CI gate; merging the release PR tags and builds the release, signs the binaries and the MSI with Azure Artifact Signing, packages MSI, zip and SBOM, writes winget manifests and publishes with checksums and provenance; users verify with gh attestation verify and install with winget or the MSI](../diagrams/release-pipeline.light.svg#gh-light-mode-only)
+![Release pipeline: a pull request passes the CI gate; merging the release PR tags and builds the release, signs the binaries and the MSI with Azure Artifact Signing, packages MSI, zip and SBOM, writes winget manifests and publishes with checksums and provenance; users verify with gh attestation verify and install with winget or the MSI](../diagrams/release-pipeline.dark.svg#gh-dark-mode-only)
 
 *From a Conventional Commit pull request to a verified, immutable release.*
