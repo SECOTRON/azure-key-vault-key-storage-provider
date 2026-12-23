@@ -536,6 +536,33 @@ mod configure {
                 _ => cf::Doc::new(),
             };
             let interactive = !args.edits();
+
+            // Migration: what an older or hand-edited file needs (offline part first).
+            let mut migrated = doc.clone();
+            let fixes = cf::migrate::offline(&mut migrated);
+            let unpinned = cf::migrate::unpinned(&migrated);
+            let report = |fixes: &[String]| {
+                for f in fixes {
+                    println!("  - {f}");
+                }
+            };
+            if args.check {
+                report(&fixes);
+                for (s, n, _) in &unpinned {
+                    println!("  - {} {n:?}: the key URI has no version", s.as_str());
+                }
+                if fixes.is_empty() && unpinned.is_empty() {
+                    println!("{} is current; nothing to migrate.", path.display());
+                    std::process::exit(0)
+                }
+                println!("Run secotron-akv-ksp configure --migrate to apply.");
+                std::process::exit(cf::EXIT_MIGRATION_NEEDED)
+            }
+            let pin_all = |doc: &mut cf::Doc| {
+                let doc_now = doc.clone();
+                cf::migrate::pin_all(doc, &|uri| CliHooks.pin(&doc_now, uri))
+            };
+
             let mut prompter = None;
             if interactive {
                 if !std::io::stdin().is_terminal() {
@@ -546,10 +573,50 @@ mod configure {
                     );
                 }
                 let p = prompter.insert(Prompter::new(std::io::stdin().lock(), std::io::stdout()));
+                if !fixes.is_empty() || !unpinned.is_empty() {
+                    println!("This config.json is from an older version or edited by hand:");
+                    report(&fixes);
+                    if !unpinned.is_empty() {
+                        println!(
+                            "  - {} key URI(s) without a version can be pinned",
+                            unpinned.len()
+                        );
+                    }
+                    if p.yes_no("Apply these fixes first?", true)
+                        .unwrap_or_else(|e| exit(1, e))
+                    {
+                        doc = migrated;
+                        report(&pin_all(&mut doc));
+                    }
+                }
                 if let Err(e) = interactive::run(p, &mut doc, &CliHooks) {
                     exit(1, e);
                 }
             } else {
+                if args.migrate {
+                    if current.is_none() {
+                        exit(
+                            1,
+                            format!("{} does not exist; nothing to migrate", path.display()),
+                        );
+                    }
+                    doc = migrated;
+                    let mut done = fixes;
+                    if args.validate {
+                        done.extend(pin_all(&mut doc));
+                    } else if !unpinned.is_empty() {
+                        done.push(format!(
+                            "{} key URI(s) without a version left as they are (--no-validate: pinning needs Key Vault)",
+                            unpinned.len()
+                        ));
+                    }
+                    if done.is_empty() {
+                        println!("Nothing to migrate.");
+                    } else {
+                        println!("Migration:");
+                        report(&done);
+                    }
+                }
                 let app_insights = if args.app_insights_stdin {
                     if std::io::stdin().is_terminal() {
                         eprintln!(
