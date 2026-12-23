@@ -105,7 +105,7 @@ Step 'Clean start: remove any test CA, install the provider (MSI when the packag
   if ($env:Path -notlike "*$dir*") { $env:Path += ";$dir" }
 }
 
-Step 'Quick start step 3: config.json exactly as documented' {
+Step 'Quick start step 3: configure writes config.json exactly as documented' {
   $json = ($readmeJson | Select-Object -First 1).Code
   $json = (($json -split "`n") | Where-Object { $_ -notmatch '^\s*//' }) -join "`n"
   $cfgDir = "$env:ProgramData\SECOTRON\AKV-KSP"
@@ -117,14 +117,27 @@ Step 'Quick start step 3: config.json exactly as documented' {
   } else {
     Protect-KspConfigFolder $cfgDir
   }
-  Set-Content -Path "$cfgDir\config.json" -Value (Expand $json) -Encoding UTF8
+  Remove-Item "$cfgDir\config.json" -ErrorAction SilentlyContinue   # a fresh server has none
+  $b = $readme | Where-Object { $_.Code -match 'secotron-akv-ksp configure' } | Select-Object -First 1
+  if (-not $b) { throw 'the quick start has no configure block' }
+  # A role assigned moments ago can take a few minutes to apply (exit 5, as the doc says).
+  for ($try = 1; $try -le 6; $try++) {
+    $r = Invoke-Doc $b.Code
+    if ($r.ExitCode -ne 5) { break }
+    Start-Sleep -Seconds 30
+  }
+  if ($r.ExitCode -ne 0) { throw "configure exit $($r.ExitCode)" }
+  if ($r.Output -notmatch 'test signature') { throw 'configure did not sign a test digest' }
   $c = Get-Content "$cfgDir\config.json" -Raw | ConvertFrom-Json
+  # The hand-written alternative says the same.
+  $hand = (Expand $json) | ConvertFrom-Json
   if (-not $c.keys.$CaName) { throw "config has no key named '$CaName'" }
+  if ($c.keys.$CaName -ne $hand.keys.$CaName) { throw "configure wrote '$($c.keys.$CaName)', the JSON block says '$($hand.keys.$CaName)'" }
   Restart-Service certsvc -ErrorAction SilentlyContinue
 }
 
 Step 'Quick start step 4: status returns 0' {
-  $b = $readme | Where-Object { $_.Code -match 'secotron-akv-ksp status' } | Select-Object -First 1
+  $b = $readme | Where-Object { $_.Code -match 'secotron-akv-ksp status' -and $_.Code -notmatch 'configure' } | Select-Object -First 1
   $r = Invoke-Doc $b.Code
   if ($r.ExitCode -ne 0) { throw "status exit $($r.ExitCode)" }
 }

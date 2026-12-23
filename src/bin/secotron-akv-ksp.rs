@@ -5,6 +5,8 @@
 //! secotron-akv-ksp uninstall [provider-name] [--force]
 //!                              a SECOTRON name removes an older registration; any other
 //!                              provider only with --force
+//! secotron-akv-ksp configure [options]  write config.json from questions or options, after
+//!                              checking it against Key Vault (configure --help)
 //! secotron-akv-ksp set-secret <client-id>     service principal secret from stdin -> LSA
 //! secotron-akv-ksp remove-secret <client-id>  (both elevated)
 //! secotron-akv-ksp version
@@ -21,7 +23,8 @@
 fn usage() -> ! {
     eprintln!(
         "usage: secotron-akv-ksp install | uninstall [provider-name] [--force] | status | \
-         set-secret <client-id> | remove-secret <client-id> | check-update | version"
+         configure [options] | set-secret <client-id> | remove-secret <client-id> | \
+         check-update | version"
     );
     std::process::exit(2);
 }
@@ -126,6 +129,10 @@ fn main() {
         Some(cmd @ ("set-secret" | "remove-secret")) => {
             secret(cmd, args.get(2).map(String::as_str))
         }
+        Some("configure") => {
+            let rest: Vec<&str> = args[2..].iter().map(String::as_str).collect();
+            configure::run(&rest)
+        }
         #[cfg(windows)]
         Some(cmd @ ("install" | "uninstall" | "status")) => {
             let rest: Vec<&str> = args[2..].iter().map(String::as_str).collect();
@@ -144,19 +151,24 @@ fn main() {
 mod windows {
     use secotron_akv_ksp::health::{assess, parse_multi_sz, ListHealth};
 
+    /// Prints what `status` reports; returns its exit code.
+    pub fn print_status() -> i32 {
+        let (code, text) = status();
+        println!("{text}");
+        // Key creation (config.json `create`); the provider's health does not depend on it.
+        match secotron_akv_ksp::runtime::config() {
+            Ok(c) => println!(
+                "{}",
+                c.create_summary(secotron_akv_ksp::created::generated_store().names().len())
+            ),
+            Err(e) => println!("config.json: {e}"),
+        }
+        code
+    }
+
     pub fn run(cmd: &str, args: &[&str]) -> ! {
         if cmd == "status" {
-            let (code, text) = status();
-            println!("{text}");
-            // Key creation (config.json `create`); the provider's health does not depend on it.
-            match secotron_akv_ksp::runtime::config() {
-                Ok(c) => println!(
-                    "{}",
-                    c.create_summary(secotron_akv_ksp::created::generated_store().names().len())
-                ),
-                Err(e) => println!("config.json: {e}"),
-            }
-            std::process::exit(code);
+            std::process::exit(print_status());
         }
         let result = if cmd == "install" {
             install()
@@ -438,6 +450,208 @@ mod windows {
                     failing.join(", ")
                 ),
             ),
+        }
+    }
+}
+
+/// `configure`: builds config.json from questions (no options) or options, checks it
+/// offline and against Key Vault, shows the change and writes it atomically.
+/// Exit codes: 0 written or unchanged, 5 a Key Vault check failed (nothing written unless
+/// --force), 1 error, 2 usage.
+mod configure {
+    use secotron_akv_ksp::configure::{self as cf, Args, USAGE};
+
+    pub fn run(rest: &[&str]) -> ! {
+        if rest.iter().any(|a| matches!(*a, "--help" | "-h" | "/?")) {
+            println!("{USAGE}");
+            std::process::exit(0)
+        }
+        let args = Args::parse(rest).unwrap_or_else(|e| {
+            eprintln!("error: {e}\n{USAGE}");
+            std::process::exit(2)
+        });
+        #[cfg(windows)]
+        {
+            win::run(&args)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (args, cf::EXIT_CHECK_FAILED);
+            super::fail("configure runs on Windows only")
+        }
+    }
+
+    #[cfg(windows)]
+    mod win {
+        use super::*;
+        use secotron_akv_ksp::config::Config;
+        use secotron_akv_ksp::configure::checks;
+        use secotron_akv_ksp::configure::interactive::{self, Hooks, Prompter};
+        use secotron_akv_ksp::keyvault::KeyVaultBackend;
+        use std::io::{BufRead, IsTerminal};
+
+        struct CliHooks;
+
+        impl Hooks for CliHooks {
+            fn pin(&self, doc: &cf::Doc, uri: &str) -> Result<String, String> {
+                let auth = Config::parse(&cf::render(doc))
+                    .map_err(|e| e.to_string())?
+                    .effective_auth()?;
+                let backend = KeyVaultBackend::from_auth(&auth).map_err(|e| e.to_string())?;
+                checks::pin(&backend, uri)
+            }
+            fn resolve(&self, who: &str) -> Result<String, String> {
+                cf::win::resolve_account(who)
+            }
+            fn has_secret(&self, client_id: &str) -> bool {
+                secotron_akv_ksp::lsa::retrieve(client_id).is_ok()
+            }
+            fn store_secret(&self, client_id: &str, secret: &str) -> Result<(), String> {
+                secotron_akv_ksp::lsa::store(client_id, secret)
+            }
+            fn echo(&self, on: bool) {
+                cf::win::set_echo(on)
+            }
+        }
+
+        fn exit(code: i32, msg: impl std::fmt::Display) -> ! {
+            eprintln!("error: {msg}");
+            std::process::exit(code)
+        }
+
+        pub fn run(args: &Args) -> ! {
+            if !secotron_akv_ksp::access::is_elevated() {
+                exit(
+                    1,
+                    "configure needs an elevated prompt (Run as administrator)",
+                );
+            }
+            let path =
+                secotron_akv_ksp::secure_config::config_path().unwrap_or_else(|e| exit(1, e));
+            let current = cf::write::read_current(&path).unwrap_or_else(|e| exit(1, e));
+            let mut doc = match (&current, args.replace) {
+                (Some(text), false) => cf::parse_doc(text).unwrap_or_else(|e| {
+                    exit(1, format!("{e}; fix it, or start over with --replace"))
+                }),
+                _ => cf::Doc::new(),
+            };
+            let interactive = !args.edits();
+            let mut prompter = None;
+            if interactive {
+                if !std::io::stdin().is_terminal() {
+                    exit(
+                        2,
+                        "no options given and stdin is not a terminal: pass options \
+                         (secotron-akv-ksp configure --help)",
+                    );
+                }
+                let p = prompter.insert(Prompter::new(std::io::stdin().lock(), std::io::stdout()));
+                if let Err(e) = interactive::run(p, &mut doc, &CliHooks) {
+                    exit(1, e);
+                }
+            } else {
+                let app_insights = if args.app_insights_stdin {
+                    if std::io::stdin().is_terminal() {
+                        eprintln!(
+                            "Paste the Application Insights connection string and press Enter:"
+                        );
+                    }
+                    let mut line = String::new();
+                    if std::io::stdin().lock().read_line(&mut line).is_err()
+                        || line.trim().is_empty()
+                    {
+                        exit(2, "--app-insights-stdin: no connection string on stdin");
+                    }
+                    Some(line.trim().to_string())
+                } else {
+                    None
+                };
+                args.apply(&mut doc, &cf::win::resolve_account, app_insights)
+                    .unwrap_or_else(|e| exit(2, e));
+            }
+
+            let text = cf::render(&doc);
+            let cfg = cf::check_offline(&text).unwrap_or_else(|e| exit(1, e));
+            if let Some(w) = cfg.unknown_fields_warning() {
+                println!("note: {w}");
+            }
+            let old = current.clone().unwrap_or_default();
+            let changes = cf::diff::lines(&old, &text);
+            let unchanged = current.is_some() && changes.is_empty();
+            if unchanged {
+                println!("{} is up to date; nothing to change.", path.display());
+            } else {
+                println!(
+                    "\nChanges to {}:\n{}",
+                    path.display(),
+                    cf::diff::redact(&changes)
+                );
+            }
+
+            let mut failed = false;
+            if args.validate {
+                println!("Checking against Key Vault (as this computer's identity):");
+                let backend = cfg
+                    .effective_auth()
+                    .and_then(|a| KeyVaultBackend::from_auth(&a).map_err(|e| e.to_string()));
+                match backend {
+                    Ok(b) => {
+                        for c in checks::run(&cfg, &b, args.sign_test) {
+                            failed |= c.failed();
+                            println!("  {c}");
+                        }
+                    }
+                    Err(e) => {
+                        failed = true;
+                        println!("  [FAIL] authentication: {e}");
+                    }
+                }
+                if cfg.keys.is_empty() && cfg.new_keys.is_empty() && cfg.create.is_empty() {
+                    println!("  (no keys configured)");
+                }
+            } else {
+                println!("Key Vault checks skipped (--no-validate).");
+            }
+            let code = if failed { cf::EXIT_CHECK_FAILED } else { 0 };
+            if args.dry_run {
+                println!("Dry run: nothing written.");
+                std::process::exit(code)
+            }
+            if unchanged {
+                std::process::exit(code)
+            }
+            if failed && !args.force {
+                exit(
+                    code,
+                    "a Key Vault check failed; nothing written (fix it, or write anyway with --force)",
+                );
+            }
+            if let Some(p) = prompter.as_mut() {
+                if !args.yes
+                    && !p
+                        .yes_no(&format!("Write {}?", path.display()), true)
+                        .unwrap_or(false)
+                {
+                    println!("Nothing written.");
+                    std::process::exit(0)
+                }
+            }
+            match cf::write::write_config(&path, &text, std::time::SystemTime::now()) {
+                Ok(backup) => {
+                    println!("Wrote {}.", path.display());
+                    if let Some(b) = backup {
+                        println!("Previous version kept as {}.", b.display());
+                    }
+                }
+                Err(e) => exit(1, e),
+            }
+            println!();
+            super::super::windows::print_status();
+            println!(
+                "\nThe provider reads config.json once per process: restart the services that \
+                 use it, e.g. Restart-Service certsvc."
+            );
+            std::process::exit(code)
         }
     }
 }

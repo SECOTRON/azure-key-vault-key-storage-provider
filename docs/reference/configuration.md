@@ -4,7 +4,8 @@ description: "Every setting of config.json, where it lives, how it is protected 
 ---
 
 `config.json` maps CNG key names to Key Vault keys and sets authentication, key creation, access
-and diagnostics.
+and diagnostics. [`secotron-akv-ksp configure`](configure.md) writes it for you, checked against
+Key Vault.
 
 - **Path**: `%ProgramData%\SECOTRON\AKV-KSP\config.json`, or the absolute path in the
   **machine** environment variable `SECOTRON_AKV_CONFIG`. UTF-8, BOM optional.

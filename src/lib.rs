@@ -16,6 +16,7 @@ pub mod appinsights;
 pub mod arc;
 pub mod backend;
 pub mod config;
+pub mod configure;
 pub mod created;
 pub mod der;
 pub mod diag;
