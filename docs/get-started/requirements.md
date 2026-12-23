@@ -3,6 +3,8 @@ title: "Requirements"
 description: "Operating systems, vaults, key types, identities and network access the provider needs."
 ---
 
+What a server needs before you install the provider. Status per item: [support matrix](../reference/support-matrix.md).
+
 | Area | Requirement |
 | --- | --- |
 | OS | Windows Server 2019, 2022 and 2025 (x64), Desktop Experience or Server Core: all tested in the VM matrix (Datacenter, Azure images). Other editions and non-Azure installs: [testers wanted](../testers-wanted.md). 2016 is not supported |

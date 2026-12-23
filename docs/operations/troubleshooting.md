@@ -3,7 +3,8 @@ title: "Troubleshooting"
 description: "Symptoms, event ids, debug tracing and the support bundle."
 ---
 
-Run everything in an **elevated** PowerShell on the CA server. Start with the 60-second check.
+Find the symptom or event id, run the check, apply the fix. Run everything in an **elevated**
+PowerShell on the CA server.
 
 ## ⏱️ 60-second check
 
@@ -15,19 +16,15 @@ Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='SECOTRON-AK
   Format-Table TimeCreated, Id, LevelDisplayName, Message -Wrap
 ```
 
-The event id tells you which section below applies ([full list](../reference/events.md)).
+The event id points to a section below ([all event ids](../reference/events.md)).
 
 ## 🩺 By symptom
 
 ### AD CS setup does not list the provider
 
-`Install-AdcsCertificationAuthority` fails with `The parameter is incorrect. 0x80070057`, or the
-Server Manager wizard does not show the provider.
-
-AD CS setup walks the CNG provider list in order and **stops at the first provider that fails**.
-On Azure VMs the built-in *Microsoft Azure Integrated HSM Key Storage Provider* fails on most VM
-sizes. `secotron-akv-ksp install` registers our provider ahead of it, but another installer can
-reorder the list.
+Symptom: `The parameter is incorrect. 0x80070057`, or Server Manager does not show the provider.
+AD CS setup stops at the first CNG provider that fails (on Azure VMs usually the *Microsoft Azure
+Integrated HSM Key Storage Provider*); another installer may have moved ours down.
 
 ```powershell
 secotron-akv-ksp status      # exit 3 + names the failing provider ahead of us
@@ -36,12 +33,9 @@ secotron-akv-ksp install     # moves us back to position 1; nothing of Microsoft
 
 ### Event 101 — configuration error
 
-`config.json` is missing, not valid JSON or has an invalid value (a key URI on a host other than
-Key Vault / Managed HSM, a malformed tenant or client id, an unknown `authority_host`, a
-`client_id` with `"source": "arc"`), **the file
-or its folder can be changed by someone other than SYSTEM and Administrators**, or the service
-principal credential cannot be loaded (certificate not found, no usable private key, no secret
-stored with `set-secret`). The event text says which. Check:
+`config.json` is missing or invalid (e.g. a key URI host other than Key Vault / Managed HSM, a
+malformed tenant or client id, an unknown `authority_host`), **writable by anyone but SYSTEM and
+Administrators**, or the service principal credential cannot be loaded. The event text says which.
 
 ```powershell
 Get-Content "$env:ProgramData\SECOTRON\AKV-KSP\config.json" -Raw | ConvertFrom-Json
@@ -49,16 +43,15 @@ Get-Content "$env:ProgramData\SECOTRON\AKV-KSP\config.json" -Raw | ConvertFrom-J
 icacls "$env:ProgramData\SECOTRON\AKV-KSP"; icacls "$env:ProgramData\SECOTRON\AKV-KSP\config.json"
 ```
 
-Owner and every entry that can write must be `NT AUTHORITY\SYSTEM`, `BUILTIN\Administrators` or
-`NT SERVICE\TrustedInstaller`. To repair, run the two `icacls` lines from the
-[quick start](../get-started/quickstart.md) (step 3), remove any other entry that grants
-write access, then `Restart-Service certsvc` (the configuration is read once per process).
+Allowed owners and writers: `NT AUTHORITY\SYSTEM`, `BUILTIN\Administrators`,
+`NT SERVICE\TrustedInstaller`. Fix: rerun the `icacls` lines of
+[quick start](../get-started/quickstart.md) step 3, remove other write entries,
+`Restart-Service certsvc`.
 
 ### Event 202 — access denied (403)
 
-The identity lacks **CA Key Signer** or **Key Vault Crypto User** on the key, or the vault uses access policies
-instead of RBAC (then grant the `get` and `sign` key permissions, or `decrypt` for decryption). Role assignments can take a
-few minutes to apply.
+The identity lacks **CA Key Signer** or **Key Vault Crypto User** on the key (access policies:
+`get` + `sign`, or `decrypt`). New assignments take a few minutes.
 
 ```bash
 az role assignment list --scope "$(az keyvault show -n <vault> --query id -o tsv)/keys/<key>" \
@@ -67,64 +60,21 @@ az role assignment list --scope "$(az keyvault show -n <vault> --query id -o tsv
 
 ### Event 203 — key not found
 
-Wrong vault host, key name or version in `config.json`, or the key/version is disabled or
-deleted (soft-deleted keys can be recovered with `az keyvault key recover`).
+Wrong vault, name or version in `config.json`, or the key is disabled or deleted
+(`az keyvault key recover`). `ops` must include `sign` (or `decrypt`).
 
 ```bash
 az keyvault key show --id "<the URI from config.json>" --query "{kid:key.kid, enabled:attributes.enabled, ops:key.keyOps}"
 ```
 
-`ops` must include `sign` (or `decrypt` for a decryption key).
-
 ### Event 204 — key not configured
 
-Something asked for a key name that is not in `config.json` (the name is in the event only with
-`diagnostics.audit` on). Names are **case-sensitive** and must equal the CA's key container name
-(normally the CA name, e.g. `SECOTRON Root CA R1`):
+The requested name is not in `config.json` (shown with `diagnostics.audit`). Names are
+**case-sensitive** and equal the CA's key container name, normally the CA name:
 
 ```powershell
 certutil -getreg CA\CommonName
 ```
-
-### Event 205 — key version not pinned
-
-A key URI in `config.json` has no version. The provider uses the version that was current when
-the process first used the key, until it restarts. Pin it: append the version shown in the event
-to the URI.
-
-### Event 206 — key creation refused (CA renewal with a new key)
-
-The provider does not generate a key for AD CS. When AD CS renews the CA certificate with a **new key** it
-asks for a key named after the CA plus the index of the new CA certificate (the current
-`certutil -cainfo certcount`), for example `SECOTRON Root CA R1(1)`, and that name must be in
-`config.json` under `new_keys`, pointing at a key you created in Key Vault. With
-`diagnostics.audit` on, the event names the exact key to add. Follow
-[Renewing the CA certificate](../setups/adcs-ca-renewal.md#new-key): create the Key Vault key, grant the
-CA identity the signing role on it, add it to `config.json` (keep the old entry), restart
-`certsvc`, renew again. A refused create can leave `certutil -renewCert` waiting on an error dialog in a
-non-interactive session: end it and renew again once `config.json` is fixed.
-
-If AD CS says the private key *already exists* and offers to delete it, the name is listed under
-`keys` instead of `new_keys`, or a renewal that failed half-way already created it: move it to
-`new_keys`, or remove the stale record (`HKLM\SOFTWARE\SECOTRON\AKV-KSP\CreatedKeys`, the value
-named after the key) and renew again. The provider never deletes keys listed in `config.json`.
-
-If the event says the request *does not match* the configured key, AD CS asked for another
-algorithm or size than the Key Vault key has: create a key of the requested type and size, or
-renew with the same key instead.
-
-```text
-certutil -renewCert ReuseKeys       # renew with the same key: nothing to configure
-```
-
-### Event 207 — caller not allowed (NTE_PERM)
-
-A process opened a key but runs as an identity that may not use the provider's keys: only
-LocalSystem (the CA service), **elevated** members of Administrators and the SIDs in
-`allowed_callers` may. The event names the caller's SID and process. A PowerShell or `certutil`
-session that is not "Run as administrator" is the usual cause. For a service account that
-legitimately signs, add its SID (or its group's) to `allowed_callers`. Anything else is worth
-investigating.
 
 ### Event 200 / 300 — Key Vault or token endpoint unreachable
 
@@ -142,10 +92,13 @@ Invoke-RestMethod -Headers @{Metadata='true'} -NoProxy `
 [Environment]::GetEnvironmentVariable('HTTPS_PROXY','Machine'); [Environment]::GetEnvironmentVariable('NO_PROXY','Machine')
 ```
 
-`Invoke-RestMethod -NoProxy` needs PowerShell 7; on Windows PowerShell 5.1 omit it.
+`-NoProxy` needs PowerShell 7; omit it on 5.1. Each operation gives up after 45 s in total; AD CS
+then fails the request or retries the CRL later.
 
-On an **Azure Arc-enabled server** ([testers wanted](../testers-wanted.md)) the token comes
-from the Connected Machine agent instead. Check the agent and its machine variable (elevated):
+<details>
+<summary>Azure Arc-enabled server</summary>
+
+Tokens come from the Connected Machine agent ([testers wanted](../testers-wanted.md)):
 
 ```text
 azcmagent show                                                       # Agent status: Connected
@@ -153,67 +106,66 @@ azcmagent show                                                       # Agent sta
 Get-Service himds                                                    # Running
 ```
 
-Event 300 then says which check failed: the agent is unreachable, its challenge names a file
-outside `%ProgramData%\AzureConnectedMachineAgent\Tokens` (refused), or the file cannot be read
-(the calling account is not SYSTEM, an administrator or a member of *Hybrid agent extension
-applications*). `"source": "arc"` with a `client_id` is a configuration error (event 101):
-Arc has no user-assigned identities.
-For a **service principal**, event 300 contains the Entra ID `AADSTS…` code: `AADSTS7000215`
-wrong secret, `AADSTS700027` certificate not registered on the app, `AADSTS700016` wrong
-client id or tenant. Event 101 "No usable CNG private key" means the certificate has no private key
-or it is a legacy CSP key: re-import it into the *Microsoft Software Key Storage Provider* (or the
-TPM). "No client secret is stored" means `secotron-akv-ksp set-secret <client id>` has not been
-run (elevated) on this server.
+Event 300 says what failed: agent unreachable, challenge file outside
+`%ProgramData%\AzureConnectedMachineAgent\Tokens` (refused), or file unreadable (caller not
+SYSTEM, an administrator or in *Hybrid agent extension applications*). `"source": "arc"` with a
+`client_id` is event 101: Arc has no user-assigned identities.
 
-Each operation is given up after 45 s in total (token, retries and backoff included); AD CS then
-fails that request or retries the CRL later.
+</details>
 
-### Event 201 — throttled
+<details>
+<summary>Service principal errors</summary>
 
-Key Vault returned 429; the provider retried. Persistent throttling during mass issuance: see
-[limits](../concepts/key-vault-limits.md). Check whether other workloads
-share the vault (the limit is per vault) and consider RSA-2048/EC keys or a dedicated vault.
+| Message | Cause |
+| --- | --- |
+| 300 `AADSTS7000215` | Wrong secret |
+| 300 `AADSTS700027` | Certificate not registered on the app |
+| 300 `AADSTS700016` | Wrong client id or tenant |
+| 101 "No usable CNG private key" | No private key, or a legacy CSP key: re-import into the *Microsoft Software Key Storage Provider* (or TPM) |
+| 101 "No client secret is stored" | Run `secotron-akv-ksp set-secret <client id>` (elevated) |
 
-### Events 209–211 — keys the provider creates
+</details>
 
-Only for processes listed under [`create`](../reference/configuration.md#key-creation).
+### Other events
 
-- **209** (*KeyCreated*, *KeyDeleted*) is the audit trail: the event carries the Key Vault key id
-  (`keyVaultKey`). Nothing to do.
-- **210** (*KeyCreateRefused*, *KeyDeleteRefused*): the caller asked for a key type, size or
-  usage its `create` entry does not allow (or an exportable key, or to replace an existing name),
-  or Key Vault refused a delete because the role has no `keys/delete`. Widen `kty`, or grant
-  `keys/delete` if deletes through CNG should remove keys (see
-  [vault setup](../security/vault-setup.md#vault-for-keys-the-provider-creates)).
-- **211** (*KeyCreateFailed*, *KeyDeleteFailed*): Key Vault refused or failed the create
-  (missing `keys/create/action`, a soft-deleted key with the same name: recover or purge it in
-  Key Vault), a Key Vault key of that name belongs to another CNG name or computer (never taken
-  over), or the HKLM record could not be written (run the service as LocalSystem or elevated).
+| Id | Cause | Fix |
+| --- | --- | --- |
+| 201 | Throttled (429), retried | Per-vault limit: see [limits](../concepts/key-vault-limits.md); RSA-2048/EC or a dedicated vault |
+| 205 | Key URI without version | Append the version from the event |
+| 206 | CA renewal with a new key not under `new_keys` | See below |
+| 207 | Caller not allowed (NTE_PERM): not LocalSystem, an **elevated** admin or in `allowed_callers`; event names SID and process | Run as administrator, or add a legitimate service account's SID to `allowed_callers`; otherwise investigate |
+| 209 | Audit: [created key](../reference/configuration.md#key-creation) created or deleted, with `keyVaultKey` | None |
+| 210 | Create outside the `create` entry (type, size, usage, exportable, existing name), or delete refused (no `keys/delete`) | Widen `kty`, or grant `keys/delete` ([vault setup](../security/vault-setup.md#vault-for-keys-the-provider-creates)) |
+| 211 | Create/delete failed: missing `keys/create/action`, soft-deleted key of that name (recover or purge), name owned by another CNG name or computer, or HKLM record not written | Fix the role or name; run as LocalSystem or elevated |
+| 400 | Signing failed; follows a 200–203/300 event. Alone: algorithm does not match the key | Match the key type |
+| 401 | RSA decryption failed (also wrong padding or ciphertext) | `key_ops` with `decrypt`, `keys/decrypt/action` ([RSA decryption](../setups/rsa-decryption.md)) |
+| 900 | *KeyCreationNotRecorded*: key bound, HKLM record failed. Otherwise a bug | Run elevated / LocalSystem; else [report it](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/issues) with a support bundle |
 
-### Event 401 — decryption failed
+<details>
+<summary>Event 206: CA renewal with a new key</summary>
 
-Key Vault refused or failed an RSA decryption. Check that the key's `key_ops` include `decrypt`
-and that the identity has `keys/decrypt/action` on the key ([RSA decryption](../setups/rsa-decryption.md)).
-A wrong padding or a ciphertext for another key also ends here: Key Vault cannot tell.
+AD CS asks for the CA name plus the new certificate index (current
+`certutil -cainfo certcount`), e.g. `SECOTRON Root CA R1(1)`; with `diagnostics.audit` the event
+names it. Create that key, grant the CA identity, add it under `new_keys` (keep the old entry),
+restart `certsvc`, renew again: see [CA renewal](../setups/adcs-ca-renewal.md#new-key). End a
+`certutil -renewCert` stuck on an error dialog first.
 
-### Event 900 — internal error
+- *Private key already exists*: the name is under `keys`, or a half-failed renewal recorded it.
+  Move it to `new_keys` or delete its value under `HKLM\SOFTWARE\SECOTRON\AKV-KSP\CreatedKeys`.
+  Keys in `config.json` are never deleted.
+- *Does not match*: AD CS wants another algorithm or size. Create a matching key, or reuse the
+  current one:
 
-Includes *KeyCreationNotRecorded*: a new key was bound in Key Vault but the HKLM record failed.
-Run the operation elevated or as LocalSystem. Any other 900 is a bug: please
-[report it](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/issues) with the event
-text and a support bundle.
+```text
+certutil -renewCert ReuseKeys       # renew with the same key: nothing to configure
+```
 
-### Event 400 — signing failed
-
-Follows a 200/201/202/203/300 event with the cause. On its own: a mismatch between the
-algorithm AD CS asked for and the key type (for example an RSA CA configured on an EC key).
+</details>
 
 ### Certificates fail to verify / "the signature is invalid"
 
-The CA certificate must match the Key Vault key. After rotating the key in Key Vault without
-renewing the CA, the CA signs with a key its certificate does not contain. Pin the key version
-in `config.json`; to change the CA key, [renew the CA certificate with a new
-key](../setups/adcs-ca-renewal.md#new-key) instead of pointing the existing entry at another key or version.
+The CA certificate no longer matches the key, usually after rotating it in Key Vault. Pin the
+version; change CA keys only by [renewing with a new key](../setups/adcs-ca-renewal.md#new-key).
 
 ```powershell
 certutil -verify -urlfetch <issued.cer>
@@ -221,21 +173,18 @@ certutil -verify -urlfetch <issued.cer>
 
 ## 🔬 Debug tracing
 
-Add `"verbose": true` (and optionally `"audit": true`) under `diagnostics`, restart `certsvc`,
-reproduce, then **turn it off again**:
+Set `"verbose": true` (optionally `"audit": true`) under `diagnostics`, restart `certsvc`,
+reproduce, read event 500, then **turn it off again**:
 
 ```powershell
 Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='SECOTRON-AKV-KSP'; Id=500} -MaxEvents 200 |
   Sort-Object TimeCreated | Format-Table TimeCreated, Message -Wrap
 ```
 
-Event 500 traces each CNG call (open, properties, sign, enumeration) with its result.
-Without touching the config, [DebugView](https://learn.microsoft.com/sysinternals/downloads/debugview)
-(*Capture Global Win32*) shows every event live through `OutputDebugString`.
+No config change: [DebugView](https://learn.microsoft.com/sysinternals/downloads/debugview)
+(*Capture Global Win32*) shows every event live.
 
-Test signing outside AD CS (.NET, Windows PowerShell 5.1 or 7; elevated, since only SYSTEM and
-administrators may open the key). It is a real Key Vault signature and appears as a `KeySign`
-entry in the vault's audit log, so tell whoever watches that log:
+Sign outside AD CS (elevated). It is a real Key Vault `KeySign`, visible in the audit log:
 
 ```powershell
 $p = [Security.Cryptography.CngProvider]::new('SECOTRON Azure Key Vault Key Storage Provider')
@@ -247,15 +196,13 @@ $pub = [Security.Cryptography.RSA]::Create(); $pub.ImportParameters($rsa.ExportP
 $pub.VerifyData([byte[]](1..32), $sig, 'SHA256', [Security.Cryptography.RSASignaturePadding]::Pkcs1)   # True
 ```
 
-(For an EC key use `ECDsaCng`, `SignData($data, 'SHA256')` and verify with an `ECDsa` built from
-`ExportParameters($false)`.)
+EC keys: `ECDsaCng` and `SignData($data, 'SHA256')`.
 
 ## 📦 Support bundle
 
-The bundle contains no private keys or credentials, but it does contain identifiers (server name,
-vault and key names, event texts); ids, thumbprints and the telemetry connection string are
-removed. Review it before sharing, and send it to [support@secotron.eu](mailto:support@secotron.eu)
-rather than attaching it to a public issue if any of that is sensitive.
+No keys or credentials; ids, thumbprints and connection string removed. It still names the
+server, vault and keys: review it, and mail [support@secotron.eu](mailto:support@secotron.eu)
+rather than a public issue if sensitive.
 
 ```powershell
 $out = "$env:TEMP\secotron-akv-ksp-support"; New-Item -ItemType Directory -Force $out | Out-Null
@@ -272,6 +219,5 @@ Get-ComputerInfo -Property OsName, OsVersion, OsBuildNumber > "$out\os.txt"
 Compress-Archive "$out\*" "$out.zip" -Force; "Bundle: $out.zip"
 ```
 
-Then open an [issue](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/issues/new/choose)
-(or mail it, see above).
-Security problems: see [SECURITY.md](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/blob/main/SECURITY.md), not a public issue.
+Then open an [issue](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/issues/new/choose).
+Security problems: [SECURITY.md](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/blob/main/SECURITY.md).
