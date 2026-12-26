@@ -8,7 +8,8 @@ in **Azure Key Vault** (Standard or Premium HSM; Managed HSM: [testers wanted](t
 Windows services keep signing through CNG as usual; each signature is a Key Vault `sign` call, and
 the private key **never leaves Key Vault**.
 
-**Start here:** the [quick start](get-started/quickstart.md) builds a working root CA in five steps.
+**Start here:** the [quick start](get-started/quickstart.md) builds a working root CA in five steps;
+[unattended setup](get-started/unattended.md) configures many servers at install time.
 Planning: [requirements](get-started/requirements.md), [authentication](concepts/authentication.md),
 [Key Vault limits](concepts/key-vault-limits.md), [vault setup](security/vault-setup.md).
 Running it: [troubleshooting](operations/troubleshooting.md), [events](reference/events.md),

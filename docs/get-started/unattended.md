@@ -75,5 +75,5 @@ winget install --id SECOTRON.AzureKeyVaultKSP --override "/qn AKV_CONFIG_SOURCE=
 choco install secotron-akv-ksp --install-arguments "AKV_CONFIG_SOURCE=azure-user-data"
 ```
 
-Intune (Win32 app) and GPO software installation take the same `msiexec` line. winget and
-Chocolatey: once the package is listed.
+Intune (Win32 app) and GPO software installation take the same `msiexec` line. winget: once the
+package is listed.
