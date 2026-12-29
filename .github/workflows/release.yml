@@ -102,15 +102,19 @@ jobs:
       CREATED: ${{ needs.release-please.outputs.release_created }}
       EXPECTED_SHA: ${{ needs.release-please.outputs.sha }}
     steps:
+      # The default checkout (the pushed main commit), never a ref from a step output: release-please
+      # tags the commit that was pushed, and the next step fails the build if the tag points
+      # anywhere else (CodeQL actions/cache-poisoning/poisonable-step).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.release-please.outputs.ref }}
           persist-credentials: false
       - name: The tag points at the release commit
         id: tag
         if: env.CREATED == 'true'
         shell: bash
         run: |
+          # The default checkout has no tags: fetch just this one (public repository, no token).
+          git fetch -q --depth=1 origin "refs/tags/${TAG}:refs/tags/${TAG}"
           actual=$(git rev-parse "${TAG}^{commit}")
           if [ -z "$EXPECTED_SHA" ] || [ "$actual" != "$EXPECTED_SHA" ]; then
             echo "::error::tag $TAG is $actual, release-please released $EXPECTED_SHA"
@@ -194,9 +198,9 @@ jobs:
       VERSION: ${{ needs.release-please.outputs.version }}
       WIX_VERSION: 5.0.2
     steps:
+      # Same commit the build job verified against the tag (default checkout, see build).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.release-please.outputs.ref }}
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -309,9 +313,9 @@ jobs:
       TAG: ${{ needs.release-please.outputs.tag_name }}
       VERSION: ${{ needs.release-please.outputs.version }}
     steps:
+      # Same commit the build job verified against the tag (default checkout, see build).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.release-please.outputs.ref }}
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
