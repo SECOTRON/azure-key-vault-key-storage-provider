@@ -162,3 +162,15 @@ fall back to regular VMs when Azure refuses them. Spot VMs count against a separ
 **Total Regional Spot vCPUs** (3 by default here: one test VM). Request 12 or more in the
 region (Azure portal → Quotas → Compute) so a whole matrix batch runs on Spot. The soak test
 never uses Spot: an eviction would end it. An evicted VM fails its run; run it again.
+
+## Workflow credentials
+
+Release and docs workflows use short-lived tokens of two GitHub Apps owned by SECOTRON. Without an app they fall back
+to the tokens `RELEASE_TOKEN` and `DOCS_DISPATCH_TOKEN`.
+
+| App | Installed on | Permissions | Set in this repository |
+| --- | --- | --- | --- |
+| release | the repositories that release | Contents, Pull requests, Issues: read and write | variable `RELEASE_APP_CLIENT_ID`; secret `RELEASE_APP_PRIVATE_KEY` in environment `release-app` |
+| docs-dispatch | `SECOTRON/docs` only | Contents: read and write | variable `DOCS_APP_CLIENT_ID`; secret `DOCS_APP_PRIVATE_KEY` in environment `docs-dispatch` |
+
+Both environments allow only `main`. App private keys do not expire: replace one if it may have leaked.

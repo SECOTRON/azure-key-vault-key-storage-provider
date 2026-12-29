@@ -37,6 +37,8 @@ concurrency:
 jobs:
   release-please:
     name: Release PR / tag
+    # Holds the release app's private key; only main may use it.
+    environment: release-app
     # Releases come from main only, whatever ref a manual dispatch names.
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
@@ -51,13 +53,22 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
       ref: ${{ steps.meta.outputs.ref }}
     steps:
+      - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        id: app
+        if: github.event_name == 'push' && vars.RELEASE_APP_CLIENT_ID != ''
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-issues: write
       - uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
         id: rp
         # A dry run (manual run) builds and signs only; it never touches the release PR or tags.
         if: github.event_name == 'push'
         with:
           # A token other than GITHUB_TOKEN lets the release PR trigger CI (optional secret).
-          token: ${{ secrets.RELEASE_TOKEN || github.token }}
+          token: ${{ steps.app.outputs.token || secrets.RELEASE_TOKEN || github.token }}
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
       - name: Build inputs
