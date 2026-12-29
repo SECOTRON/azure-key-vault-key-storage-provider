@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Daily repository statistics, kept as CSV history on the `stats` branch.
+"""Daily repository statistics, kept as CSV history in the private SECOTRON/repo-stats repository.
 
 GitHub keeps traffic (views, clones, referrers, popular paths) for 14 days only, and release
 downloads as a running total without history. This script merges today's numbers into the

@@ -2,10 +2,11 @@ name: Repository stats
 
 # GitHub keeps traffic for 14 days and release downloads only as running totals. Every day this
 # saves views, clones, referrers, popular paths, release downloads and Chocolatey downloads as
-# CSV history on the `stats` branch (scripts/ci/repo-stats.py).
-# Traffic needs STATS_TOKEN, a fine-grained token with "Administration: read" on this repository,
-# in the `repo-stats` environment (main only). Optional: GA_API_SECRET there and the
-# GA_MEASUREMENT_ID variable also send the numbers to Google Analytics.
+# CSV history in the private SECOTRON/repo-stats repository (scripts/ci/repo-stats.py).
+# Needs STATS_TOKEN in the `repo-stats` environment (main only): a fine-grained token with
+# "Administration: read" on this repository and "Contents: read and write" on repo-stats.
+# Optional: GA_API_SECRET there and the GA_MEASUREMENT_ID variable also send the numbers to
+# Google Analytics.
 
 on:
   schedule:
@@ -18,9 +19,12 @@ concurrency:
   group: repo-stats
   cancel-in-progress: false
 
+env:
+  STATS_REPO: SECOTRON/repo-stats
+
 jobs:
   collect:
-    name: Collect
+    name: Collect and commit
     runs-on: ubuntu-latest
     environment: repo-stats
     timeout-minutes: 10
@@ -32,15 +36,11 @@ jobs:
           persist-credentials: false
       - name: Previous history
         env:
-          REPO: ${{ github.repository }}
+          STATS_TOKEN: ${{ secrets.STATS_TOKEN }}
         run: |
-          # The stats branch may not exist yet; start empty then.
-          mkdir -p stats
-          if git ls-remote --exit-code --heads "https://github.com/${REPO}.git" stats >/dev/null; then
-            git fetch -q --depth=1 "https://github.com/${REPO}.git" stats
-            git --work-tree=stats checkout FETCH_HEAD -- .
-          fi
-          ls -la stats
+          if [ -z "$STATS_TOKEN" ]; then echo "::error::STATS_TOKEN is not set"; exit 1; fi
+          git clone -q --depth=1 "https://x-access-token:${STATS_TOKEN}@github.com/${STATS_REPO}.git" history
+          ls history
       - name: Collect
         env:
           REPO: ${{ github.repository }}
@@ -49,45 +49,20 @@ jobs:
           GA_MEASUREMENT_ID: ${{ vars.GA_MEASUREMENT_ID }}
           GA_API_SECRET: ${{ secrets.GA_API_SECRET }}
           CHOCO_PACKAGE: secotron-akv-ksp
-          STATS_DIR: stats
+          STATS_DIR: history
           OUT_DIR: out
         run: |
           python3 scripts/ci/repo-stats.py
           cat out/summary.md >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: repo-stats
-          path: out/
-          retention-days: 7
-
-  publish:
-    name: Commit to the stats branch
-    needs: collect
-    if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: repo-stats
-          path: out
       - name: Commit
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
+        if: github.ref == 'refs/heads/main'
         run: |
-          # History matters here: one commit per day on top of the branch, never a force-push.
-          url="https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git"
-          git init -q -b stats work && cd work
-          if git ls-remote --exit-code --heads "$url" stats >/dev/null; then
-            git fetch -q --depth=1 "$url" stats && git checkout -q -B stats FETCH_HEAD
-          fi
-          cp ../out/*.csv .
+          # History matters here: one commit per day on top of main, never a force-push.
+          cp out/*.csv history/
+          cd history
           git add -A -- '*.csv'
           if git diff --cached --quiet; then echo "No changes."; exit 0; fi
           git -c user.name="github-actions[bot]" \
               -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
               commit -q -m "chore(stats): $(date -u +%F)"
-          git push -q "$url" HEAD:stats
+          git push -q origin HEAD:main
