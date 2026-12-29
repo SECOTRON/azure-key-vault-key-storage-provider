@@ -59,3 +59,7 @@ updates:
     groups:
       docs-site:
         patterns: ["*"]
+    ignore:
+      # astro-mermaid 2.2.2 accepts mermaid 10 to 12 only; lift this when it allows 13.
+      - dependency-name: mermaid
+        update-types: ["version-update:semver-major"]
