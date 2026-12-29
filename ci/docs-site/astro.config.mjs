@@ -3,7 +3,6 @@
 import { readFileSync } from 'node:fs';
 import { defineConfig } from 'astro/config';
 import starlight from '@astrojs/starlight';
-import mermaid from 'astro-mermaid';
 import starlightLinksValidator from 'starlight-links-validator';
 
 const base = '/ksp';
@@ -20,7 +19,6 @@ export default defineConfig({
   base,
   trailingSlash: 'always',
   integrations: [
-    mermaid({ autoTheme: true }),
     starlight({
       title: 'SECOTRON Docs',
       customCss: ['./src/styles/diagrams.css'],
