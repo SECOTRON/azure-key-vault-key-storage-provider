@@ -2,8 +2,8 @@ name: Docs site rebuild
 
 # docs/ is the source of docs.secotron.eu/ksp. When it changes on main, ask the portal
 # (SECOTRON/docs) to rebuild now instead of at its daily fallback build.
-# Secret DOCS_DISPATCH_TOKEN: fine-grained token, resource owner SECOTRON, repository
-# SECOTRON/docs only, permission Contents: read and write (needed for repository_dispatch).
+# Uses the docs-dispatch GitHub App (variable DOCS_APP_CLIENT_ID), else the secret
+# DOCS_DISPATCH_TOKEN. See CONTRIBUTING.md.
 on:
   push:
     branches: [main]
@@ -16,14 +16,25 @@ jobs:
   dispatch:
     name: Notify SECOTRON/docs
     runs-on: ubuntu-latest
+    # Holds the docs-dispatch app's private key; only main may use it.
+    environment: docs-dispatch
     steps:
+      - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        id: app
+        if: vars.DOCS_APP_CLIENT_ID != ''
+        with:
+          client-id: ${{ vars.DOCS_APP_CLIENT_ID }}
+          private-key: ${{ secrets.DOCS_APP_PRIVATE_KEY }}
+          owner: SECOTRON
+          repositories: docs
+          permission-contents: write
       - name: repository_dispatch product-docs-updated
         env:
-          GH_TOKEN: ${{ secrets.DOCS_DISPATCH_TOKEN }}
+          GH_TOKEN: ${{ steps.app.outputs.token || secrets.DOCS_DISPATCH_TOKEN }}
         shell: bash
         run: |
           if [ -z "$GH_TOKEN" ]; then
-            echo "::warning::DOCS_DISPATCH_TOKEN is not set: docs.secotron.eu picks this change up at its daily rebuild"
+            echo "::warning::no docs-dispatch app or DOCS_DISPATCH_TOKEN is set: docs.secotron.eu picks this change up at its daily rebuild"
             exit 0
           fi
           gh api repos/SECOTRON/docs/dispatches -f event_type=product-docs-updated \
