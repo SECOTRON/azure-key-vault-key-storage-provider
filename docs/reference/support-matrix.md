@@ -34,7 +34,9 @@ What is tested, and what still needs testers.
 | Feature | Status |
 | --- | --- |
 | RSA 2048 / 4096 (PKCS#1 v1.5, SHA-256/384/512); ECDSA P-256 (software and HSM) | ✅ tested |
-| RSA 3072, ECDSA P-384 / P-521 | [🧪 testers wanted](../testers-wanted.md) |
+| RSA 3072, ECDSA P-384 with SHA-384 (software keys; HSM: same provider path) | ✅ tested |
+| ECDSA P-521 | [🧪 testers wanted](../testers-wanted.md) |
+| Post-quantum keys (ML-DSA) | ❌ Key Vault offers none yet ([limitations](limitations.md)) |
 | Key Vault **Standard** and **Premium** | ✅ tested |
 | **Managed HSM** (same API) | [🧪 testers wanted](../testers-wanted.md) |
 | **Managed identity**, Azure VM, system-assigned | ✅ tested, recommended |

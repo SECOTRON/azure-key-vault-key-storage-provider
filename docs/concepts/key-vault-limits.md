@@ -25,7 +25,7 @@ Per vault, per region, per **10 seconds** ([Microsoft](https://learn.microsoft.c
 | Offline root: a few sub-CA certs + CRLs per year | ~10 / year | — | 0 % |
 | Issuing CA, 5,000 users, auto-enrolment, hourly CRL + delta | ~10k / day | a few / s at logon peaks | < 20 % |
 | Big issuing CA, 100,000 certs / day | ≈ 1.2 / s | tens / s on bursts | bursts only → retried |
-| Mass re-issuance (50k certs at once), RSA-4096 HSM | 50k | as fast as AD CS can | **will throttle** → paced by retries; use RSA-2048/EC or several CAs |
+| Mass re-issuance (50k certs at once), RSA-4096 HSM | 50k | as fast as AD CS can | **will throttle** → paced by retries; use EC (P-384) or several CAs |
 
 ## Throttling (HTTP 429) and failures (5xx, network)
 

@@ -27,8 +27,10 @@ az role assignment create --role "Key Vault Crypto User" --assignee-object-id <v
   --scope "$(az keyvault show -n kv-pki --query id -o tsv)/keys/secotron-root-ca-r1"
 ```
 
-Tested: RSA 2048 / 4096, EC P-256 (others: [🧪 testers wanted](../testers-wanted.md)). Busy
-issuing CA: prefer RSA 2048 or P-256 ([Key Vault limits](../concepts/key-vault-limits.md)).
+Tested: RSA 2048 / 3072 / 4096, EC P-256 / P-384 (P-521: [🧪 testers wanted](../testers-wanted.md)).
+New CAs: **P-384** (with SHA-384) or **RSA 3072+**, as NSA and NIST guidance now treats RSA 2048
+and P-256 as legacy. Busy issuing CA: P-384 has the same [Key Vault limit](../concepts/key-vault-limits.md)
+as P-256 (2,000 HSM signatures per 10 s per vault); RSA 3072 has a quarter of it.
 
 ## Configuration
 
@@ -43,7 +45,8 @@ Map the CA name (the key container name) to the versioned key URI in
 
 ## Steps
 
-**Standalone root CA.** EC key: `ECDSA_P256#` (or `ECDSA_P384#`, `ECDSA_P521#`) instead of `RSA#`.
+**Standalone root CA.** EC key: `ECDSA_P384#` (or `ECDSA_P256#`, `ECDSA_P521#`) instead of `RSA#`,
+with `-HashAlgorithmName SHA384` for P-384.
 
 ```powershell
 Install-AdcsCertificationAuthority -CAType StandaloneRootCA `

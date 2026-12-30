@@ -24,7 +24,7 @@ machine-wide (no per-user keys).
 
 <details><summary>Tuning; what to report</summary>
 
-Session resumption avoids re-signing; ECDSA P-256 costs the same as RSA 2048.
+Session resumption avoids re-signing; ECDSA P-256 / P-384 cost the same as RSA 2048.
 
 Report: service, Windows version, key type, enrollment method (`certreq` with
 `UseExistingKeySet`, or a template with the provider); whether the service accepts a CNG key (some

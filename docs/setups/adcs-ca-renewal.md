@@ -29,6 +29,11 @@ Console: *All Tasks → Renew CA Certificate*, answer **No** to "generate a new 
 ![CA renewal: with the same key (certutil -renewCert ReuseKeys) only a new certificate is issued; with a new key you 1 create the key in Key Vault, 2 grant CA Key Signer on it, 3 list it under new_keys as the CA name plus the index, 4 restart certsvc and renew, and the provider adopts it (event 208); the old key keeps signing CRLs until the old certificate expires, the new key signs everything new](../diagrams/ca-renewal.light.svg#gh-light-mode-only)
 ![CA renewal: with the same key (certutil -renewCert ReuseKeys) only a new certificate is issued; with a new key you 1 create the key in Key Vault, 2 grant CA Key Signer on it, 3 list it under new_keys as the CA name plus the index, 4 restart certsvc and renew, and the provider adopts it (event 208); the old key keeps signing CRLs until the old certificate expires, the new key signs everything new](../diagrams/ca-renewal.dark.svg#gh-dark-mode-only)
 
+> **Same algorithm only.** A renewal cannot change the key algorithm (RSA to ECDSA, or to ML-DSA):
+> AD CS may accept it, then fail to publish CRLs for the old key once the current CRL expires
+> (Application log: "could not create a certificate revocation list"). The provider refuses a
+> mismatch (event 206). A new algorithm means a new, parallel CA.
+
 1. Create a **new key** (not a new version: the old key keeps signing CRLs for the old certificate
    until it expires), same type and size as the current one, named after the CA plus index
    ([CA naming](../concepts/ca-naming.md)), and grant the CA identity the signing role on it:
