@@ -190,12 +190,24 @@ function Open-CngKey([string]$Name) {
   }
 }
 
+# Curve details of an EC JWK: the .NET curve name, key size, the hash that pairs with it and
+# the AD CS / CNG algorithm names.
+function Get-EcCurve($Jwk) {
+  switch ($Jwk.crv) {
+    'P-256' { @{ Name = 'nistP256'; Bits = 256; Hash = 'SHA256'; AdcsAlg = 'ECDSA_P256'; Cng = [System.Security.Cryptography.CngAlgorithm]::ECDsaP256 } }
+    'P-384' { @{ Name = 'nistP384'; Bits = 384; Hash = 'SHA384'; AdcsAlg = 'ECDSA_P384'; Cng = [System.Security.Cryptography.CngAlgorithm]::ECDsaP384 } }
+    'P-521' { @{ Name = 'nistP521'; Bits = 521; Hash = 'SHA512'; AdcsAlg = 'ECDSA_P521'; Cng = [System.Security.Cryptography.CngAlgorithm]::ECDsaP521 } }
+    default { throw "unsupported curve $($Jwk.crv)" }
+  }
+}
+
 function Test-RsaKey([string]$Name, [string]$Uri) {
   $jwk = Get-Jwk $Uri
   $cng = Open-CngKey $Name
   $rsa = New-Object "$Crypto.RSACng" -ArgumentList $cng
   try {
-    Assert ($rsa.KeySize -eq 2048) "key size is $($rsa.KeySize), expected 2048"
+    $bits = (ConvertFrom-B64Url $jwk.n).Length * 8
+    Assert ($rsa.KeySize -eq $bits) "key size is $($rsa.KeySize), expected $bits"
     Assert (Same-Bytes $rsa.ExportParameters($false).Modulus (ConvertFrom-B64Url $jwk.n)) 'exported modulus differs from Key Vault'
 
     # Verifier built from Key Vault's JWK, not from anything our provider returned.
@@ -210,7 +222,7 @@ function Test-RsaKey([string]$Name, [string]$Uri) {
     foreach ($h in 'SHA256', 'SHA384', 'SHA512') {
       $alg = [System.Security.Cryptography.HashAlgorithmName]::new($h)
       $sig = $rsa.SignData($data, $alg, $pad)
-      Assert ($sig.Length -eq 256) "$h signature is $($sig.Length) bytes"
+      Assert ($sig.Length -eq $bits / 8) "$h signature is $($sig.Length) bytes, expected $($bits / 8)"
       Assert ($ref.VerifyData($data, $sig, $alg, $pad)) "Key Vault public key does not verify the $h signature"
       $bad = $data.Clone(); $bad[0] = $bad[0] -bxor 1
       Assert (-not $ref.VerifyData($bad, $sig, $alg, $pad)) "$h signature verified over tampered data"
@@ -225,8 +237,9 @@ function Test-EcKey([string]$Name, [string]$Uri) {
   $jwk = Get-Jwk $Uri
   $cng = Open-CngKey $Name
   $ec = New-Object "$Crypto.ECDsaCng" -ArgumentList $cng
+  $curve = Get-EcCurve $jwk
   try {
-    Assert ($ec.KeySize -eq 256) "key size is $($ec.KeySize), expected 256"
+    Assert ($ec.KeySize -eq $curve.Bits) "key size is $($ec.KeySize), expected $($curve.Bits)"
     $q = $ec.ExportParameters($false).Q
     Assert (Same-Bytes $q.X (ConvertFrom-B64Url $jwk.x)) 'exported X differs from Key Vault'
     Assert (Same-Bytes $q.Y (ConvertFrom-B64Url $jwk.y)) 'exported Y differs from Key Vault'
@@ -235,14 +248,15 @@ function Test-EcKey([string]$Name, [string]$Uri) {
     $point.X = ConvertFrom-B64Url $jwk.x
     $point.Y = ConvertFrom-B64Url $jwk.y
     $params = New-Object "$Crypto.ECParameters"
-    $params.Curve = [System.Security.Cryptography.ECCurve]::CreateFromFriendlyName('nistP256')
+    $params.Curve = [System.Security.Cryptography.ECCurve]::CreateFromFriendlyName($curve.Name)
     $params.Q = $point
     $ref = [System.Security.Cryptography.ECDsa]::Create($params)
 
     $data = [Text.Encoding]::UTF8.GetBytes('SECOTRON AKV KSP on-VM test')
-    $alg = [System.Security.Cryptography.HashAlgorithmName]::SHA256
+    $alg = [System.Security.Cryptography.HashAlgorithmName]::new($curve.Hash)
     $sig = $ec.SignData($data, $alg)
-    Assert ($sig.Length -eq 64) "ECDSA signature is $($sig.Length) bytes, expected 64 (r||s)"
+    $len = 2 * [math]::Ceiling($curve.Bits / 8)
+    Assert ($sig.Length -eq $len) "ECDSA signature is $($sig.Length) bytes, expected $len (r||s)"
     Assert ($ref.VerifyData($data, $sig, $alg)) 'Key Vault public key does not verify the ECDSA signature'
     $bad = $data.Clone(); $bad[0] = $bad[0] -bxor 1
     Assert (-not $ref.VerifyData($bad, $sig, $alg)) 'ECDSA signature verified over tampered data'
@@ -316,26 +330,29 @@ function ConvertFrom-DerEcdsa([byte[]]$Sig, [int]$Size = 32) {
   , $out
 }
 
-# Whether $Der (a certificate or CRL) was signed with SHA-256 by the Key Vault key $Jwk.
+# Whether $Der (a certificate or CRL) was signed by the Key Vault key $Jwk, with SHA-256, -384
+# or -512 (a P-384 CA signs with SHA-384).
 function Test-SignedBy([byte[]]$Der, $Jwk) {
   $s = Split-Signed $Der
-  $sha256 = [System.Security.Cryptography.HashAlgorithmName]::SHA256
+  $hashes = 'SHA256', 'SHA384', 'SHA512' | ForEach-Object { [System.Security.Cryptography.HashAlgorithmName]::new($_) }
   if ($Jwk.kty -match '^EC') {
     $point = New-Object "$Crypto.ECPoint"
     $point.X = ConvertFrom-B64Url $Jwk.x
     $point.Y = ConvertFrom-B64Url $Jwk.y
     $params = New-Object "$Crypto.ECParameters"
-    $params.Curve = [System.Security.Cryptography.ECCurve]::CreateFromFriendlyName('nistP256')
+    $params.Curve = [System.Security.Cryptography.ECCurve]::CreateFromFriendlyName((Get-EcCurve $Jwk).Name)
     $params.Q = $point
     $ec = [System.Security.Cryptography.ECDsa]::Create($params)
-    try { $ec.VerifyData($s.Tbs, (ConvertFrom-DerEcdsa $s.Signature), $sha256) } finally { $ec.Dispose() }
+    $sig = ConvertFrom-DerEcdsa $s.Signature ([math]::Ceiling((Get-EcCurve $Jwk).Bits / 8))
+    try { [bool](@($hashes | Where-Object { $ec.VerifyData($s.Tbs, $sig, $_) }).Count) } finally { $ec.Dispose() }
   } else {
     $p = New-Object "$Crypto.RSAParameters"
     $p.Modulus = ConvertFrom-B64Url $Jwk.n
     $p.Exponent = ConvertFrom-B64Url $Jwk.e
     $rsa = [System.Security.Cryptography.RSA]::Create()
     $rsa.ImportParameters($p)
-    try { $rsa.VerifyData($s.Tbs, $s.Signature, $sha256, [System.Security.Cryptography.RSASignaturePadding]::Pkcs1) } finally { $rsa.Dispose() }
+    $pad = [System.Security.Cryptography.RSASignaturePadding]::Pkcs1
+    try { [bool](@($hashes | Where-Object { $rsa.VerifyData($s.Tbs, $s.Signature, $_, $pad) }).Count) } finally { $rsa.Dispose() }
   }
 }
 
@@ -736,10 +753,14 @@ Step 'Diagnostic: raw ncrypt calls against the provider (information only)' {
 
 foreach ($name in $keyUris.Keys | Sort-Object) {
   $uri = $keyUris[$name]
-  if ($name -match 'Ec$') {
-    Step "Sign with $name (ECDSA P-256) and verify against Key Vault" { Test-EcKey $name $uri }
+  $jwk = try { Get-Jwk $uri } catch { $null }
+  if ($null -eq $jwk) {
+    Step "Read $name from Key Vault" { throw "GET $uri failed" }
+  } elseif ($jwk.kty -match '^EC') {
+    $c = Get-EcCurve $jwk
+    Step "Sign with $name (ECDSA $($jwk.crv), $($c.Hash)) and verify against Key Vault" { Test-EcKey $name $uri }
   } else {
-    Step "Sign with $name (RSA 2048, SHA-256/384/512) and verify against Key Vault" { Test-RsaKey $name $uri }
+    Step "Sign with $name (RSA $((ConvertFrom-B64Url $jwk.n).Length * 8), SHA-256/384/512) and verify against Key Vault" { Test-RsaKey $name $uri }
   }
 }
 
@@ -847,8 +868,13 @@ if ($reopen) { $reopen.Dispose(); throw "$KeyName still opens after the delete" 
 if (-not $SkipCa) {
   $script:CaReady = $false
   $script:CaFresh = $false
-  $caIsEc = $CaKey -match 'Ec$'
-  $caAlg = if ($caIsEc) { 'ECDSA_P256' } else { 'RSA' }
+  # Algorithm and hash from the key itself: RSA with SHA-256, EC with the hash of its curve
+  # (P-256: SHA-256, P-384: SHA-384, P-521: SHA-512).
+  $caJwk = Get-Jwk $keyUris[$CaKey]
+  $caIsEc = $caJwk.kty -match '^EC'
+  $caCurve = if ($caIsEc) { Get-EcCurve $caJwk } else { $null }
+  $caAlg = if ($caIsEc) { $caCurve.AdcsAlg } else { 'RSA' }
+  $caHash = if ($caIsEc) { $caCurve.Hash } else { 'SHA256' }
   $caName = $CaKey   # an existing-key CA takes its name from the key container
   $caConfig = "$(hostname)\$caName"
   $caCert = Join-Path $Root 'ca.cer'
@@ -901,7 +927,7 @@ if (-not $SkipCa) {
         # An existing key: its length comes from the key itself, so no -KeyLength here.
         $r = Install-AdcsCertificationAuthority -CAType StandaloneRootCA `
           -CryptoProviderName "$caAlg#$ProviderName" -KeyContainerName $CaKey `
-          -HashAlgorithmName SHA256 -ValidityPeriod Years -ValidityPeriodUnits 2 -Force
+          -HashAlgorithmName $caHash -ValidityPeriod Years -ValidityPeriodUnits 2 -Force
         Assert ($r.ErrorId -eq 0) "Install-AdcsCertificationAuthority: $($r.ErrorString)"
         $script:CaFresh = $true
       } catch {
@@ -1047,7 +1073,7 @@ RequestType = PKCS10
       $kp = New-Object System.Security.Cryptography.CngKeyCreationParameters
       $kp.Provider = New-Object System.Security.Cryptography.CngProvider -ArgumentList $ProviderName
       $kp.KeyCreationOptions = [System.Security.Cryptography.CngKeyCreationOptions]::MachineKey
-      $alg = if ($caIsEc) { [System.Security.Cryptography.CngAlgorithm]::ECDsaP256 } else { [System.Security.Cryptography.CngAlgorithm]::Rsa }
+      $alg = if ($caIsEc) { $caCurve.Cng } else { [System.Security.Cryptography.CngAlgorithm]::Rsa }
       $threw = $false
       try { [System.Security.Cryptography.CngKey]::Create($alg, $newKeyName, $kp).Dispose() } catch { $threw = $true }
       Assert $threw "creating '$newKeyName' succeeded although config.json does not list it"
@@ -1141,7 +1167,7 @@ RequestType = PKCS10
       try {
         $r = Install-AdcsCertificationAuthority -CAType StandaloneSubordinateCA `
           -CryptoProviderName "$caAlg#$ProviderName" -KeyContainerName $SubCaName `
-          -HashAlgorithmName SHA256 -OutputCertRequestFile $subReq -OverwriteExistingDatabase -Force
+          -HashAlgorithmName $caHash -OutputCertRequestFile $subReq -OverwriteExistingDatabase -Force
       } catch { Say '  provider calls during setup:'; Show-TraceSince $t0; throw }
       # 398: "installation is incomplete" until the CA certificate is installed; expected here.
       Assert ($r.ErrorId -in 0, 398) "Install-AdcsCertificationAuthority: $($r.ErrorId) $($r.ErrorString)"

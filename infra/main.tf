@@ -161,6 +161,33 @@ resource "azurerm_key_vault_key" "ec" {
   depends_on = [time_sleep.rbac]
 }
 
+# RSA 3072 and EC P-384 CA keys (the sizes NSA and NIST guidance points to over RSA 2048 and
+# P-256). Standard vault only: software keys have no monthly fee, HSM ones cost ~5 USD per
+# key version and month; the provider path is the same.
+resource "azurerm_key_vault_key" "ca_rsa3072" {
+  for_each = { for k, v in local.vaults : k => v if k == "std" }
+
+  name         = "ca-test-key-rsa3072"
+  key_vault_id = azurerm_key_vault.v[each.key].id
+  key_type     = "RSA"
+  key_size     = 3072
+  key_opts     = ["sign", "verify"]
+
+  depends_on = [time_sleep.rbac]
+}
+
+resource "azurerm_key_vault_key" "ec_p384" {
+  for_each = { for k, v in local.vaults : k => v if k == "std" }
+
+  name         = "ec-test-key-p384"
+  key_vault_id = azurerm_key_vault.v[each.key].id
+  key_type     = "EC"
+  curve        = "P-384"
+  key_opts     = ["sign", "verify"]
+
+  depends_on = [time_sleep.rbac]
+}
+
 # Second software keys for the new-key CA renewal test ("<CA name>(1)"). Standard vault only:
 # software keys have no monthly fee, while every HSM key version costs one. The provider path
 # is the same for HSM keys; only Key Vault differs.

@@ -26,6 +26,9 @@ output "test_keys" {
     PremRsa = local.ca_key_ids["prem"]
     StdEc   = local.ec_key_ids["std"]
     PremEc  = local.ec_key_ids["prem"]
+    # Standard vault only (software keys, no key fee).
+    StdRsa3072 = azurerm_key_vault_key.ca_rsa3072["std"].id
+    StdEcP384  = azurerm_key_vault_key.ec_p384["std"].id
   }
 }
 

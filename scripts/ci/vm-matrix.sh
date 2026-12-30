@@ -4,7 +4,7 @@
 # Runs the on-VM suite once per CA key on an already provisioned test environment and writes
 # a job summary. Used by the "VM tests" workflow; also works locally after `make vm-up`.
 #
-# Env: CA_KEYS     space-separated keys to build the test CA on (default: StdRsa PremRsa StdEc PremEc)
+# Env: CA_KEYS     space-separated keys to build the test CA on (default: StdRsa PremRsa StdEc PremEc StdRsa3072 StdEcP384)
 #      SUB_CA_KEY  the run on this key also tests a subordinate CA (default: StdRsa; "none" to skip)
 #      IMAGE       label for the summary (e.g. 2022-datacenter-azure-edition)
 #      CREATE_TEST  0 skips the key creation step (otherwise: in the first suite of the image)
@@ -19,7 +19,7 @@ if [ -n "${TF_STATE_PASSPHRASE:-}" ]; then
   . scripts/ci/tofu-encryption.sh || exit 1
 fi
 
-keys="${CA_KEYS:-StdRsa PremRsa StdEc PremEc}"
+keys="${CA_KEYS:-StdRsa PremRsa StdEc PremEc StdRsa3072 StdEcP384}"
 sub_ca_key="${SUB_CA_KEY:-StdRsa}"
 image="${IMAGE:-$(tofu -chdir=infra output -raw vm_image_sku 2>/dev/null || echo unknown)}"
 mkdir -p target
