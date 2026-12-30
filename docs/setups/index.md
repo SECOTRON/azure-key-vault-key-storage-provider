@@ -26,4 +26,4 @@ One guide per Windows service that signs (or RSA-decrypts) through the provider.
 | **Role on the key, never the vault** | **Key Vault Crypto User** or the narrower [`CA Key Signer`](https://github.com/SECOTRON/azure-key-vault-key-storage-provider/tree/main/samples/roles) ([vault setup](../security/vault-setup.md)). Exception: a vault dedicated to [`create`](../security/vault-setup.md#vault-for-keys-the-provider-creates). |
 | **Manual key rollover** | The provider generates new keys only for processes under `create`: create the next key in Key Vault, then switch as each guide says. |
 | **Allow the service account** | LocalSystem and elevated Administrators are allowed; others (NETWORK SERVICE for OCSP, the AD FS gMSA) go into `allowed_callers` by SID, with read access to the configuration folder. |
-| **Mind the volume** | One Key Vault call per signature: ~2,000 HSM RSA-2048 signatures per 10 s per vault ([limits](../concepts/key-vault-limits.md)). |
+| **Mind the volume** | One Key Vault call per signature: ~2,000 HSM RSA-2048 or EC (P-256 / P-384) signatures per 10 s per vault ([limits](../concepts/key-vault-limits.md)). |

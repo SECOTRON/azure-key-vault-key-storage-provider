@@ -13,7 +13,7 @@ as for the [Online Responder](online-responder.md).
 
 > **Note**
 > Each full TLS handshake is **one Key Vault sign call** (a network round trip). A vault allows
-> about **2,000 HSM RSA-2048 signatures per 10 seconds**, shared by all its keys
+> about **2,000 HSM RSA-2048 or EC signatures per 10 seconds**, shared by all its keys
 > ([limits](../concepts/key-vault-limits.md)). A busy web server gets throttled; a vault outage
 > takes it down.
 
