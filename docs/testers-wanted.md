@@ -41,7 +41,7 @@ Server 2019 / 2022 / 2025 images, Desktop and Core, matrix run 50230553657, 2026
 | **CA renewal with a new HSM key** | new-key renewal tested with software keys | `RSA-HSM` / `EC-HSM` in Premium or Managed HSM |
 | **Migrating an HSM-held CA key** (BYOK, then [in-place](setups/adcs-migrate-existing-ca.md#-in-place-conversion)) | never run | Which HSM and BYOK tool; do `certutil -repairstore` and the CA accept the key? |
 | **New root with cross-certification** ([guide](setups/adcs-migrate-existing-ca.md#-new-root-with-cross-certification)) | documented, not in CI | Request on our provider (`UseExistingKeySet`), chains on clients trusting only the old root, AD publication |
-| **RSA 3072, ECDSA P-384 / P-521** | unit-tested | CA install and issuance |
+| **ECDSA P-521; RSA 3072 / P-384 HSM keys** | RSA 3072 and P-384 software keys tested in the VM matrix | P-521 CA install and issuance; `RSA-HSM` 3072, `EC-HSM` P-384 |
 | **High signing volumes, throttling** | retry logic unit-tested | Peak signatures/s, HTTP 429 (event 201), AD CS queues, RSA-4096 HSM keys |
 
 Thank you!

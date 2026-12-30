@@ -130,7 +130,7 @@ SYSTEM, an administrator or in *Hybrid agent extension applications*). `"source"
 
 | Id | Cause | Fix |
 | --- | --- | --- |
-| 201 | Throttled (429), retried | Per-vault limit: see [limits](../concepts/key-vault-limits.md); RSA-2048/EC or a dedicated vault |
+| 201 | Throttled (429), retried | Per-vault limit: see [limits](../concepts/key-vault-limits.md); EC (P-384) or a dedicated vault |
 | 205 | Key URI without version | Append the version from the event |
 | 206 | CA renewal with a new key not under `new_keys` | See below |
 | 207 | Caller not allowed (NTE_PERM): not LocalSystem, an **elevated** admin or in `allowed_callers`; event names SID and process | Run as administrator, or add a legitimate service account's SID to `allowed_callers`; otherwise investigate |

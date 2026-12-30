@@ -12,7 +12,7 @@ production forest: [🧪 testers wanted](../testers-wanted.md).
 ## Prerequisites
 
 - An Online Responder (`ADCS-Online-Cert`) fed by a CA; the provider on **every** array member.
-- Key: `--ops sign`, RSA 2048 or P-256, signing role for each responder's identity, as for a
+- Key: `--ops sign`, P-384 (or RSA 3072; RSA 2048 / P-256 only for legacy clients), signing role for each responder's identity, as for a
   [CA key](adcs-new-ca.md#key-vault-and-roles). Volume: [Throughput](#throughput).
 
 ## Configuration
@@ -42,8 +42,8 @@ NETWORK SERVICE SID or folder access is missing.
 
 ### Throughput
 
-Each uncached response (always, with a nonce) is one `sign` call. Busy responder: **RSA 2048 or
-P-256** (2,000 HSM signatures per 10 s per vault; RSA 4096: 250), its own vault or Managed HSM,
+Each uncached response (always, with a nonce) is one `sign` call. Busy responder: **P-384**
+(2,000 HSM signatures per 10 s per vault, like P-256; RSA 3072: 500, RSA 4096: 250), its own vault or Managed HSM,
 watch event 201 (throttled).
 
 ## Rollback

@@ -48,7 +48,7 @@ leaves Key Vault**. Main use: AD CS certificate authorities; also Online Respond
 | [AD FS token signing](https://docs.secotron.eu/ksp/setups/adfs-token-signing/) | 🧪 passes the lab test, [testers wanted](https://docs.secotron.eu/ksp/testers-wanted/) |
 | [DNSSEC key signing key](https://docs.secotron.eu/ksp/setups/dnssec-ksk/) | 🧪 passes the lab test (key created in Key Vault by the provider) |
 | [Machine / user certificates](https://docs.secotron.eu/ksp/setups/machine-user-certificates/), [code signing](https://docs.secotron.eu/ksp/setups/code-signing/) | 🔜 coming, testers wanted |
-| Key Vault Standard and Premium; RSA 2048 / 4096, ECDSA P-256; system-assigned managed identity | ✅ tested |
+| Key Vault Standard and Premium; RSA 2048 / 3072 / 4096, ECDSA P-256 / P-384; system-assigned managed identity | ✅ tested |
 | Windows Server 2019 / 2022 / 2025 Datacenter, Desktop Experience and Server Core | ✅ all six tested in the VM matrix ² |
 | Managed HSM, Azure Arc, user-assigned identities, private endpoints, sovereign clouds | [🧪 testers wanted](https://docs.secotron.eu/ksp/testers-wanted/) |
 | Creating keys | opt-in for listed processes, in a dedicated vault ([`create`](https://docs.secotron.eu/ksp/reference/configuration/#key-creation)) |
