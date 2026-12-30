@@ -31,7 +31,7 @@ Needs `tofu`, `az login` on a subscription you own, and the mingw target.
 
 ```bash
 make vm-up        # vaults (Standard + Premium) with RSA/EC/HSM keys, storage, Windows VM
-make vm-test      # build, upload, run the AD CS suite on the VM (CA_KEY=StdRsa|PremRsa|StdEc|PremEc; SUB_CA=1 adds the subordinate CA stages)
+make vm-test      # build, upload, run the AD CS suite on the VM (CA_KEY=StdRsa|PremRsa|StdEc|PremEc|StdRsa3072|StdEcP384; SUB_CA=1 adds the subordinate CA stages)
 make docs-test    # run the quick start + troubleshooting commands (docs/) exactly as written
 make migration-test  # run docs/setups/adcs-migrate-existing-ca.md: an existing software-key CA converted in place, with rollback
 scripts/azure/sp-test.sh   # service principal auth (throwaway app registration, deleted after)

@@ -23,7 +23,7 @@ body:
         - Clustered / failover AD CS
         - Enterprise CA / OCSP in a production forest
         - CA renewal with a new HSM-backed key
-        - Other key size or curve (RSA 3072, P-384, P-521)
+        - Other key size or curve (P-521, or RSA 3072 / P-384 on HSM)
         - High signing volume / throttling
         - Other
     validations:
