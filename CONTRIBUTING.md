@@ -165,12 +165,22 @@ never uses Spot: an eviction would end it. An evicted VM fails its run; run it a
 
 ## Workflow credentials
 
-Release and docs workflows use short-lived tokens of two GitHub Apps owned by SECOTRON. Without an app they fall back
+Release and docs workflows use short-lived tokens of two GitHub Apps owned by SECOTRON. The apps trust the workflow itself
+(workload federation, a GitHub public preview), so no private key is stored. Without an app they fall back
 to the tokens `RELEASE_TOKEN` and `DOCS_DISPATCH_TOKEN`.
 
-| App | Installed on | Permissions | Set in this repository |
-| --- | --- | --- | --- |
-| release | the repositories that release | Contents, Pull requests, Issues: read and write | variable `RELEASE_APP_CLIENT_ID`; secret `RELEASE_APP_PRIVATE_KEY` in environment `release-app` |
-| docs-dispatch | `SECOTRON/docs` only | Contents: read and write | variable `DOCS_APP_CLIENT_ID`; secret `DOCS_APP_PRIVATE_KEY` in environment `docs-dispatch` |
+| App           | Installed on                  | Permissions                                     | Set in this repository           |
+| ------------- | ----------------------------- | ----------------------------------------------- | -------------------------------- |
+| release       | the repositories that release | Contents, Pull requests, Issues: read and write | variable `RELEASE_APP_CLIENT_ID` |
+| docs-dispatch | `SECOTRON/docs` only          | Contents: read and write                        | variable `DOCS_APP_CLIENT_ID`    |
 
-Both environments allow only `main`. App private keys do not expire: replace one if it may have leaked.
+Each app has one workload federation policy per repository (app settings, Credentials, Workload federation), with
+issuer GitHub Actions and branch `main`:
+
+| App           | Workflow file                         | Events                      | `environment` claim |
+| ------------- | ------------------------------------- | --------------------------- | ------------------- |
+| release       | `.github/workflows/release.yml`       | `push`                      | `release-app`       |
+| docs-dispatch | `.github/workflows/docs-dispatch.yml` | `push`, `workflow_dispatch` | `docs-dispatch`     |
+
+Change the policy together with a workflow file name, branch or environment. A run that matches no policy fails; it
+does not fall back to the token. Both environments allow only `main`.

@@ -16,15 +16,16 @@ jobs:
   dispatch:
     name: Notify SECOTRON/docs
     runs-on: ubuntu-latest
-    # Holds the docs-dispatch app's private key; only main may use it.
+    # The docs-dispatch app's federation policy requires this environment; only main may use it.
     environment: docs-dispatch
+    permissions:
+      id-token: write # the docs-dispatch app trusts this workflow's OIDC token
     steps:
       - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         id: app
         if: vars.DOCS_APP_CLIENT_ID != ''
         with:
           client-id: ${{ vars.DOCS_APP_CLIENT_ID }}
-          private-key: ${{ secrets.DOCS_APP_PRIVATE_KEY }}
           owner: SECOTRON
           repositories: docs
           permission-contents: write
