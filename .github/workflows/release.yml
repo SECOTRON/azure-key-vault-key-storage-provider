@@ -37,7 +37,7 @@ concurrency:
 jobs:
   release-please:
     name: Release PR / tag
-    # Holds the release app's private key; only main may use it.
+    # The release app's federation policy requires this environment; only main may use it.
     environment: release-app
     # Releases come from main only, whatever ref a manual dispatch names.
     if: github.ref == 'refs/heads/main'
@@ -45,6 +45,7 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
+      id-token: write # the release app trusts this workflow's OIDC token
     outputs:
       release_created: ${{ steps.rp.outputs.release_created }}
       tag_name: ${{ steps.rp.outputs.tag_name }}
@@ -58,7 +59,6 @@ jobs:
         if: github.event_name == 'push' && vars.RELEASE_APP_CLIENT_ID != ''
         with:
           client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
-          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
           permission-contents: write
           permission-pull-requests: write
           permission-issues: write
