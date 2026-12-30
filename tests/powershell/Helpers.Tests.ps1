@@ -4,7 +4,7 @@ BeforeAll {
     $path = Join-Path $PSScriptRoot '../../scripts/windows/integration.ps1'
     $ast = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $path), [ref]$null, [ref]$null)
     $wanted = 'Step', 'Assert', 'Invoke-Native', 'ConvertFrom-B64Url', 'Same-Bytes', 'Say', 'Send-Telemetry',
-        'Read-Der', 'New-Der', 'Get-Slice', 'Split-Signed', 'ConvertFrom-DerEcdsa', 'Test-SignedBy', 'Get-HttpStatus'
+        'Read-Der', 'New-Der', 'Get-Slice', 'Split-Signed', 'ConvertFrom-DerEcdsa', 'Test-SignedBy', 'Get-HttpStatus', 'Get-EcCurve'
     $script:Crypto = 'System.Security.Cryptography'
     $defs = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $wanted -contains $n.Name }, $true)
     foreach ($d in $defs) { . ([scriptblock]::Create($d.Extent.Text)) }
@@ -70,7 +70,7 @@ Describe 'Test-SignedBy' {
         $sha256 = [System.Security.Cryptography.HashAlgorithmName]::SHA256
         $script:ec = [System.Security.Cryptography.ECDsa]::Create([System.Security.Cryptography.ECCurve]::CreateFromFriendlyName('nistP256'))
         $q = $script:ec.ExportParameters($false).Q
-        $script:ecJwk = [pscustomobject]@{ kty = 'EC'; x = (ConvertTo-B64Url $q.X); y = (ConvertTo-B64Url $q.Y) }
+        $script:ecJwk = [pscustomobject]@{ kty = 'EC'; crv = 'P-256'; x = (ConvertTo-B64Url $q.X); y = (ConvertTo-B64Url $q.Y) }
         $script:ecCert = [System.Security.Cryptography.X509Certificates.CertificateRequest]::new('CN=ec', $script:ec, $sha256).CreateSelfSigned([DateTimeOffset]::UtcNow, [DateTimeOffset]::UtcNow.AddDays(1))
         $script:rsa = [System.Security.Cryptography.RSA]::Create(2048)
         $p = $script:rsa.ExportParameters($false)
@@ -80,7 +80,25 @@ Describe 'Test-SignedBy' {
     It 'verifies an ECDSA P-256 certificate signature (DER r,s) against the signing key only' {
         Test-SignedBy $script:ecCert.RawData $script:ecJwk | Should -BeTrue
         $other = [System.Security.Cryptography.ECDsa]::Create([System.Security.Cryptography.ECCurve]::CreateFromFriendlyName('nistP256')).ExportParameters($false).Q
-        Test-SignedBy $script:ecCert.RawData ([pscustomobject]@{ kty = 'EC'; x = (ConvertTo-B64Url $other.X); y = (ConvertTo-B64Url $other.Y) }) | Should -BeFalse
+        Test-SignedBy $script:ecCert.RawData ([pscustomobject]@{ kty = 'EC'; crv = 'P-256'; x = (ConvertTo-B64Url $other.X); y = (ConvertTo-B64Url $other.Y) }) | Should -BeFalse
+    }
+    It 'verifies an ECDSA P-384 / SHA-384 certificate signature (48-byte r,s) against the signing key only' {
+        $sha384 = [System.Security.Cryptography.HashAlgorithmName]::SHA384
+        $k = [System.Security.Cryptography.ECDsa]::Create([System.Security.Cryptography.ECCurve]::CreateFromFriendlyName('nistP384'))
+        $q = $k.ExportParameters($false).Q
+        $jwk = [pscustomobject]@{ kty = 'EC'; crv = 'P-384'; x = (ConvertTo-B64Url $q.X); y = (ConvertTo-B64Url $q.Y) }
+        $cert = [System.Security.Cryptography.X509Certificates.CertificateRequest]::new('CN=ec384', $k, $sha384).CreateSelfSigned([DateTimeOffset]::UtcNow, [DateTimeOffset]::UtcNow.AddDays(1))
+        Test-SignedBy $cert.RawData $jwk | Should -BeTrue
+        $other = [System.Security.Cryptography.ECDsa]::Create([System.Security.Cryptography.ECCurve]::CreateFromFriendlyName('nistP384')).ExportParameters($false).Q
+        Test-SignedBy $cert.RawData ([pscustomobject]@{ kty = 'EC'; crv = 'P-384'; x = (ConvertTo-B64Url $other.X); y = (ConvertTo-B64Url $other.Y) }) | Should -BeFalse
+    }
+    It 'verifies an RSA 3072 / SHA-384 certificate signature' {
+        $k = [System.Security.Cryptography.RSA]::Create(3072)
+        $p = $k.ExportParameters($false)
+        $jwk = [pscustomobject]@{ kty = 'RSA'; n = (ConvertTo-B64Url $p.Modulus); e = (ConvertTo-B64Url $p.Exponent) }
+        $cert = [System.Security.Cryptography.X509Certificates.CertificateRequest]::new('CN=rsa3072', $k, [System.Security.Cryptography.HashAlgorithmName]::SHA384, [System.Security.Cryptography.RSASignaturePadding]::Pkcs1).CreateSelfSigned([DateTimeOffset]::UtcNow, [DateTimeOffset]::UtcNow.AddDays(1))
+        Test-SignedBy $cert.RawData $jwk | Should -BeTrue
+        Test-SignedBy $cert.RawData $script:rsaJwk | Should -BeFalse
     }
     It 'verifies an RSA PKCS#1 v1.5 certificate signature and rejects a tampered one' {
         Test-SignedBy $script:rsaCert.RawData $script:rsaJwk | Should -BeTrue
@@ -103,6 +121,16 @@ Describe 'Test-SignedBy' {
         $d = Read-Der ([byte[]](0x30, 0x82, 0x01, 0x00)) 0
         $d.Length | Should -Be 256
         $d.Content | Should -Be 4
+    }
+}
+
+Describe 'Get-EcCurve' {
+    It 'maps each Key Vault curve to its .NET name, size, hash and AD CS algorithm' {
+        (Get-EcCurve ([pscustomobject]@{ crv = 'P-256' })).AdcsAlg | Should -Be 'ECDSA_P256'
+        $c = Get-EcCurve ([pscustomobject]@{ crv = 'P-384' })
+        $c.Name | Should -Be 'nistP384'; $c.Bits | Should -Be 384; $c.Hash | Should -Be 'SHA384'; $c.AdcsAlg | Should -Be 'ECDSA_P384'
+        (Get-EcCurve ([pscustomobject]@{ crv = 'P-521' })).Hash | Should -Be 'SHA512'
+        { Get-EcCurve ([pscustomobject]@{ crv = 'P-256K' }) } | Should -Throw
     }
 }
 

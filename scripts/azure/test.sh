@@ -3,7 +3,7 @@
 # on-VM integration tests, fetch the full log, then deallocate the VM.
 #
 # Usage: scripts/azure/test.sh
-# Env:   CA_KEY=StdRsa|StdEc|PremRsa|PremEc   key the test CA is built on (default StdRsa)
+# Env:   CA_KEY=StdRsa|StdEc|PremRsa|PremEc|StdRsa3072|StdEcP384 key the test CA is built on (default StdRsa)
 #        SKIP_CA=1               skip the AD CS stages
 #        SUB_CA=1                after the root CA stages, also test a subordinate CA
 #        RESET_CA=1              remove an existing test CA first
